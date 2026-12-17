@@ -341,7 +341,7 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                 // ===== 3: DYSTOPIC BRASS =====
                 3 => {
                     let target_e = if gate > 0.5 { 1.0 } else { 0.0 };
-                    let rate = if target_e > st.env { 0.00045 } else { 0.00025 };
+                    let rate = if target_e > st.env { 0.0032 } else { 0.0006 };
                     st.env += (target_e - st.env) * rate;
 
                     st.ph_lfo += 0.22 / sr;
@@ -379,7 +379,7 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     if rising {
                         st.env = 1.0;
                     } else {
-                        st.env *= 0.9990 + st.s_p2 * 0.0008;
+                        st.env *= 0.99945 + st.s_p2 * 0.00045;
                     }
                     let f = st.freq_smooth * 2.0;
                     let mod_ratio = 2.0 + (st.s_p0 * 3.0) as u32 as f32;

@@ -2898,6 +2898,22 @@ impl eframe::App for LeVigilantApp {
                                         self.release_live_note(None);
                                     }
                                     if lab_test_riff {
+                                        if !self.kernel.playing {
+                                            self.dispatch_command(ControlCommand::SetPlaying(true));
+                                        }
+                                        if self.node_muted[1] {
+                                            self.dispatch_command(ControlCommand::SetNodeMuted {
+                                                node: NodeId(1),
+                                                muted: false,
+                                            });
+                                        }
+                                        if self.arp_mode != 0 {
+                                            self.arp_mode = 0;
+                                            self.sync_sequencer_and_engines();
+                                        }
+                                        if self.track_levels[0] < 0.72 {
+                                            self.set_track_mix_level(0, 0.85);
+                                        }
                                         self.roll_new_seed();
                                     }
 
