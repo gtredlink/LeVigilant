@@ -29,6 +29,7 @@ impl AudioOutput {
         let channels = supported.channels() as usize;
         let sample_format = supported.sample_format();
         let config = supported.into();
+        core.set_sample_rate(sample_rate as f32);
 
         let err_fn = |err| {
             eprintln!("[LeVigilant audio error] {err}");

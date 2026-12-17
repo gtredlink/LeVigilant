@@ -34,7 +34,10 @@ pub enum AudioCommand {
         node: NodeId,
         new_node: Box<WasmNode>,
     },
+    SetQuantizedSwap(bool),
     SetOutputNode(NodeId),
+    /// Sélectionne un nœud à sonder sur l'oscilloscope (`None` = sortie maître).
+    SetProbeNode(Option<NodeId>),
 }
 
 /// Bloc de télémétrie poussé du thread audio vers l'UI / contrôleurs (lock-free).
@@ -44,10 +47,15 @@ pub struct TelemetryBlock {
     pub valid_len: usize,
     pub peak: f32,
     pub rms: f32,
+    pub limiter_active: bool,
+    pub beat_phase: f32,
     /// Instantané des 4 canaux de sortie du nœud 0 (`clock-logic`) pour la matrice de gates.
     pub gate_lanes: [f32; MAX_CHANNELS],
+    /// Niveau crête instantané (canal 0) de chaque nœud pour les câbles & cartes du DAG.
+    pub node_peaks: [f32; MAX_NODES],
     pub node_generations: [u64; MAX_NODES],
     pub node_swaps: [u64; MAX_NODES],
+    pub node_pending_swap: [bool; MAX_NODES],
     pub playing: bool,
     pub bpm: f32,
 }
@@ -59,9 +67,13 @@ impl Default for TelemetryBlock {
             valid_len: DEFAULT_BLOCK_SIZE,
             peak: 0.0,
             rms: 0.0,
+            limiter_active: false,
+            beat_phase: 0.0,
             gate_lanes: [0.0; MAX_CHANNELS],
+            node_peaks: [0.0; MAX_NODES],
             node_generations: [0; MAX_NODES],
             node_swaps: [0; MAX_NODES],
+            node_pending_swap: [false; MAX_NODES],
             playing: false,
             bpm: 124.0,
         }
@@ -71,6 +83,7 @@ impl Default for TelemetryBlock {
 struct NodeSlot {
     active: Option<Box<WasmNode>>,
     fading_out: Option<Box<WasmNode>>,
+    pending_swap: Option<Box<WasmNode>>,
     crossfade_pos: usize,
     swap_count: u64,
     params: [f32; MAX_PARAMS],
@@ -82,6 +95,7 @@ impl NodeSlot {
         Self {
             active: None,
             fading_out: None,
+            pending_swap: None,
             crossfade_pos: 0,
             swap_count: 0,
             params: [0.0; MAX_PARAMS],
@@ -101,6 +115,55 @@ impl NodeSlot {
         if let Some(n) = self.fading_out.as_mut() {
             n.set_param(index, value);
         }
+        if let Some(n) = self.pending_swap.as_mut() {
+            n.set_param(index, value);
+        }
+    }
+
+    fn apply_cached_params(&self, target: &mut WasmNode) {
+        for (p_idx, (&val, &is_set)) in self.params.iter().zip(self.has_param.iter()).enumerate() {
+            if is_set {
+                target.set_param(p_idx as u32, val);
+            }
+        }
+    }
+}
+
+/// Protection native en fin de chaîne : filtre DC-Blocker + limiteur doux (-1 dBFS).
+/// Empêche tout module WASM (ou généré par IA) de produire un offset DC ou un pic destructeur.
+struct SafetyStage {
+    dc_x1: f32,
+    dc_y1: f32,
+}
+
+impl SafetyStage {
+    fn new() -> Self {
+        Self {
+            dc_x1: 0.0,
+            dc_y1: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn process(&mut self, input: f32) -> (f32, bool) {
+        let x = if input.is_finite() { input } else { 0.0 };
+        // DC blocker 1er ordre (~10 Hz à 48 kHz)
+        let y = x - self.dc_x1 + 0.9985 * self.dc_y1;
+        self.dc_x1 = x;
+        self.dc_y1 = y;
+
+        // Soft limiter progressif au-delà de 0.78, plafond strict à ~0.89 (-1 dBFS)
+        const THRESHOLD: f32 = 0.78;
+        const CEILING: f32 = 0.89;
+        let abs_y = y.abs();
+        if abs_y <= THRESHOLD {
+            (y, false)
+        } else {
+            let excess = abs_y - THRESHOLD;
+            let headroom = CEILING - THRESHOLD;
+            let compressed = THRESHOLD + headroom * (excess / (excess + headroom));
+            (y.signum() * compressed.min(CEILING), true)
+        }
     }
 }
 
@@ -114,17 +177,23 @@ pub struct RealtimeCore {
     cables: [Option<PatchCable>; MAX_CABLES],
     cable_count: usize,
     output_node: usize,
+    probe_node: Option<usize>,
     crossfade_samples: usize,
+    quantized_swap: bool,
 
+    sample_rate: f32,
     playing: bool,
     bpm: f32,
     sample_pos: u64,
+    last_beat_idx: u64,
+    safety: SafetyStage,
 
     // Buffers pré-alloués pour l'évaluation du graphe (jamais d'allocation sur le thread RT)
     node_inputs: [[[f32; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
     node_outputs: [[[f32; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
     scratch_new: [[f32; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS],
     scratch_old: [[f32; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS],
+    node_peaks: [f32; MAX_NODES],
 }
 
 impl RealtimeCore {
@@ -144,19 +213,24 @@ impl RealtimeCore {
             cables: [None; MAX_CABLES],
             cable_count: 0,
             output_node: 2, // Par défaut : sortie sur Node 2 (svf-filter)
+            probe_node: None,
             crossfade_samples: crossfade_samples.max(1),
+            quantized_swap: false,
+            sample_rate: 48_000.0,
             playing: true,
             bpm: 124.0,
             sample_pos: 0,
+            last_beat_idx: 0,
+            safety: SafetyStage::new(),
             node_inputs: [[[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
             node_outputs: [[[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
             scratch_new: [[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS],
             scratch_old: [[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS],
+            node_peaks: [0.0; MAX_NODES],
         };
 
         // Patch DAG Phase 2 par défaut :
         // Node 0 (clock-logic) -> Node 1 (fm-voice) -> Node 2 (svf-filter) -> OUT
-        // ch0: Gate, ch1: Pitch CV, ch2: Accent CV, ch3: Sub-Gate
         core.add_cable(PatchCable {
             from_node: 0,
             from_ch: 0,
@@ -178,7 +252,6 @@ impl RealtimeCore {
             to_ch: 2,
             gain: 1.0,
         });
-        // Audio fm-voice ch0 -> svf-filter ch0
         core.add_cable(PatchCable {
             from_node: 1,
             from_ch: 0,
@@ -186,7 +259,6 @@ impl RealtimeCore {
             to_ch: 0,
             gain: 1.0,
         });
-        // Accent/Mod CV clock-logic ch2 -> svf-filter ch1 (modulation de coupure)
         core.add_cable(PatchCable {
             from_node: 0,
             from_ch: 2,
@@ -196,6 +268,12 @@ impl RealtimeCore {
         });
 
         core
+    }
+
+    pub fn set_sample_rate(&mut self, sr: f32) {
+        if sr > 1000.0 {
+            self.sample_rate = sr;
+        }
     }
 
     pub fn add_cable(&mut self, cable: PatchCable) {
@@ -212,15 +290,34 @@ impl RealtimeCore {
     }
 
     #[inline]
+    fn commit_swap(&mut self, idx: usize, mut new_node: Box<WasmNode>) {
+        let slot = &mut self.nodes[idx];
+        slot.apply_cached_params(&mut new_node);
+        if let Some(prev_fade) = slot.fading_out.take() {
+            let _ = self.trash_tx.push(prev_fade);
+        }
+        slot.fading_out = slot.active.replace(new_node);
+        slot.crossfade_pos = 0;
+        slot.swap_count += 1;
+    }
+
+    #[inline]
     fn drain_commands(&mut self) {
         while let Ok(cmd) = self.cmd_rx.pop() {
             match cmd {
                 AudioCommand::SetPlaying(p) => self.playing = p,
                 AudioCommand::SetBpm(b) => self.bpm = b.clamp(20.0, 300.0),
+                AudioCommand::SetQuantizedSwap(q) => self.quantized_swap = q,
                 AudioCommand::SetOutputNode(id) => {
                     if (id.0 as usize) < MAX_NODES {
                         self.output_node = id.0 as usize;
                     }
+                }
+                AudioCommand::SetProbeNode(opt) => {
+                    self.probe_node = opt.and_then(|id| {
+                        let i = id.0 as usize;
+                        (i < MAX_NODES).then_some(i)
+                    });
                 }
                 AudioCommand::SetNodeParam { node, index, value } => {
                     let idx = node.0 as usize;
@@ -229,59 +326,65 @@ impl RealtimeCore {
                     }
                 }
                 AudioCommand::SetMacro { index, value } => {
-                    // Diffuse les macros globales du Kernel (slots 4..7) à tous les nœuds actifs
                     let param_idx = 4 + index as u32;
                     for slot in &mut self.nodes {
                         slot.set_param(param_idx, value);
                     }
                 }
-                AudioCommand::SwapNode { node, mut new_node } => {
+                AudioCommand::SwapNode { node, new_node } => {
                     let idx = node.0 as usize;
                     if idx >= MAX_NODES {
                         let _ = self.trash_tx.push(new_node);
                         continue;
                     }
-                    let slot = &mut self.nodes[idx];
-                    for (p_idx, (&val, &is_set)) in
-                        slot.params.iter().zip(slot.has_param.iter()).enumerate()
+                    // Si le slot est vide ou si la quantification est désactivée : swap immédiat
+                    if !self.quantized_swap || self.nodes[idx].active.is_none() {
+                        self.commit_swap(idx, new_node);
+                    } else if let Some(prev_pending) =
+                        self.nodes[idx].pending_swap.replace(new_node)
                     {
-                        if is_set {
-                            new_node.set_param(p_idx as u32, val);
-                        }
+                        let _ = self.trash_tx.push(prev_pending);
                     }
-                    if let Some(prev_fade) = slot.fading_out.take() {
-                        let _ = self.trash_tx.push(prev_fade);
-                    }
-                    slot.fading_out = slot.active.replace(new_node);
-                    slot.crossfade_pos = 0;
-                    slot.swap_count += 1;
                 }
             }
         }
     }
 
-    /// Évalue le graphe DAG en ordre topologique (index croissant 0..MAX_NODES) et écrit
-    /// le signal mono maître dans `out_mono`.
+    /// Évalue le graphe DAG en ordre topologique (0..MAX_NODES) et applique la protection
+    /// DC-Blocker + Limiter -1 dBFS sur la sortie maître.
     pub fn render_block(&mut self, out_mono: &mut [f32]) {
         self.drain_commands();
 
         let n = out_mono.len().min(DEFAULT_BLOCK_SIZE);
+        let samples_per_beat = (self.sample_rate * 60.0 / self.bpm.clamp(20.0, 300.0)).max(1.0);
+        let beat_f = self.sample_pos as f32 / samples_per_beat;
+        let beat_idx = beat_f as u64;
+        let beat_phase = beat_f - beat_idx as f32;
+
+        // Déclenchement des swaps quantifiés sur chaque nouveau temps fort
+        if beat_idx > self.last_beat_idx {
+            self.last_beat_idx = beat_idx;
+            for idx in 0..MAX_NODES {
+                if let Some(pending) = self.nodes[idx].pending_swap.take() {
+                    self.commit_swap(idx, pending);
+                }
+            }
+        }
+
         if !self.playing {
             out_mono[..n].fill(0.0);
-            self.push_telemetry(&out_mono[..n]);
+            self.node_peaks.fill(0.0);
+            self.push_telemetry(&out_mono[..n], false, beat_phase);
             return;
         }
 
-        // Remise à zéro des buffers d'entrée du graphe
         for node_in in &mut self.node_inputs {
             for ch in node_in.iter_mut() {
                 ch[..n].fill(0.0);
             }
         }
 
-        // Évaluation topologique nœud par nœud (0 -> MAX_NODES - 1)
         for node_idx in 0..MAX_NODES {
-            // 1. Somme des câbles entrants vers `node_idx`
             for cable in self.cables.iter().take(self.cable_count).flatten() {
                 if cable.to_node == node_idx {
                     let src = &self.node_outputs[cable.from_node][cable.from_ch];
@@ -293,7 +396,6 @@ impl RealtimeCore {
                 }
             }
 
-            // 2. Exécution du nœud (avec crossfade si hot-reload en cours)
             let slot = &mut self.nodes[node_idx];
             let inputs = &self.node_inputs[node_idx];
 
@@ -339,17 +441,38 @@ impl RealtimeCore {
                     }
                 }
             } else {
-                // Nœud vide : bypass ch0 (pratique si un filtre n'est pas encore chargé)
                 for (dst, src) in self.node_outputs[node_idx].iter_mut().zip(inputs.iter()) {
                     dst[..n].copy_from_slice(&src[..n]);
                 }
             }
+
+            // Crête par nœud (ch0) pour télémétrie câbles/cartes
+            let mut n_peak = 0.0f32;
+            for &s in &self.node_outputs[node_idx][0][..n] {
+                n_peak = n_peak.max(s.abs());
+            }
+            self.node_peaks[node_idx] = n_peak;
         }
 
-        // Sortie maître depuis `output_node` canal 0
-        out_mono[..n].copy_from_slice(&self.node_outputs[self.output_node][0][..n]);
+        // Protection finale DC-Blocker + Soft Limiter (-1 dBFS) sur la sortie maître
+        let mut limiter_hit = false;
+        let master_src = &self.node_outputs[self.output_node][0];
+        for (dst, &raw) in out_mono.iter_mut().zip(master_src.iter()).take(n) {
+            let (safe, limited) = self.safety.process(raw);
+            *dst = safe;
+            limiter_hit |= limited;
+        }
+
+        // Signal envoyé à l'oscilloscope : nœud sondé (`Probe`) ou sortie maître
+        let mut scope_slice = [0.0f32; DEFAULT_BLOCK_SIZE];
+        if let Some(p_idx) = self.probe_node {
+            scope_slice[..n].copy_from_slice(&self.node_outputs[p_idx][0][..n]);
+        } else {
+            scope_slice[..n].copy_from_slice(&out_mono[..n]);
+        }
+
         self.sample_pos += n as u64;
-        self.push_telemetry(&out_mono[..n]);
+        self.push_telemetry(&scope_slice[..n], limiter_hit, beat_phase);
     }
 
     /// Remplit un buffer audio entrelacé (ex. stéréo `cpal`) en découpant par blocs fixes.
@@ -375,39 +498,44 @@ impl RealtimeCore {
     }
 
     #[inline]
-    fn push_telemetry(&mut self, block: &[f32]) {
+    fn push_telemetry(&mut self, scope_block: &[f32], limiter_active: bool, beat_phase: f32) {
         let mut peak = 0.0f32;
         let mut sum_sq = 0.0f32;
-        for &s in block {
+        for &s in scope_block {
             let a = s.abs();
             if a > peak {
                 peak = a;
             }
             sum_sq += s * s;
         }
-        let rms = if block.is_empty() {
+        let rms = if scope_block.is_empty() {
             0.0
         } else {
-            (sum_sq / block.len() as f32).sqrt()
+            (sum_sq / scope_block.len() as f32).sqrt()
         };
 
         let mut samples = [0.0f32; DEFAULT_BLOCK_SIZE];
-        let n = block.len().min(DEFAULT_BLOCK_SIZE);
-        samples[..n].copy_from_slice(&block[..n]);
+        let n = scope_block.len().min(DEFAULT_BLOCK_SIZE);
+        samples[..n].copy_from_slice(&scope_block[..n]);
 
         let gate_lanes = core::array::from_fn(|ch| self.node_outputs[0][ch][0]);
         let node_generations =
             core::array::from_fn(|i| self.nodes[i].active.as_ref().map_or(0, |a| a.generation()));
         let node_swaps = core::array::from_fn(|i| self.nodes[i].swap_count);
+        let node_pending_swap = core::array::from_fn(|i| self.nodes[i].pending_swap.is_some());
 
         let telem = TelemetryBlock {
             samples,
             valid_len: n,
             peak,
             rms,
+            limiter_active,
+            beat_phase,
             gate_lanes,
+            node_peaks: self.node_peaks,
             node_generations,
             node_swaps,
+            node_pending_swap,
             playing: self.playing,
             bpm: self.bpm,
         };

@@ -1,0 +1,426 @@
+//! Widgets vectoriels custom GPU (`egui::Painter` sur backend `wgpu`) pour LeVigilant :
+//! - Thème obsidienne / néon haute densité.
+//! - Encodeur rotatif vectoriel à arc lumineux (`draw_rotary_encoder`).
+//! - Oscilloscope à halo phosphore + badge limiteur (`draw_phosphor_scope`).
+//! - Matrice de gates 4 pistes (`draw_gate_matrix`).
+
+use std::collections::VecDeque;
+use std::f32::consts::PI;
+
+use eframe::egui;
+use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+
+pub const BG_OBSIDIAN: Color32 = Color32::from_rgb(9, 13, 18);
+pub const PANEL_DARK: Color32 = Color32::from_rgb(15, 21, 29);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(33, 46, 61);
+pub const NEON_MINT: Color32 = Color32::from_rgb(59, 245, 192);
+pub const NEON_CYAN: Color32 = Color32::from_rgb(82, 185, 255);
+pub const AMBER_GOLD: Color32 = Color32::from_rgb(245, 190, 75);
+pub const NEON_MAGENTA: Color32 = Color32::from_rgb(240, 92, 158);
+pub const ALERT_RED: Color32 = Color32::from_rgb(245, 78, 88);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(132, 154, 178);
+
+/// Applique le thème sombre cyber-modulaire haute précision.
+pub fn apply_cyber_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG_OBSIDIAN;
+    visuals.window_fill = PANEL_DARK;
+    visuals.extreme_bg_color = Color32::from_rgb(6, 9, 13);
+    visuals.faint_bg_color = Color32::from_rgb(18, 25, 34);
+
+    visuals.widgets.noninteractive.bg_fill = PANEL_DARK;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(21, 30, 41);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(42, 58, 76));
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(28, 41, 56);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, NEON_MINT);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
+
+    visuals.widgets.active.bg_fill = Color32::from_rgb(24, 52, 50);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2, NEON_MINT);
+    visuals.widgets.active.corner_radius = CornerRadius::same(5);
+
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(59, 245, 192, 42);
+    visuals.selection.stroke = Stroke::new(1.0, NEON_MINT);
+
+    ctx.set_visuals(visuals);
+}
+
+/// Dessine un encodeur rotatif vectoriel (drag vertical, molette, double-clic = reset).
+/// Retourne `true` si la valeur a changé.
+pub fn draw_rotary_encoder(
+    ui: &mut egui::Ui,
+    slot_num: usize,
+    label: &str,
+    value: &mut f32,
+    default_value: f32,
+    accent: Color32,
+) -> bool {
+    let mut changed = false;
+    let size = Vec2::new(98.0, 92.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+
+    if response.dragged() {
+        let delta = -response.drag_delta().y * 0.0055;
+        let next = (*value + delta).clamp(0.0, 1.0);
+        if (next - *value).abs() > f32::EPSILON {
+            *value = next;
+            changed = true;
+        }
+    }
+    if response.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            let next = (*value + scroll * 0.0012).clamp(0.0, 1.0);
+            if (next - *value).abs() > f32::EPSILON {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+    if response.double_clicked() {
+        *value = default_value.clamp(0.0, 1.0);
+        changed = true;
+    }
+
+    let painter = ui.painter_at(rect);
+
+    // Fond de cellule tactile
+    let bg = if response.dragged() || response.hovered() {
+        Color32::from_rgb(19, 28, 38)
+    } else {
+        PANEL_DARK
+    };
+    let border = if response.dragged() {
+        accent
+    } else if response.hovered() {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140)
+    } else {
+        BORDER_SUBTLE
+    };
+    painter.rect_filled(rect, 7.0, bg);
+    painter.rect_stroke(
+        rect,
+        7.0,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    // En-tête slot (ex. E1  CUTOFF)
+    painter.text(
+        Pos2::new(rect.left() + 7.0, rect.top() + 11.0),
+        egui::Align2::LEFT_CENTER,
+        format!("E{slot_num}"),
+        FontId::monospace(9.5),
+        TEXT_MUTED,
+    );
+    painter.text(
+        Pos2::new(rect.right() - 7.0, rect.top() + 11.0),
+        egui::Align2::RIGHT_CENTER,
+        label,
+        FontId::monospace(10.0),
+        accent,
+    );
+
+    // Géométrie du cadran rotatif (270° : de 135° à 405°)
+    let center = Pos2::new(rect.center().x, rect.top() + 48.0);
+    let radius = 23.0;
+    let start_angle = 0.75 * PI; // bas-gauche
+    let sweep = 1.5 * PI; // 270 degrés
+    let segments = 28;
+
+    // Piste de fond
+    let mut track_pts = Vec::with_capacity(segments + 1);
+    for i in 0..=segments {
+        let a = start_angle + sweep * (i as f32 / segments as f32);
+        track_pts.push(Pos2::new(
+            center.x + a.cos() * radius,
+            center.y + a.sin() * radius,
+        ));
+    }
+    painter.add(Shape::line(
+        track_pts,
+        Stroke::new(3.2, Color32::from_rgb(31, 42, 54)),
+    ));
+
+    // Arc actif lumineux + halo
+    let v = value.clamp(0.0, 1.0);
+    let active_segs = ((segments as f32 * v).round() as usize).max(1);
+    if v > 0.005 {
+        let mut active_pts = Vec::with_capacity(active_segs + 1);
+        for i in 0..=active_segs {
+            let frac = (i as f32 / active_segs as f32) * v;
+            let a = start_angle + sweep * frac;
+            active_pts.push(Pos2::new(
+                center.x + a.cos() * radius,
+                center.y + a.sin() * radius,
+            ));
+        }
+        let glow = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 55);
+        painter.add(Shape::line(active_pts.clone(), Stroke::new(6.5, glow)));
+        painter.add(Shape::line(active_pts, Stroke::new(3.0, accent)));
+    }
+
+    // Corps central du bouton + aiguille
+    painter.circle_filled(center, 15.5, Color32::from_rgb(12, 17, 23));
+    painter.circle_stroke(center, 15.5, Stroke::new(1.0, BORDER_SUBTLE));
+
+    let needle_angle = start_angle + sweep * v;
+    let p_in = Pos2::new(
+        center.x + needle_angle.cos() * 5.0,
+        center.y + needle_angle.sin() * 5.0,
+    );
+    let p_out = Pos2::new(
+        center.x + needle_angle.cos() * 13.5,
+        center.y + needle_angle.sin() * 13.5,
+    );
+    painter.line_segment([p_in, p_out], Stroke::new(2.0, accent));
+
+    // Valeur numérique en bas
+    painter.text(
+        Pos2::new(rect.center().x, rect.bottom() - 10.0),
+        egui::Align2::CENTER_CENTER,
+        format!("{:3.0}%", v * 100.0),
+        FontId::monospace(10.5),
+        Color32::from_rgb(215, 228, 240),
+    );
+
+    changed
+}
+
+/// Métriques affichées en incrustation HUD dans l'oscilloscope.
+pub struct ScopeView<'a> {
+    pub width: f32,
+    pub scope_buf: &'a VecDeque<f32>,
+    pub scope_window: usize,
+    pub probe_label: &'a str,
+    pub peak: f32,
+    pub rms: f32,
+    pub limiter_active: bool,
+}
+
+/// Dessine l'oscilloscope temps réel avec halo phosphore et HUD PEAK/RMS/LIM.
+pub fn draw_phosphor_scope(ui: &mut egui::Ui, view: ScopeView<'_>) {
+    let ScopeView {
+        width,
+        scope_buf,
+        scope_window,
+        probe_label,
+        peak,
+        rms,
+        limiter_active,
+    } = view;
+    let desired = Vec2::new(width, 162.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, 7.0, Color32::from_rgb(7, 11, 15));
+    painter.rect_stroke(
+        rect,
+        7.0,
+        Stroke::new(1.0, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    // Graticule discret
+    let grid_col = Color32::from_rgb(19, 28, 37);
+    for i in 1..4 {
+        let y = rect.top() + rect.height() * (i as f32 / 4.0);
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + 2.0, y),
+                Pos2::new(rect.right() - 2.0, y),
+            ],
+            Stroke::new(1.0, grid_col),
+        );
+    }
+    for i in 1..8 {
+        let x = rect.left() + rect.width() * (i as f32 / 8.0);
+        painter.line_segment(
+            [
+                Pos2::new(x, rect.top() + 2.0),
+                Pos2::new(x, rect.bottom() - 2.0),
+            ],
+            Stroke::new(1.0, grid_col),
+        );
+    }
+
+    // Trigger montant sur passage à zéro
+    let len = scope_buf.len();
+    if len >= scope_window + 2 {
+        let search_limit = len - scope_window;
+        let mut start_idx = search_limit / 2;
+        for i in 1..search_limit {
+            if scope_buf[i - 1] <= 0.0 && scope_buf[i] > 0.0 {
+                start_idx = i;
+                break;
+            }
+        }
+
+        let center_y = rect.center().y;
+        let half_h = rect.height() * 0.42;
+        let mut points = Vec::with_capacity(scope_window);
+        for i in 0..scope_window {
+            let s = scope_buf[start_idx + i].clamp(-1.0, 1.0);
+            let x = rect.left() + (i as f32 / (scope_window - 1) as f32) * rect.width();
+            let y = center_y - s * half_h;
+            points.push(Pos2::new(x, y));
+        }
+
+        // Double passe : halo phosphore doux + trace centrale nette
+        let bloom = Color32::from_rgba_unmultiplied(59, 245, 192, 42);
+        painter.add(Shape::line(points.clone(), Stroke::new(5.5, bloom)));
+        painter.add(Shape::line(points, Stroke::new(1.7, NEON_MINT)));
+    }
+
+    // HUD incrusté en haut de l'oscilloscope
+    let peak_db = if peak > 1e-6 {
+        20.0 * peak.log10()
+    } else {
+        -96.0
+    };
+    let rms_db = if rms > 1e-6 {
+        20.0 * rms.log10()
+    } else {
+        -96.0
+    };
+
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.top() + 12.0),
+        egui::Align2::LEFT_CENTER,
+        format!("SCOPE // {probe_label}"),
+        FontId::monospace(10.5),
+        NEON_CYAN,
+    );
+    painter.text(
+        Pos2::new(rect.right() - 62.0, rect.top() + 12.0),
+        egui::Align2::RIGHT_CENTER,
+        format!("PK {peak_db:+.1} dB  RMS {rms_db:+.1} dB"),
+        FontId::monospace(10.0),
+        TEXT_MUTED,
+    );
+
+    // Badge Limiteur Sécurité (-1 dBFS)
+    let lim_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 52.0, rect.top() + 5.0),
+        Vec2::new(44.0, 14.0),
+    );
+    let (lim_bg, lim_fg) = if limiter_active {
+        (
+            Color32::from_rgba_unmultiplied(245, 190, 75, 65),
+            AMBER_GOLD,
+        )
+    } else {
+        (
+            Color32::from_rgb(16, 23, 31),
+            Color32::from_rgb(72, 92, 112),
+        )
+    };
+    painter.rect_filled(lim_rect, 3.0, lim_bg);
+    painter.text(
+        lim_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "LIM",
+        FontId::monospace(9.5),
+        lim_fg,
+    );
+}
+
+/// Dessine la matrice de gates / CV 4 pistes défilante (façon analyseur logique Sentinel 2).
+pub fn draw_gate_matrix(ui: &mut egui::Ui, width: f32, gate_history: &VecDeque<[f32; 4]>) {
+    let desired = Vec2::new(width, 162.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, 7.0, Color32::from_rgb(7, 11, 15));
+    painter.rect_stroke(
+        rect,
+        7.0,
+        Stroke::new(1.0, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let lane_labels = ["GATE", "PTCH", "ACC", "XOR"];
+    let lane_colors = [NEON_MINT, NEON_CYAN, AMBER_GOLD, NEON_MAGENTA];
+
+    let label_w = 46.0;
+    let plot_left = rect.left() + label_w;
+    let plot_w = (rect.width() - label_w - 8.0).max(10.0);
+    let lane_h = rect.height() / 4.0;
+    let cols = gate_history.len().max(1);
+    let cell_w = plot_w / cols as f32;
+
+    for (lane, (&name, &base_col)) in lane_labels.iter().zip(lane_colors.iter()).enumerate() {
+        let y0 = rect.top() + lane as f32 * lane_h;
+        if lane > 0 {
+            painter.line_segment(
+                [
+                    Pos2::new(rect.left() + 4.0, y0),
+                    Pos2::new(rect.right() - 4.0, y0),
+                ],
+                Stroke::new(1.0, Color32::from_rgb(18, 26, 35)),
+            );
+        }
+
+        painter.text(
+            Pos2::new(rect.left() + 8.0, y0 + lane_h * 0.5),
+            egui::Align2::LEFT_CENTER,
+            name,
+            FontId::monospace(10.0),
+            base_col,
+        );
+
+        for (col, frame) in gate_history.iter().enumerate() {
+            let v = frame[lane].clamp(0.0, 1.0);
+            if v > 0.03 {
+                let bar_h = (lane_h - 8.0) * v;
+                let x = plot_left + col as f32 * cell_w;
+                let cell = Rect::from_min_size(
+                    Pos2::new(x, y0 + lane_h - 4.0 - bar_h),
+                    Vec2::new((cell_w - 1.0).max(1.4), bar_h),
+                );
+                let alpha = (65.0 + v * 190.0) as u8;
+                let col_rgba = Color32::from_rgba_unmultiplied(
+                    base_col.r(),
+                    base_col.g(),
+                    base_col.b(),
+                    alpha,
+                );
+                painter.rect_filled(cell, 1.5, col_rgba);
+            }
+        }
+    }
+}
+
+/// Dessine un connecteur de flux animé entre deux cartes du graphe DAG.
+pub fn draw_cable_connector(ui: &mut egui::Ui, energy: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(26.0, 58.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let y = rect.center().y;
+    let p0 = Pos2::new(rect.left(), y);
+    let p1 = Pos2::new(rect.right(), y);
+
+    let e = energy.clamp(0.0, 1.0);
+    let glow =
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (35.0 + e * 120.0) as u8);
+    let core =
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (110.0 + e * 145.0) as u8);
+
+    painter.line_segment([p0, p1], Stroke::new(5.0, glow));
+    painter.line_segment([p0, p1], Stroke::new(1.8, core));
+
+    // Flèche directionnelle
+    let tip = Pos2::new(rect.right() - 2.0, y);
+    painter.line_segment(
+        [Pos2::new(tip.x - 5.0, y - 4.0), tip],
+        Stroke::new(1.6, core),
+    );
+    painter.line_segment(
+        [Pos2::new(tip.x - 5.0, y + 4.0), tip],
+        Stroke::new(1.6, core),
+    );
+}

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -17,6 +18,8 @@ use crate::NodeId;
 use crate::realtime::AudioCommand;
 use crate::wasm_node::WasmNode;
 
+const MAX_REVERT_HISTORY: usize = 5;
+
 /// Événements de statut remontés par le thread Coordinator/Hot-Reloader vers l'UI.
 #[derive(Clone, Debug)]
 pub enum ReloadEvent {
@@ -25,6 +28,7 @@ pub enum ReloadEvent {
         generation: u64,
         bytes: usize,
         path: String,
+        is_revert: bool,
     },
     Error {
         node: NodeId,
@@ -41,7 +45,7 @@ pub struct NodeWatchSpec {
     pub initial_params: [f32; MAX_PARAMS],
 }
 
-/// Gère le chargement WASM multi-nœuds, la surveillance fichier (`notify`) et le cache des paramètres.
+/// Gère le chargement WASM multi-nœuds, l'historique de rollback (`Revert`) et le cache des paramètres.
 pub struct HotReloadCoordinator {
     wasm_engine: Engine,
     specs: Vec<NodeWatchSpec>,
@@ -49,6 +53,7 @@ pub struct HotReloadCoordinator {
     block_size: usize,
     generations: [u64; MAX_NODES],
     cached_params: [[f32; MAX_PARAMS]; MAX_NODES],
+    history: [VecDeque<Vec<u8>>; MAX_NODES],
 }
 
 impl HotReloadCoordinator {
@@ -69,11 +74,17 @@ impl HotReloadCoordinator {
             block_size,
             generations: [0; MAX_NODES],
             cached_params,
+            history: core::array::from_fn(|_| VecDeque::with_capacity(MAX_REVERT_HISTORY)),
         })
     }
 
     pub fn specs(&self) -> &[NodeWatchSpec] {
         &self.specs
+    }
+
+    pub fn can_revert(&self, node: NodeId) -> bool {
+        let idx = node.0 as usize;
+        idx < MAX_NODES && self.history[idx].len() > 1
     }
 
     pub fn set_cached_param(&mut self, node: NodeId, index: u32, value: f32) {
@@ -101,7 +112,7 @@ impl HotReloadCoordinator {
             .collect()
     }
 
-    /// Recharge un nœud précis hors thread audio et pousse `AudioCommand::SwapNode`.
+    /// Recharge un nœud précis depuis le disque et archive son binaire dans l'historique `Revert`.
     pub fn load_node(&mut self, node: NodeId, cmd_tx: &mut Producer<AudioCommand>) -> ReloadEvent {
         let Some(path) = self
             .specs
@@ -115,8 +126,26 @@ impl HotReloadCoordinator {
             };
         };
 
-        match self.try_load(node, &path) {
-            Ok((wasm_node, bytes)) => {
+        let bytes = match std::fs::read(&path)
+            .with_context(|| format!("impossible de lire '{}'", path.display()))
+        {
+            Ok(b) => b,
+            Err(e) => {
+                return ReloadEvent::Error {
+                    node,
+                    message: format!("{e:#}"),
+                };
+            }
+        };
+
+        match self.instantiate_bytes(node, &bytes) {
+            Ok(wasm_node) => {
+                let idx = node.0 as usize;
+                if self.history[idx].len() >= MAX_REVERT_HISTORY {
+                    self.history[idx].pop_front();
+                }
+                self.history[idx].push_back(bytes.clone());
+
                 let generation = wasm_node.generation();
                 if cmd_tx
                     .push(AudioCommand::SwapNode {
@@ -133,8 +162,9 @@ impl HotReloadCoordinator {
                     ReloadEvent::Loaded {
                         node,
                         generation,
-                        bytes,
+                        bytes: bytes.len(),
                         path: path.display().to_string(),
+                        is_revert: false,
                     }
                 }
             }
@@ -145,21 +175,68 @@ impl HotReloadCoordinator {
         }
     }
 
-    fn try_load(&mut self, node: NodeId, path: &Path) -> Result<(WasmNode, usize)> {
+    /// Revient instantanément à la génération WASM précédente pour ce nœud (crossfade sans clic).
+    pub fn revert_node(
+        &mut self,
+        node: NodeId,
+        cmd_tx: &mut Producer<AudioCommand>,
+    ) -> ReloadEvent {
         let idx = node.0 as usize;
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("impossible de lire '{}'", path.display()))?;
+        if idx >= MAX_NODES || self.history[idx].len() < 2 {
+            return ReloadEvent::Error {
+                node,
+                message: "aucune génération précédente disponible pour Revert".to_string(),
+            };
+        }
+
+        // Retirer la version courante et récupérer la précédente
+        let _ = self.history[idx].pop_back();
+        let prev_bytes = self.history[idx].back().cloned().unwrap_or_default();
+
+        match self.instantiate_bytes(node, &prev_bytes) {
+            Ok(wasm_node) => {
+                let generation = wasm_node.generation();
+                if cmd_tx
+                    .push(AudioCommand::SwapNode {
+                        node,
+                        new_node: Box::new(wasm_node),
+                    })
+                    .is_err()
+                {
+                    ReloadEvent::Error {
+                        node,
+                        message: "file AudioCommand saturée lors du Revert".to_string(),
+                    }
+                } else {
+                    ReloadEvent::Loaded {
+                        node,
+                        generation,
+                        bytes: prev_bytes.len(),
+                        path: "history-rollback".to_string(),
+                        is_revert: true,
+                    }
+                }
+            }
+            Err(e) => ReloadEvent::Error {
+                node,
+                message: format!("{e:#}"),
+            },
+        }
+    }
+
+    fn instantiate_bytes(&mut self, node: NodeId, bytes: &[u8]) -> Result<WasmNode> {
+        let idx = node.0 as usize;
         let next_gen = self.generations[idx] + 1;
         let instance = WasmNode::from_bytes(
             &self.wasm_engine,
-            &bytes,
+            bytes,
             self.sample_rate,
             self.block_size,
             &self.cached_params[idx],
             next_gen,
         )?;
         self.generations[idx] = next_gen;
-        Ok((instance, bytes.len()))
+        Ok(instance)
     }
 }
 

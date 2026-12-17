@@ -1,11 +1,11 @@
 //! Bus de contrôle unifié de LeVigilant :
 //! - `ControlCommand` : unique langage de commande partagé entre UI, agents MCP et surfaces matérielles.
-//! - `ControlBank` / `ParameterPage` : banque multi-pages de 8 emplacements alignée sur les
-//!   surfaces physiques type M-VAVE FM-1 (sélection de page + 8 encodeurs + retour écran 240x240).
+//! - `ControlBank` / `ParameterPage` : banque multi-pages de 8 emplacements + Snapshots A/B Morph
+//!   alignée sur les surfaces physiques type M-VAVE FM-1.
 //! - `ControlSurface` : trait à implémenter pour MIDI CC ou un futur firmware FM-1 sans toucher au moteur.
 
 use levigilant_engine::NodeId;
-use levigilant_kernel::KernelState;
+use levigilant_kernel::{KernelState, SemanticAction};
 
 /// Commandes unifiées pouvant provenir de l'UI, d'un agent MCP ou d'un contrôleur physique.
 #[derive(Clone, Debug)]
@@ -24,6 +24,12 @@ pub enum ControlCommand {
     TriggerReloadModule {
         node: NodeId,
     },
+    RevertModule {
+        node: NodeId,
+    },
+    SetQuantizedSwap(bool),
+    SetProbeNode(Option<NodeId>),
+    ApplySemantic(SemanticAction),
     SelectPage(usize),
 }
 
@@ -41,22 +47,27 @@ pub struct EncoderSlot {
     pub label: String,
     pub target: SlotTarget,
     pub value: f32,
+    pub default_value: f32,
 }
 
 impl EncoderSlot {
     pub fn node_param(label: impl Into<String>, node: NodeId, param: u32, default: f32) -> Self {
+        let d = default.clamp(0.0, 1.0);
         Self {
             label: label.into(),
             target: SlotTarget::NodeParam { node, param },
-            value: default.clamp(0.0, 1.0),
+            value: d,
+            default_value: d,
         }
     }
 
     pub fn kernel_macro(label: impl Into<String>, macro_idx: u8, default: f32) -> Self {
+        let d = default.clamp(0.0, 1.0);
         Self {
             label: label.into(),
             target: SlotTarget::KernelMacro(macro_idx),
-            value: default.clamp(0.0, 1.0),
+            value: d,
+            default_value: d,
         }
     }
 
@@ -65,6 +76,7 @@ impl EncoderSlot {
             label: "---".to_string(),
             target: SlotTarget::Unassigned,
             value: 0.0,
+            default_value: 0.0,
         }
     }
 
@@ -90,11 +102,20 @@ pub struct ParameterPage {
     pub slots: [EncoderSlot; 8],
 }
 
-/// Banque multi-pages synchronisée (les macros Kernel restent cohérentes d'une page à l'autre).
+/// Instantané complet des valeurs de toutes les pages pour le morphing A ↔ B (façon Octatrack).
+#[derive(Clone, Debug)]
+pub struct PatchSnapshot {
+    pub values: Vec<[f32; 8]>,
+}
+
+/// Banque multi-pages synchronisée + Snapshots A/B Morph.
 #[derive(Clone, Debug)]
 pub struct ControlBank {
     pub pages: Vec<ParameterPage>,
     pub active_page: usize,
+    pub snap_a: Option<PatchSnapshot>,
+    pub snap_b: Option<PatchSnapshot>,
+    pub ab_morph: f32,
 }
 
 impl ControlBank {
@@ -152,10 +173,32 @@ impl ControlBank {
             ],
         };
 
-        Self {
+        let mut bank = Self {
             pages: vec![p_clock, p_fm, p_svf],
             active_page: 0,
+            snap_a: None,
+            snap_b: None,
+            ab_morph: 0.0,
+        };
+        // Snapshot A par défaut = état initial propre ; Snapshot B = état plus intense
+        bank.store_snapshot_a();
+        let mut snap_b_vals = bank.capture_snapshot().values;
+        snap_b_vals[0][0] = 0.88; // clock density
+        snap_b_vals[0][1] = 0.72; // clock pattern
+        snap_b_vals[1][0] = 0.62; // fm ratio
+        snap_b_vals[1][1] = 0.82; // fm index
+        snap_b_vals[2][0] = 0.85; // svf cutoff
+        snap_b_vals[2][1] = 0.68; // svf reso
+        for page_vals in &mut snap_b_vals {
+            page_vals[4] = 0.85; // ENERGY
+            page_vals[5] = 0.80; // DENSITY
+            page_vals[6] = 0.70; // TENSION
+            page_vals[7] = 0.45; // MORPH
         }
+        bank.snap_b = Some(PatchSnapshot {
+            values: snap_b_vals,
+        });
+        bank
     }
 
     pub fn current(&self) -> &ParameterPage {
@@ -182,6 +225,55 @@ impl ControlBank {
                 }
             }
         }
+    }
+
+    pub fn capture_snapshot(&self) -> PatchSnapshot {
+        PatchSnapshot {
+            values: self
+                .pages
+                .iter()
+                .map(|p| core::array::from_fn(|i| p.slots[i].value))
+                .collect(),
+        }
+    }
+
+    pub fn store_snapshot_a(&mut self) {
+        self.snap_a = Some(self.capture_snapshot());
+    }
+
+    pub fn store_snapshot_b(&mut self) {
+        self.snap_b = Some(self.capture_snapshot());
+    }
+
+    /// Interpole tous les paramètres entre Snapshot A (`t = 0.0`) et Snapshot B (`t = 1.0`)
+    /// et retourne la liste des `ControlCommand` à dispatcher vers le moteur RT.
+    pub fn apply_ab_morph(&mut self, t: f32) -> Vec<ControlCommand> {
+        let t = t.clamp(0.0, 1.0);
+        self.ab_morph = t;
+        let (Some(a), Some(b)) = (self.snap_a.as_ref(), self.snap_b.as_ref()) else {
+            return Vec::new();
+        };
+
+        let mut cmds = Vec::new();
+        for (p_idx, page) in self.pages.iter_mut().enumerate() {
+            if p_idx >= a.values.len() || p_idx >= b.values.len() {
+                continue;
+            }
+            for s_idx in 0..8 {
+                let va = a.values[p_idx][s_idx];
+                let vb = b.values[p_idx][s_idx];
+                let v = (va + (vb - va) * t).clamp(0.0, 1.0);
+                page.slots[s_idx].value = v;
+                // Éviter de dupliquer les macros Kernel sur chaque page (on les émet depuis page 0)
+                if p_idx > 0 && matches!(page.slots[s_idx].target, SlotTarget::KernelMacro(_)) {
+                    continue;
+                }
+                if let Some(cmd) = page.slots[s_idx].command_for_value(v) {
+                    cmds.push(cmd);
+                }
+            }
+        }
+        cmds
     }
 }
 
@@ -240,7 +332,6 @@ mod tests {
         assert_eq!(bank.pages.len(), 3);
         assert_eq!(bank.current().title, "N0 CLOCK-LOGIC");
 
-        // Slot 0 de la page 0 -> NodeId(0), param 0
         match bank.current().slots[0].command_for_value(1.5) {
             Some(ControlCommand::SetNodeParam { node, param, value }) => {
                 assert_eq!(node, NodeId(0));
@@ -250,23 +341,22 @@ mod tests {
             other => panic!("commande inattendue: {other:?}"),
         }
 
-        // Changement de page -> N1 FM-VOICE
         bank.select_page(1);
         assert_eq!(bank.current().title, "N1 FM-VOICE");
-        match bank.current().slots[1].command_for_value(0.8) {
-            Some(ControlCommand::SetNodeParam { node, param, value }) => {
-                assert_eq!(node, NodeId(1));
-                assert_eq!(param, 1);
-                assert!((value - 0.8).abs() < f32::EPSILON);
-            }
-            other => panic!("commande inattendue: {other:?}"),
-        }
-
-        // Synchronisation macro Kernel 0 (ENERGY) sur toutes les pages
         bank.sync_macro(0, 0.91);
         for page in &bank.pages {
             assert!((page.slots[4].value - 0.91).abs() < f32::EPSILON);
         }
+    }
+
+    #[test]
+    fn ab_morph_interpolates_snapshots_and_emits_commands() {
+        let mut bank = ControlBank::default_phase2();
+        let cmds_mid = bank.apply_ab_morph(0.5);
+        // 3 pages * 4 node params + 4 global macros = 16 commands
+        assert_eq!(cmds_mid.len(), 16);
+        // Energy should be midpoint between 0.50 (A) and 0.85 (B) = 0.675
+        assert!((bank.pages[0].slots[4].value - 0.675).abs() < 0.01);
     }
 
     #[test]

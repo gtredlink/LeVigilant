@@ -1,9 +1,12 @@
 //! Cockpit temps réel GPU de LeVigilant (`eframe` / `egui` sur backend `wgpu`).
 //!
-//! Phase 2 :
-//! - Rack DAG multi-nœuds (`clock-logic -> fm-voice -> svf-filter -> OUT`) avec hot-reload par nœud.
-//! - Oscilloscope maître + Matrice de gates temps réel (4 pistes).
-//! - Banque multi-pages 8-slots alignée sur le futur M-VAVE FM-1.
+//! Interface cyber-modulaire :
+//! - Rack DAG interactif avec câbles lumineux animés, VU par nœud, `PROBE`, `Rebuild`, `Reload`, `Revert`.
+//! - Oscilloscope à halo phosphore (+ badge Limiter -1 dBFS) & Matrice de gates 4 pistes.
+//! - Encodeurs rotatifs vectoriels 8-slots (alignés M-VAVE FM-1) + Pads sémantiques + Morph A ↔ B.
+//! - Barre d'intention rapide (`N`) prête pour le futur serveur MCP Phase 3.
+
+mod widgets;
 
 use std::collections::VecDeque;
 use std::process::Command;
@@ -15,14 +18,20 @@ use std::sync::{
 use std::thread;
 
 use eframe::egui;
-use egui::{Color32, Pos2, Rect, RichText, Stroke, Vec2};
+use egui::{Color32, Rect, RichText, Vec2};
 use levigilant_abi::ABI_VERSION;
 use levigilant_control::{ControlBank, ControlCommand, SurfaceFeedback};
 use levigilant_engine::{
     AudioCommand, HotReloadCoordinator, NodeId, ReloadEvent, TelemetryBlock, WasmNode, drain_trash,
 };
-use levigilant_kernel::KernelState;
+use levigilant_kernel::{KernelState, SemanticAction};
 use rtrb::{Consumer, Producer};
+
+use crate::widgets::{
+    ALERT_RED, AMBER_GOLD, BORDER_SUBTLE, NEON_CYAN, NEON_MAGENTA, NEON_MINT, PANEL_DARK,
+    ScopeView, TEXT_MUTED, apply_cyber_theme, draw_cable_connector, draw_gate_matrix,
+    draw_phosphor_scope, draw_rotary_encoder,
+};
 
 const SCOPE_HISTORY: usize = 1024;
 const SCOPE_WINDOW: usize = 512;
@@ -50,12 +59,15 @@ pub struct LeVigilantApp {
     kernel: KernelState,
     bank: ControlBank,
     audio_status: String,
+    quantized_swap: bool,
+    probe_node: Option<NodeId>,
 
     scope_buf: VecDeque<f32>,
     gate_history: VecDeque<[f32; 4]>,
     gate_decim: usize,
     last_telem: TelemetryBlock,
     logs: VecDeque<String>,
+    intent_input: String,
     build_rx: Option<mpsc::Receiver<(Option<NodeId>, String)>>,
     building: bool,
 }
@@ -64,8 +76,8 @@ impl LeVigilantApp {
     pub fn new(mut init: CockpitInit) -> Self {
         let mut logs = VecDeque::with_capacity(64);
         logs.push_back(format!("Audio : {}", init.audio_status));
+        logs.push_back("Protection active : DC-Blocker + Soft Limiter (-1 dBFS)".to_string());
 
-        // Chargement initial de tous les nœuds du graphe DAG
         for ev in init.coordinator.load_all(&mut init.cmd_tx) {
             match ev {
                 ReloadEvent::Loaded {
@@ -73,6 +85,7 @@ impl LeVigilantApp {
                     generation,
                     bytes,
                     path,
+                    ..
                 } => logs.push_back(format!(
                     "[OK] N{} chargé (gen #{generation}, {bytes} B) : {path}",
                     node.0
@@ -85,7 +98,7 @@ impl LeVigilantApp {
 
         let kernel = KernelState {
             playing: true,
-            active_section: "DAG PHASE-2 LIVE".to_string(),
+            active_section: "CARRY".to_string(),
             ..Default::default()
         };
 
@@ -105,11 +118,14 @@ impl LeVigilantApp {
             kernel,
             bank: ControlBank::default_phase2(),
             audio_status: init.audio_status,
+            quantized_swap: false,
+            probe_node: None,
             scope_buf,
             gate_history,
             gate_decim: 0,
             last_telem: TelemetryBlock::default(),
             logs,
+            intent_input: String::new(),
             build_rx: None,
             building: false,
         }
@@ -155,6 +171,36 @@ impl LeVigilantApp {
             ControlCommand::TriggerReloadModule { node } => {
                 self.reload_node(node);
             }
+            ControlCommand::RevertModule { node } => {
+                self.revert_node(node);
+            }
+            ControlCommand::SetQuantizedSwap(q) => {
+                self.quantized_swap = q;
+                let _ = self.cmd_tx.push(AudioCommand::SetQuantizedSwap(q));
+                self.push_log(if q {
+                    "[SYNC] Hot-reload quantifié au temps fort ACTIVÉ"
+                } else {
+                    "[SYNC] Hot-reload immédiat (crossfade 256 samples)"
+                });
+            }
+            ControlCommand::SetProbeNode(opt) => {
+                self.probe_node = opt;
+                let _ = self.cmd_tx.push(AudioCommand::SetProbeNode(opt));
+            }
+            ControlCommand::ApplySemantic(action) => {
+                let vals = self.kernel.apply_semantic(action);
+                for (i, v) in vals.into_iter().enumerate() {
+                    self.dispatch_command(ControlCommand::SetMacro {
+                        index: i as u8,
+                        value: v,
+                    });
+                }
+                self.push_log(format!(
+                    "[KERNEL] {} -> section '{}'",
+                    action.label(),
+                    self.kernel.active_section
+                ));
+            }
             ControlCommand::SelectPage(idx) => {
                 self.bank.select_page(idx);
             }
@@ -169,14 +215,89 @@ impl LeVigilantApp {
                 bytes,
                 ..
             } => {
+                let mode = if self.quantized_swap {
+                    "armé sur prochain temps"
+                } else {
+                    "swap sans clic"
+                };
                 self.push_log(format!(
-                    "[HOT-RELOAD] N{} swap sans clic -> gen #{generation} ({bytes} B)",
+                    "[HOT-RELOAD] N{} ({mode}) -> gen #{generation} ({bytes} B)",
                     node.0
                 ));
             }
             ReloadEvent::Error { node, message } => {
                 self.push_log(format!("[ERREUR RELOAD N{}] {message}", node.0));
             }
+        }
+    }
+
+    fn revert_node(&mut self, node: NodeId) {
+        match self.coordinator.revert_node(node, &mut self.cmd_tx) {
+            ReloadEvent::Loaded {
+                node,
+                generation,
+                bytes,
+                ..
+            } => {
+                self.push_log(format!(
+                    "[REVERT] N{} retour génération précédente -> gen #{generation} ({bytes} B)",
+                    node.0
+                ));
+            }
+            ReloadEvent::Error { node, message } => {
+                self.push_log(format!("[REVERT N{}] {message}", node.0));
+            }
+        }
+    }
+
+    fn execute_intent(&mut self, raw: &str) {
+        let q = raw.trim().to_lowercase();
+        if q.is_empty() {
+            return;
+        }
+        self.push_log(format!("[INTENT] > {raw}"));
+
+        if q.contains("build") || q.contains("monte") || q.contains("fill") {
+            self.dispatch_command(ControlCommand::ApplySemantic(SemanticAction::Build));
+        } else if q.contains("break") || q.contains("calm") || q.contains("pose") {
+            self.dispatch_command(ControlCommand::ApplySemantic(SemanticAction::Break));
+        } else if q.contains("dark") || q.contains("sombre") {
+            self.dispatch_command(ControlCommand::ApplySemantic(SemanticAction::Darker));
+        } else if q.contains("sparse") || q.contains("aere") || q.contains("moins") {
+            self.dispatch_command(ControlCommand::ApplySemantic(SemanticAction::Sparser));
+        } else if q.contains("energy") || q.contains("plus") || q.contains("drive") {
+            self.dispatch_command(ControlCommand::ApplySemantic(SemanticAction::BoostEnergy));
+        } else if q.contains("reset") {
+            self.dispatch_command(ControlCommand::ApplySemantic(SemanticAction::Reset));
+        } else if q.contains("acid") {
+            self.dispatch_command(ControlCommand::SetNodeParam {
+                node: NodeId(2),
+                param: 1,
+                value: 0.82,
+            });
+            self.dispatch_command(ControlCommand::SetNodeParam {
+                node: NodeId(2),
+                param: 2,
+                value: 0.72,
+            });
+            self.bank.pages[2].slots[1].value = 0.82;
+            self.bank.pages[2].slots[2].value = 0.72;
+            self.push_log("[INTENT] Filtre SVF réglé en mode ACID (RESO 82%, DRIVE 72%)");
+        } else if q.contains("fast") || q.contains("vite") {
+            let next = (self.kernel.bpm + 10.0).min(240.0);
+            self.dispatch_command(ControlCommand::SetBpm(next));
+        } else if q.contains("slow") || q.contains("lent") {
+            let next = (self.kernel.bpm - 10.0).max(50.0);
+            self.dispatch_command(ControlCommand::SetBpm(next));
+        } else if q.contains("quant") {
+            self.dispatch_command(ControlCommand::SetQuantizedSwap(!self.quantized_swap));
+        } else if q.contains("revert") {
+            let active_node = NodeId(self.bank.active_page as u32);
+            self.dispatch_command(ControlCommand::RevertModule { node: active_node });
+        } else {
+            self.push_log(
+                "[INTENT] Mots-clés locaux : build, break, darker, sparser, energy, acid, faster, slower, quant, revert, reset (MCP IA en Phase 3)",
+            );
         }
     }
 
@@ -246,7 +367,6 @@ impl LeVigilantApp {
                 }
                 self.scope_buf.push_back(s);
             }
-            // Décimation légère pour que la matrice de gates défile à une vitesse lisible
             self.gate_decim += 1;
             if self.gate_decim >= 6 {
                 self.gate_decim = 0;
@@ -280,124 +400,6 @@ impl LeVigilantApp {
             }
         }
     }
-
-    fn draw_oscilloscope(&self, ui: &mut egui::Ui, width: f32) {
-        let desired = Vec2::new(width, 155.0);
-        let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-
-        painter.rect_filled(rect, 4.0, Color32::from_rgb(10, 14, 18));
-        painter.rect_stroke(
-            rect,
-            4.0,
-            Stroke::new(1.0, Color32::from_rgb(38, 52, 66)),
-            egui::StrokeKind::Inside,
-        );
-
-        let grid_color = Color32::from_rgb(24, 34, 44);
-        for i in 1..4 {
-            let y = rect.top() + rect.height() * (i as f32 / 4.0);
-            painter.line_segment(
-                [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-                Stroke::new(1.0, grid_color),
-            );
-        }
-        for i in 1..8 {
-            let x = rect.left() + rect.width() * (i as f32 / 8.0);
-            painter.line_segment(
-                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                Stroke::new(1.0, grid_color),
-            );
-        }
-
-        let len = self.scope_buf.len();
-        if len < SCOPE_WINDOW + 2 {
-            return;
-        }
-        let search_limit = len - SCOPE_WINDOW;
-        let mut start_idx = search_limit / 2;
-        for i in 1..search_limit {
-            if self.scope_buf[i - 1] <= 0.0 && self.scope_buf[i] > 0.0 {
-                start_idx = i;
-                break;
-            }
-        }
-
-        let center_y = rect.center().y;
-        let half_h = rect.height() * 0.44;
-        let mut points = Vec::with_capacity(SCOPE_WINDOW);
-        for i in 0..SCOPE_WINDOW {
-            let s = self.scope_buf[start_idx + i].clamp(-1.0, 1.0);
-            let x = rect.left() + (i as f32 / (SCOPE_WINDOW - 1) as f32) * rect.width();
-            let y = center_y - s * half_h;
-            points.push(Pos2::new(x, y));
-        }
-
-        painter.add(egui::Shape::line(
-            points,
-            Stroke::new(1.8, Color32::from_rgb(64, 235, 185)),
-        ));
-    }
-
-    fn draw_gate_matrix(&self, ui: &mut egui::Ui, width: f32) {
-        let desired = Vec2::new(width, 155.0);
-        let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-
-        painter.rect_filled(rect, 4.0, Color32::from_rgb(10, 14, 18));
-        painter.rect_stroke(
-            rect,
-            4.0,
-            Stroke::new(1.0, Color32::from_rgb(38, 52, 66)),
-            egui::StrokeKind::Inside,
-        );
-
-        let lane_labels = ["GATE", "PITCH", "ACC", "XOR"];
-        let lane_colors = [
-            Color32::from_rgb(64, 235, 185),
-            Color32::from_rgb(95, 175, 255),
-            Color32::from_rgb(245, 195, 75),
-            Color32::from_rgb(235, 95, 165),
-        ];
-
-        let label_w = 46.0;
-        let plot_left = rect.left() + label_w;
-        let plot_w = (rect.width() - label_w - 6.0).max(10.0);
-        let lane_h = rect.height() / 4.0;
-        let cols = self.gate_history.len().max(1);
-        let cell_w = plot_w / cols as f32;
-
-        for (lane, (&name, &base_col)) in lane_labels.iter().zip(lane_colors.iter()).enumerate() {
-            let y0 = rect.top() + lane as f32 * lane_h;
-            painter.text(
-                Pos2::new(rect.left() + 6.0, y0 + lane_h * 0.5),
-                egui::Align2::LEFT_CENTER,
-                name,
-                egui::FontId::monospace(10.5),
-                base_col,
-            );
-
-            for (col, frame) in self.gate_history.iter().enumerate() {
-                let v = frame[lane].clamp(0.0, 1.0);
-                if v > 0.03 {
-                    let bar_h = (lane_h - 8.0) * v;
-                    let x = plot_left + col as f32 * cell_w;
-                    let cell = Rect::from_min_size(
-                        Pos2::new(x, y0 + lane_h - 4.0 - bar_h),
-                        Vec2::new((cell_w - 0.8).max(1.2), bar_h),
-                    );
-                    let alpha = (70.0 + v * 185.0) as u8;
-                    let col_rgba = Color32::from_rgba_unmultiplied(
-                        base_col.r(),
-                        base_col.g(),
-                        base_col.b(),
-                        alpha,
-                    );
-                    painter.rect_filled(cell, 1.0, col_rgba);
-                }
-            }
-        }
-    }
 }
 
 impl Drop for LeVigilantApp {
@@ -418,27 +420,50 @@ impl eframe::App for LeVigilantApp {
             self.last_telem.gate_lanes,
         );
 
+        // 1. TOP COMMAND BAR
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            ui.add_space(3.0);
             ui.horizontal(|ui| {
+                // LED de battement synchronisée sur beat_phase
+                let (led_rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                let pulse = (1.0 - self.last_telem.beat_phase).powf(2.5);
+                let led_col = if self.kernel.playing {
+                    Color32::from_rgba_unmultiplied(
+                        NEON_MINT.r(),
+                        NEON_MINT.g(),
+                        NEON_MINT.b(),
+                        (80.0 + pulse * 175.0) as u8,
+                    )
+                } else {
+                    Color32::from_rgb(55, 68, 82)
+                };
+                ui.painter().circle_filled(led_rect.center(), 5.0, led_col);
+
                 ui.label(
                     RichText::new("LE VIGILANT")
                         .strong()
                         .size(16.0)
-                        .color(Color32::from_rgb(64, 235, 185)),
+                        .color(NEON_MINT),
                 );
                 ui.label(
-                    RichText::new(format!("ABI v{ABI_VERSION}  DAG"))
+                    RichText::new(format!("ABI v{ABI_VERSION}"))
                         .monospace()
-                        .color(Color32::from_rgb(130, 150, 170)),
+                        .size(11.0)
+                        .color(TEXT_MUTED),
                 );
+
                 ui.separator();
 
-                let play_label = if self.kernel.playing { "STOP" } else { "PLAY" };
-                if ui.button(play_label).clicked() {
+                let play_text = if self.kernel.playing {
+                    RichText::new("■ STOP").strong().color(ALERT_RED)
+                } else {
+                    RichText::new("▶ PLAY").strong().color(NEON_MINT)
+                };
+                if ui.button(play_text).clicked() {
                     self.dispatch_command(ControlCommand::SetPlaying(!self.kernel.playing));
                 }
 
-                ui.label("BPM");
+                ui.label(RichText::new("BPM").monospace().color(TEXT_MUTED));
                 let mut bpm = self.kernel.bpm;
                 if ui
                     .add(
@@ -451,97 +476,204 @@ impl eframe::App for LeVigilantApp {
                     self.dispatch_command(ControlCommand::SetBpm(bpm));
                 }
 
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("SECTION: {}", self.kernel.active_section))
+                        .monospace()
+                        .strong()
+                        .color(AMBER_GOLD),
+                );
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(!self.building, egui::Button::new("Rebuild ALL WASM"))
+                        .add_enabled(!self.building, egui::Button::new("⚡ Rebuild ALL"))
                         .clicked()
                     {
                         self.trigger_cargo_rebuild(None);
                     }
+                    let q_label = if self.quantized_swap {
+                        RichText::new("QUANT: BEAT").monospace().color(NEON_MINT)
+                    } else {
+                        RichText::new("QUANT: INSTANT")
+                            .monospace()
+                            .color(TEXT_MUTED)
+                    };
+                    if ui.selectable_label(self.quantized_swap, q_label).clicked() {
+                        self.dispatch_command(ControlCommand::SetQuantizedSwap(
+                            !self.quantized_swap,
+                        ));
+                    }
                 });
             });
+            ui.add_space(3.0);
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            // Section 1 : Rack DAG Multi-Nœuds
-            ui.label(
-                RichText::new(
-                    "GRAPHE DAG  :  N0 CLOCK-LOGIC  -->  N1 FM-VOICE  -->  N2 SVF-FILTER  -->  OUT",
-                )
-                .strong()
-                .monospace()
-                .color(Color32::from_rgb(175, 205, 225)),
-            );
-            ui.add_space(4.0);
+        // 2. BOTTOM STATUS + INTENT BAR
+        egui::TopBottomPanel::bottom("bottom_intent_bar").show(ctx, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("INTENT >")
+                        .monospace()
+                        .strong()
+                        .color(NEON_MINT),
+                );
+                let resp = ui.add_sized(
+                    Vec2::new(360.0, 22.0),
+                    egui::TextEdit::singleline(&mut self.intent_input)
+                        .hint_text("build, break, darker, acid, faster, revert, quant..."),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let cmd_str = std::mem::take(&mut self.intent_input);
+                    self.execute_intent(&cmd_str);
+                }
 
-            let specs_snapshot: Vec<(NodeId, String)> = self
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("AUDIO: {}", self.audio_status))
+                            .monospace()
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+        });
+
+        // 3. CENTRAL COCKPIT
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // --- A. VISUAL DAG PATCHBAY ---
+            let specs_snapshot: Vec<(NodeId, String, bool)> = self
                 .coordinator
                 .specs()
                 .iter()
-                .map(|s| (s.node, s.package_name.clone()))
+                .map(|s| {
+                    (
+                        s.node,
+                        s.package_name.clone(),
+                        self.coordinator.can_revert(s.node),
+                    )
+                })
                 .collect();
 
             let mut rebuild_req: Option<NodeId> = None;
             let mut reload_req: Option<NodeId> = None;
+            let mut revert_req: Option<NodeId> = None;
             let mut page_req: Option<usize> = None;
+            let mut probe_req: Option<Option<NodeId>> = None;
 
             ui.horizontal(|ui| {
-                for (i, (node_id, pkg_name)) in specs_snapshot.iter().enumerate() {
+                let node_colors = [NEON_CYAN, NEON_MINT, AMBER_GOLD];
+                for (i, (node_id, pkg_name, can_rev)) in specs_snapshot.iter().enumerate() {
                     let idx = node_id.0 as usize;
                     let gen_num = self.last_telem.node_generations[idx];
-                    let swaps = self.last_telem.node_swaps[idx];
+                    let pending = self.last_telem.node_pending_swap[idx];
+                    let peak = self.last_telem.node_peaks[idx];
                     let selected = self.bank.active_page == i;
+                    let probed = self.probe_node == Some(*node_id);
+                    let accent = node_colors[i % node_colors.len()];
 
-                    ui.group(|ui| {
-                        ui.set_min_width(275.0);
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                let title_col = if selected {
-                                    Color32::from_rgb(64, 235, 185)
-                                } else {
-                                    Color32::from_rgb(220, 230, 240)
-                                };
-                                if ui
-                                    .selectable_label(
-                                        selected,
-                                        RichText::new(format!(
-                                            "N{}  {}",
-                                            idx,
-                                            pkg_name.to_uppercase()
-                                        ))
-                                        .monospace()
-                                        .strong()
-                                        .color(title_col),
-                                    )
-                                    .clicked()
-                                {
-                                    page_req = Some(i);
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("gen #{gen_num} ({swaps})"))
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(Color32::from_rgb(245, 195, 75)),
-                                        );
-                                    },
+                    egui::Frame::group(ui.style())
+                        .fill(if selected {
+                            Color32::from_rgb(17, 26, 36)
+                        } else {
+                            PANEL_DARK
+                        })
+                        .stroke(egui::Stroke::new(
+                            if selected { 1.4 } else { 1.0 },
+                            if selected { accent } else { BORDER_SUBTLE },
+                        ))
+                        .show(ui, |ui| {
+                            ui.set_min_width(248.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .selectable_label(
+                                            selected,
+                                            RichText::new(format!(
+                                                "N{} {}",
+                                                idx,
+                                                pkg_name.to_uppercase()
+                                            ))
+                                            .monospace()
+                                            .strong()
+                                            .color(accent),
+                                        )
+                                        .clicked()
+                                    {
+                                        page_req = Some(i);
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let gen_txt = if pending {
+                                                format!("ARMED -> #{}", gen_num + 1)
+                                            } else {
+                                                format!("gen #{gen_num}")
+                                            };
+                                            ui.label(
+                                                RichText::new(gen_txt)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(if pending {
+                                                        NEON_MAGENTA
+                                                    } else {
+                                                        AMBER_GOLD
+                                                    }),
+                                            );
+                                        },
+                                    );
+                                });
+
+                                // Mini barre VU inline du nœud
+                                let (vu_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(240.0, 4.0),
+                                    egui::Sense::hover(),
                                 );
-                            });
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(!self.building, egui::Button::new("Rebuild"))
-                                    .clicked()
-                                {
-                                    rebuild_req = Some(*node_id);
-                                }
-                                if ui.button("Reload").clicked() {
-                                    reload_req = Some(*node_id);
-                                }
+                                ui.painter().rect_filled(
+                                    vu_rect,
+                                    2.0,
+                                    Color32::from_rgb(10, 15, 21),
+                                );
+                                let fill = Rect::from_min_size(
+                                    vu_rect.min,
+                                    Vec2::new(vu_rect.width() * peak.clamp(0.0, 1.0), 4.0),
+                                );
+                                ui.painter().rect_filled(fill, 2.0, accent);
+
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(!self.building, egui::Button::new("Rebuild"))
+                                        .clicked()
+                                    {
+                                        rebuild_req = Some(*node_id);
+                                    }
+                                    if ui.button("Reload").clicked() {
+                                        reload_req = Some(*node_id);
+                                    }
+                                    if ui
+                                        .add_enabled(*can_rev, egui::Button::new("↺"))
+                                        .on_hover_text("Revert génération précédente")
+                                        .clicked()
+                                    {
+                                        revert_req = Some(*node_id);
+                                    }
+                                    if ui
+                                        .selectable_label(probed, "PROBE")
+                                        .on_hover_text("Afficher ce nœud sur l'oscilloscope")
+                                        .clicked()
+                                    {
+                                        probe_req =
+                                            Some(if probed { None } else { Some(*node_id) });
+                                    }
+                                });
                             });
                         });
-                    });
+
+                    if i + 1 < specs_snapshot.len() {
+                        draw_cable_connector(ui, peak, accent);
+                    }
                 }
             });
 
@@ -554,148 +686,211 @@ impl eframe::App for LeVigilantApp {
             if let Some(id) = reload_req {
                 self.reload_node(id);
             }
-
-            ui.add_space(8.0);
-
-            // Section 2 : Oscilloscope + Matrice de Gates côte à côte
-            let avail_w = ui.available_width();
-            let left_w = (avail_w * 0.54).max(200.0);
-            let right_w = (avail_w - left_w - 12.0).max(200.0);
-
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("OSCILLOSCOPE MAÎTRE").strong().monospace());
-                        let peak_db = if self.last_telem.peak > 1e-6 {
-                            20.0 * self.last_telem.peak.log10()
-                        } else {
-                            -96.0
-                        };
-                        ui.label(
-                            RichText::new(format!("  PEAK {peak_db:+.1} dB"))
-                                .monospace()
-                                .color(Color32::from_rgb(160, 210, 225)),
-                        );
-                    });
-                    self.draw_oscilloscope(ui, left_w);
-                });
-
-                ui.add_space(8.0);
-
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("MATRICE GATES / CV (N0 CLOCK-LOGIC)")
-                            .strong()
-                            .monospace(),
-                    );
-                    self.draw_gate_matrix(ui, right_w);
-                });
-            });
-
-            ui.add_space(8.0);
-
-            // Section 3 : Banque Multi-Pages 8 Slots (prêt M-VAVE FM-1)
-            let mut next_page = None;
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("PAGE 8-SLOTS (FM-1 READY)")
-                        .strong()
-                        .monospace(),
-                );
-                ui.separator();
-                for (i, p) in self.bank.pages.iter().enumerate() {
-                    if ui
-                        .selectable_label(
-                            self.bank.active_page == i,
-                            format!("[{}] {}", i + 1, p.title),
-                        )
-                        .clicked()
-                    {
-                        next_page = Some(i);
-                    }
-                }
-            });
-            if let Some(p) = next_page {
-                self.dispatch_command(ControlCommand::SelectPage(p));
+            if let Some(id) = revert_req {
+                self.dispatch_command(ControlCommand::RevertModule { node: id });
             }
-            ui.add_space(4.0);
+            if let Some(opt) = probe_req {
+                self.dispatch_command(ControlCommand::SetProbeNode(opt));
+            }
 
-            let mut pending_cmds = Vec::new();
-            egui::Grid::new("control_page_grid")
-                .num_columns(4)
-                .spacing([12.0, 8.0])
-                .show(ui, |ui| {
-                    let page = self.bank.current_mut();
-                    for i in 0..8 {
-                        let slot = &mut page.slots[i];
-                        ui.group(|ui| {
-                            ui.set_min_width(195.0);
-                            ui.vertical(|ui| {
-                                let slot_col = if i < 4 {
-                                    Color32::from_rgb(150, 230, 210)
-                                } else {
-                                    Color32::from_rgb(245, 195, 75)
-                                };
-                                ui.label(
-                                    RichText::new(format!("E{}  {}", i + 1, slot.label))
-                                        .monospace()
-                                        .strong()
-                                        .color(slot_col),
-                                );
+            ui.add_space(8.0);
+
+            // --- B. TELEMETRY STAGE : PHOSPHOR SCOPE + GATE MATRIX ---
+            let avail_w = ui.available_width();
+            let scope_w = (avail_w * 0.56).max(240.0);
+            let gate_w = (avail_w - scope_w - 10.0).max(220.0);
+            let probe_label = match self.probe_node {
+                Some(id) => format!("PROBE N{}", id.0),
+                None => "MASTER OUT (SAFE)".to_string(),
+            };
+
+            ui.horizontal(|ui| {
+                draw_phosphor_scope(
+                    ui,
+                    ScopeView {
+                        width: scope_w,
+                        scope_buf: &self.scope_buf,
+                        scope_window: SCOPE_WINDOW,
+                        probe_label: &probe_label,
+                        peak: self.last_telem.peak,
+                        rms: self.last_telem.rms,
+                        limiter_active: self.last_telem.limiter_active,
+                    },
+                );
+                ui.add_space(6.0);
+                draw_gate_matrix(ui, gate_w, &self.gate_history);
+            });
+
+            ui.add_space(10.0);
+
+            // --- C. TACTILE PERFORMANCE DECK : 8-ENCODER MATRIX + SEMANTIC & A/B MORPH ---
+            ui.horizontal_top(|ui| {
+                // Gauche : Matrice 8 Encodeurs Rotatifs (miroir futur M-VAVE FM-1)
+                ui.vertical(|ui| {
+                    let mut next_page = None;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("BANQUE 8 ENCODEURS (FM-1)")
+                                .monospace()
+                                .strong()
+                                .color(NEON_MINT),
+                        );
+                        ui.separator();
+                        for (i, p) in self.bank.pages.iter().enumerate() {
+                            if ui
+                                .selectable_label(
+                                    self.bank.active_page == i,
+                                    RichText::new(format!("[{}] {}", i + 1, p.title)).monospace(),
+                                )
+                                .clicked()
+                            {
+                                next_page = Some(i);
+                            }
+                        }
+                    });
+                    if let Some(p) = next_page {
+                        self.dispatch_command(ControlCommand::SelectPage(p));
+                    }
+                    ui.add_space(4.0);
+
+                    let mut pending_cmds = Vec::new();
+                    egui::Grid::new("rotary_encoder_grid")
+                        .num_columns(4)
+                        .spacing([8.0, 8.0])
+                        .show(ui, |ui| {
+                            let page = self.bank.current_mut();
+                            for i in 0..8 {
+                                let slot = &mut page.slots[i];
+                                let accent = if i < 4 { NEON_MINT } else { AMBER_GOLD };
                                 let mut v = slot.value;
-                                if ui.add(egui::Slider::new(&mut v, 0.0..=1.0)).changed() {
+                                if draw_rotary_encoder(
+                                    ui,
+                                    i + 1,
+                                    &slot.label,
+                                    &mut v,
+                                    slot.default_value,
+                                    accent,
+                                ) {
                                     slot.value = v;
                                     if let Some(cmd) = slot.command_for_value(v) {
                                         pending_cmds.push(cmd);
                                     }
                                 }
-                            });
+                                if i == 3 {
+                                    ui.end_row();
+                                }
+                            }
                         });
-                        if i == 3 {
-                            ui.end_row();
+
+                    for cmd in pending_cmds {
+                        self.dispatch_command(cmd);
+                    }
+                });
+
+                ui.add_space(12.0);
+
+                // Droite : Pads Sémantiques + Morph A/B + Journal compact
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("KERNEL // PADS SÉMANTIQUES")
+                            .monospace()
+                            .strong()
+                            .color(AMBER_GOLD),
+                    );
+                    ui.add_space(4.0);
+
+                    let actions = [
+                        SemanticAction::BoostEnergy,
+                        SemanticAction::Darker,
+                        SemanticAction::Sparser,
+                        SemanticAction::Build,
+                        SemanticAction::Break,
+                        SemanticAction::Reset,
+                    ];
+                    let mut triggered_action = None;
+                    egui::Grid::new("semantic_pads")
+                        .num_columns(3)
+                        .spacing([6.0, 6.0])
+                        .show(ui, |ui| {
+                            for (i, &act) in actions.iter().enumerate() {
+                                if ui
+                                    .add_sized(
+                                        Vec2::new(112.0, 28.0),
+                                        egui::Button::new(
+                                            RichText::new(act.label()).monospace().strong(),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    triggered_action = Some(act);
+                                }
+                                if i == 2 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    if let Some(act) = triggered_action {
+                        self.dispatch_command(ControlCommand::ApplySemantic(act));
+                    }
+
+                    ui.add_space(8.0);
+
+                    // Crossfader A <-> B Morph (Octatrack-style)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("MORPH A ↔ B")
+                                .monospace()
+                                .strong()
+                                .color(NEON_MAGENTA),
+                        );
+                        if ui.small_button("STORE A").clicked() {
+                            self.bank.store_snapshot_a();
+                            self.push_log("[SNAP] Snapshot A mémorisé");
+                        }
+                        if ui.small_button("STORE B").clicked() {
+                            self.bank.store_snapshot_b();
+                            self.push_log("[SNAP] Snapshot B mémorisé");
+                        }
+                    });
+                    let mut morph_t = self.bank.ab_morph;
+                    if ui
+                        .add_sized(
+                            Vec2::new(348.0, 20.0),
+                            egui::Slider::new(&mut morph_t, 0.0..=1.0).show_value(true),
+                        )
+                        .changed()
+                    {
+                        let cmds = self.bank.apply_ab_morph(morph_t);
+                        for cmd in cmds {
+                            self.dispatch_command(cmd);
                         }
                     }
-                });
 
-            for cmd in pending_cmds {
-                self.dispatch_command(cmd);
-            }
-
-            ui.add_space(8.0);
-
-            // Section 4 : Journal événements
-            ui.label(
-                RichText::new("JOURNAL SYSTÈME / HOT-RELOAD")
-                    .strong()
-                    .monospace(),
-            );
-            egui::ScrollArea::vertical()
-                .max_height(95.0)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for line in &self.logs {
-                        ui.label(RichText::new(line).monospace().size(11.0));
-                    }
-                });
-        });
-
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("AUDIO: {}", self.audio_status))
-                        .monospace()
-                        .size(11.0)
-                        .color(Color32::from_rgb(140, 165, 185)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(6.0);
                     ui.label(
-                        RichText::new(
-                            "DAG: clock-logic -> fm-voice -> svf-filter (hot-reload auto)",
-                        )
-                        .monospace()
-                        .size(11.0)
-                        .color(Color32::from_rgb(140, 165, 185)),
+                        RichText::new("JOURNAL")
+                            .monospace()
+                            .size(10.5)
+                            .color(TEXT_MUTED),
                     );
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(7, 11, 15))
+                        .show(ui, |ui| {
+                            ui.set_min_width(340.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(66.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    for line in &self.logs {
+                                        ui.label(
+                                            RichText::new(line)
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(170, 195, 215)),
+                                        );
+                                    }
+                                });
+                        });
                 });
             });
         });
@@ -707,8 +902,8 @@ pub fn run_cockpit(init: CockpitInit) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_title("LeVigilant — Real-Time WASM Modular Cockpit (Phase 2 DAG)")
-            .with_inner_size([920.0, 680.0]),
+            .with_title("LeVigilant — Cyber-Modular WASM Cockpit")
+            .with_inner_size([980.0, 650.0]),
         ..Default::default()
     };
 
@@ -716,7 +911,7 @@ pub fn run_cockpit(init: CockpitInit) -> eframe::Result<()> {
         "LeVigilant",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            apply_cyber_theme(&cc.egui_ctx);
             Ok(Box::new(LeVigilantApp::new(init)))
         }),
     )

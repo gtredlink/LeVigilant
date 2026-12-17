@@ -48,5 +48,6 @@ cargo test --workspace --exclude osc-sine --exclude clock-logic --exclude fm-voi
 - [x] **Phase 0** : Workspace Cargo, contrat ABI `no_std`, squelette des crates et premier module WASM (`osc-sine`).
 - [x] **Phase 1** : Moteur audio `cpal` + `wasmtime` + hot-reload sans clic (`rtrb` + crossfade) + cockpit GPU `eframe`/`wgpu`.
 - [x] **Phase 2** : ABI v2 (4 canaux planaires), graphe DAG multi-nœuds (Audio/CV/Gate), `clock-logic` + `fm-voice` + `svf-filter`, matrice de gates temps réel et banque multi-pages 8-slots (prête FM-1).
+- [x] **Phase 2.5** : Protection native DC-Blocker + Soft Limiter (-1 dBFS), historique `Revert` par nœud, swap quantifié au temps (`QUANT: BEAT`), sonde `PROBE`, pads sémantiques (`+ENERGY`/`DARKER`/`SPARSER`/`BUILD`/`BREAK`), morphing A ↔ B, encodeurs rotatifs vectoriels lumineux et barre `INTENT >`.
 - [ ] **Phase 3** : Serveur MCP live (inspection, pilotage, compilation & injection de modules WASM par agents).
 - [ ] **Phase 4** : Bridge matériel MIDI CC (`midir`) puis protocole bidirectionnel pour firmware **M-VAVE FM-1**.
