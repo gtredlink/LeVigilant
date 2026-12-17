@@ -9,7 +9,9 @@
 mod presets;
 mod widgets;
 
-use crate::presets::{PRESETS, PresetCategory, presets_in_category};
+use crate::presets::{
+    DRUM_KITS, LEAD_ENGINES, PRESETS, PresetCategory, STYLE_NAMES, presets_in_category,
+};
 
 use std::collections::VecDeque;
 use std::process::Command;
@@ -49,7 +51,8 @@ const HUMAN_NAMES: [&str; 5] = ["SEQUENCER", "LEAD / BASS", "CHORDS", "DRUMS", "
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum MainViewTab {
     Visuals, // Scope + Spectrum 32 bandes
-    Presets, // Navigateur de Presets (6 catégories x 4 sous-presets)
+    Drums,   // Step Sequencer 16 pas cliquable (Kick/Snare/Hats) + Sélecteur de Moteurs
+    Presets, // Navigateur de Presets (7 catégories x 3 sous-presets)
     Mixer,   // Vrai Mixer musical (Lead, Chords, Drums)
     Gates,   // Matrice de Gates + Courbe Loudness
     DevCode, // Visible uniquement en mode DEV
@@ -95,6 +98,15 @@ pub struct LeVigilantApp {
     dev_mode: bool,
     selected_category: PresetCategory,
     active_preset_idx: Option<usize>,
+    // État du séquenceur percussions 16/14 pas + moteurs sonores actifs
+    kick_mask: u16,
+    snare_mask: u16,
+    hat_mask: u16,
+    meter_7_8: bool,
+    lead_engine: usize,
+    drum_kit: usize,
+    style_mode: usize,
+    pattern_line: String,
     node_muted: [bool; 8],
     solo_node: Option<usize>,
     // Niveaux de mixage des 3 pistes sonores (N1 Lead/Bass, N2 Chords, N3 Drums)
@@ -177,7 +189,16 @@ impl LeVigilantApp {
             view_tab: MainViewTab::Visuals,
             dev_mode: false,
             selected_category: PresetCategory::DrumAndBass,
-            active_preset_idx: None,
+            active_preset_idx: Some(0),
+            kick_mask: (1 << 0) | (1 << 10),
+            snare_mask: (1 << 4) | (1 << 12),
+            hat_mask: 0xFFFF,
+            meter_7_8: false,
+            lead_engine: 1,
+            drum_kit: 1,
+            style_mode: 0,
+            pattern_line: "k: x.........x..... | s: ....x.......x... | h: xxxxxxxxxxxxxxxx"
+                .to_string(),
             node_muted: [false; 8],
             solo_node: None,
             track_levels: [0.52, 0.55, 0.78], // N1 Lead, N2 Chords, N3 Drums
@@ -246,12 +267,108 @@ impl LeVigilantApp {
         }
     }
 
+    fn sync_sequencer_and_engines(&mut self) {
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 8,
+            value: self.kick_mask as f32 / 65535.0,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 9,
+            value: self.snare_mask as f32 / 65535.0,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 10,
+            value: self.hat_mask as f32 / 65535.0,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 11,
+            value: self.style_mode as f32 / 6.0,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 12,
+            value: if self.meter_7_8 { 1.0 } else { 0.0 },
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(1),
+            param: 8,
+            value: self.lead_engine as f32 / 4.0,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(2),
+            param: 8,
+            value: self.style_mode as f32 / 6.0,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(3),
+            param: 8,
+            value: self.drum_kit as f32 / 3.0,
+        });
+        self.refresh_pattern_line();
+    }
+
+    fn refresh_pattern_line(&mut self) {
+        let len = if self.meter_7_8 { 14 } else { 16 };
+        let fmt_mask = |m: u16| -> String {
+            (0..len)
+                .map(|i| if (m & (1u16 << i)) != 0 { 'x' } else { '.' })
+                .collect()
+        };
+        self.pattern_line = format!(
+            "k: {} | s: {} | h: {}",
+            fmt_mask(self.kick_mask),
+            fmt_mask(self.snare_mask),
+            fmt_mask(self.hat_mask)
+        );
+    }
+
+    fn apply_pattern_line(&mut self) {
+        let parse_mask = |s: &str| -> u16 {
+            let mut m = 0u16;
+            for (i, ch) in s
+                .chars()
+                .filter(|c| matches!(c, 'x' | 'X' | '1' | '.' | '~' | '-' | '0'))
+                .take(16)
+                .enumerate()
+            {
+                if matches!(ch, 'x' | 'X' | '1') {
+                    m |= 1u16 << i;
+                }
+            }
+            m
+        };
+        for part in self.pattern_line.split('|') {
+            let trimmed = part.trim();
+            if let Some(rest) = trimmed.strip_prefix("k:") {
+                self.kick_mask = parse_mask(rest);
+            } else if let Some(rest) = trimmed.strip_prefix("s:") {
+                self.snare_mask = parse_mask(rest);
+            } else if let Some(rest) = trimmed.strip_prefix("h:") {
+                self.hat_mask = parse_mask(rest);
+            }
+        }
+        self.sync_sequencer_and_engines();
+    }
+
     fn apply_preset(&mut self, idx: usize) {
         let Some(p) = PRESETS.get(idx) else {
             return;
         };
         self.selected_category = p.category;
         self.active_preset_idx = Some(idx);
+        self.kick_mask = p.kick_mask;
+        self.snare_mask = p.snare_mask;
+        self.hat_mask = p.hat_mask;
+        self.meter_7_8 = p.meter_7_8;
+        self.lead_engine = p.lead_engine;
+        self.drum_kit = p.drum_kit;
+        self.style_mode = p.style_mode;
+        self.sync_sequencer_and_engines();
+
         self.solo_node = None;
         for n in 1..=3 {
             let muted = n == 3 && p.mute_drums;
@@ -997,6 +1114,23 @@ impl eframe::App for LeVigilantApp {
                         }
                         if ui
                             .selectable_label(
+                                self.view_tab == MainViewTab::Drums,
+                                RichText::new("DRUMS / SEQ")
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(if self.view_tab == MainViewTab::Drums {
+                                        NEON_MAGENTA
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .clicked()
+                        {
+                            self.view_tab = MainViewTab::Drums;
+                        }
+                        if ui
+                            .selectable_label(
                                 self.view_tab == MainViewTab::Presets,
                                 RichText::new("PRESETS (24)")
                                     .monospace()
@@ -1074,6 +1208,253 @@ impl eframe::App for LeVigilantApp {
                             );
                             ui.add_space(8.0);
                             draw_spectrum_32(ui, left_w, &self.spec_bands, &self.spec_peaks);
+                        }
+                        MainViewTab::Drums => {
+                            let mut changed = false;
+                            let mut apply_pattern_str = false;
+                            let step_count = if self.meter_7_8 { 14 } else { 16 };
+                            let cur_step = (self.last_telem.step_16 as usize) % step_count;
+
+                            egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(10, 15, 21))
+                                .show(ui, |ui| {
+                                    ui.set_min_height(276.0);
+                                    // Sélecteurs de Moteurs Sonores + Signature Rythmique
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("ENGINE")
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(NEON_MINT),
+                                        );
+                                        egui::ComboBox::from_id_salt("lead_eng_cb")
+                                            .width(124.0)
+                                            .selected_text(LEAD_ENGINES[self.lead_engine])
+                                            .show_ui(ui, |ui| {
+                                                for (idx, name) in LEAD_ENGINES.iter().enumerate() {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.lead_engine,
+                                                            idx,
+                                                            *name,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+
+                                        ui.label(
+                                            RichText::new("KIT")
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(NEON_MAGENTA),
+                                        );
+                                        egui::ComboBox::from_id_salt("drum_kit_cb")
+                                            .width(104.0)
+                                            .selected_text(DRUM_KITS[self.drum_kit])
+                                            .show_ui(ui, |ui| {
+                                                for (idx, name) in DRUM_KITS.iter().enumerate() {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.drum_kit,
+                                                            idx,
+                                                            *name,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+
+                                        ui.label(
+                                            RichText::new("SCALE")
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(NEON_CYAN),
+                                        );
+                                        egui::ComboBox::from_id_salt("style_cb")
+                                            .width(114.0)
+                                            .selected_text(STYLE_NAMES[self.style_mode])
+                                            .show_ui(ui, |ui| {
+                                                for (idx, name) in STYLE_NAMES.iter().enumerate() {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.style_mode,
+                                                            idx,
+                                                            *name,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+
+                                        if ui
+                                            .selectable_label(
+                                                self.meter_7_8,
+                                                RichText::new(if self.meter_7_8 {
+                                                    "7/8 (14)"
+                                                } else {
+                                                    "4/4 (16)"
+                                                })
+                                                .monospace()
+                                                .strong()
+                                                .size(10.5)
+                                                .color(if self.meter_7_8 {
+                                                    AMBER_GOLD
+                                                } else {
+                                                    TEXT_MUTED
+                                                }),
+                                            )
+                                            .on_hover_text(
+                                                "Basculer entre 4/4 (16 pas) et 7/8 (14 pas)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.meter_7_8 = !self.meter_7_8;
+                                            changed = true;
+                                        }
+                                    });
+
+                                    ui.add_space(10.0);
+
+                                    // Grille Step Sequencer 3 lignes x 16 (ou 14) pads cliquables
+                                    let rows: [(&str, Color32, &mut u16); 3] = [
+                                        ("KICK ", NEON_MAGENTA, &mut self.kick_mask),
+                                        ("SNARE", AMBER_GOLD, &mut self.snare_mask),
+                                        ("HATS ", NEON_CYAN, &mut self.hat_mask),
+                                    ];
+
+                                    let pad_w = ((left_w - 92.0) / step_count as f32 - 3.0)
+                                        .clamp(16.0, 32.0);
+                                    for (label, col, mask) in rows {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(label)
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(10.5)
+                                                    .color(col),
+                                            );
+                                            for s in 0..step_count {
+                                                let bit = 1u16 << s;
+                                                let active = (*mask & bit) != 0;
+                                                let is_playhead = s == cur_step;
+                                                let fill = if active && is_playhead {
+                                                    Color32::WHITE
+                                                } else if active {
+                                                    col
+                                                } else if is_playhead {
+                                                    Color32::from_rgb(38, 52, 68)
+                                                } else if s % 4 == 0 {
+                                                    Color32::from_rgb(20, 29, 39)
+                                                } else {
+                                                    Color32::from_rgb(14, 20, 28)
+                                                };
+                                                let btn = egui::Button::new("")
+                                                    .fill(fill)
+                                                    .min_size(Vec2::new(pad_w, 26.0));
+                                                if ui.add(btn).clicked() {
+                                                    *mask ^= bit;
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+
+                                    ui.add_space(8.0);
+                                    // Boutons de patterns rythmiques rapides
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.small_button("DnB").clicked() {
+                                            self.meter_7_8 = false;
+                                            self.kick_mask = (1 << 0) | (1 << 10);
+                                            self.snare_mask = (1 << 4) | (1 << 12);
+                                            self.hat_mask = 0xFFFF;
+                                            changed = true;
+                                        }
+                                        if ui.small_button("Metalcore").clicked() {
+                                            self.meter_7_8 = false;
+                                            self.kick_mask = (1 << 0)
+                                                | (1 << 1)
+                                                | (1 << 2)
+                                                | (1 << 6)
+                                                | (1 << 7)
+                                                | (1 << 10)
+                                                | (1 << 11)
+                                                | (1 << 14);
+                                            self.snare_mask = 1 << 8;
+                                            self.hat_mask =
+                                                (1 << 0) | (1 << 4) | (1 << 8) | (1 << 12);
+                                            changed = true;
+                                        }
+                                        if ui.small_button("7/8 Groove").clicked() {
+                                            self.meter_7_8 = true;
+                                            self.kick_mask = (1 << 0)
+                                                | (1 << 2)
+                                                | (1 << 6)
+                                                | (1 << 8)
+                                                | (1 << 10);
+                                            self.snare_mask = (1 << 4) | (1 << 12);
+                                            self.hat_mask = 0x1555;
+                                            changed = true;
+                                        }
+                                        if ui.small_button("Rock").clicked() {
+                                            self.meter_7_8 = false;
+                                            self.kick_mask = (1 << 0) | (1 << 6) | (1 << 8);
+                                            self.snare_mask = (1 << 4) | (1 << 12);
+                                            self.hat_mask = 0x5555;
+                                            changed = true;
+                                        }
+                                        if ui.small_button("4/4 Techno").clicked() {
+                                            self.meter_7_8 = false;
+                                            self.kick_mask = 0x1111;
+                                            self.snare_mask = (1 << 4) | (1 << 12);
+                                            self.hat_mask = 0x4444;
+                                            changed = true;
+                                        }
+                                        if ui.small_button("Clear").clicked() {
+                                            self.kick_mask = 0;
+                                            self.snare_mask = 0;
+                                            self.hat_mask = 0;
+                                            changed = true;
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+                                    // Mini-console Live Pattern (style Strudel)
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("PATTERN")
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(NEON_MINT),
+                                        );
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut self.pattern_line)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(left_w - 140.0),
+                                        );
+                                        if resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        {
+                                            apply_pattern_str = true;
+                                        }
+                                        if ui.small_button("APPLY").clicked() {
+                                            apply_pattern_str = true;
+                                        }
+                                    });
+                                });
+
+                            if apply_pattern_str {
+                                self.apply_pattern_line();
+                            } else if changed {
+                                self.sync_sequencer_and_engines();
+                            }
                         }
                         MainViewTab::Presets => {
                             let mut chosen_preset: Option<usize> = None;

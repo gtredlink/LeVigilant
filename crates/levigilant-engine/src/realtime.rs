@@ -101,6 +101,7 @@ struct NodeSlot {
     crossfade_pos: usize,
     swap_count: u64,
     muted: bool,
+    mute_gain: f32,
     params: [f32; MAX_PARAMS],
     has_param: [bool; MAX_PARAMS],
 }
@@ -114,6 +115,7 @@ impl NodeSlot {
             crossfade_pos: 0,
             swap_count: 0,
             muted: false,
+            mute_gain: 1.0,
             params: [0.0; MAX_PARAMS],
             has_param: [false; MAX_PARAMS],
         }
@@ -193,6 +195,7 @@ pub struct RealtimeCore {
 
     nodes: [NodeSlot; MAX_NODES],
     cables: [Option<PatchCable>; MAX_CABLES],
+    cable_smooth_gains: [f32; MAX_CABLES],
     cable_count: usize,
     output_node: usize,
     probe_node: Option<usize>,
@@ -202,6 +205,7 @@ pub struct RealtimeCore {
     sample_rate: f32,
     playing: bool,
     bpm: f32,
+    bpm_smooth: f32,
     sample_pos: u64,
     last_beat_idx: u64,
     safety_l: SafetyStage,
@@ -232,6 +236,7 @@ impl RealtimeCore {
             recording: false,
             nodes,
             cables: [None; MAX_CABLES],
+            cable_smooth_gains: [1.0; MAX_CABLES],
             cable_count: 0,
             output_node: 4, // Par défaut : sortie stéréo sur Node 4 (dub-space)
             probe_node: None,
@@ -240,6 +245,7 @@ impl RealtimeCore {
             sample_rate: 48_000.0,
             playing: true,
             bpm: 124.0,
+            bpm_smooth: 124.0,
             sample_pos: 0,
             last_beat_idx: 0,
             safety_l: SafetyStage::new(),
@@ -504,6 +510,7 @@ impl RealtimeCore {
             && cable.from_node < cable.to_node
         {
             self.cables[self.cable_count] = Some(cable);
+            self.cable_smooth_gains[self.cable_count] = cable.gain;
             self.cable_count += 1;
         }
     }
@@ -586,8 +593,12 @@ impl RealtimeCore {
     pub fn render_stereo_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
         self.drain_commands();
 
+        // Transition douce du BPM (~180 ms) pour éviter les sauts secs lors d'un changement de preset
+        self.bpm_smooth += (self.bpm - self.bpm_smooth) * 0.035;
+        let active_bpm = self.bpm_smooth.clamp(20.0, 300.0);
+
         let n = out_l.len().min(out_r.len()).min(DEFAULT_BLOCK_SIZE);
-        let samples_per_beat = (self.sample_rate * 60.0 / self.bpm.clamp(20.0, 300.0)).max(1.0);
+        let samples_per_beat = (self.sample_rate * 60.0 / active_bpm).max(1.0);
         let beat_f = self.sample_pos as f32 / samples_per_beat;
         let beat_idx = beat_f as u64;
         let beat_phase = beat_f - beat_idx as f32;
@@ -619,21 +630,29 @@ impl RealtimeCore {
         }
 
         for node_idx in 0..MAX_NODES {
-            for cable in self.cables.iter().take(self.cable_count).flatten() {
+            for (c_idx, cable_opt) in self.cables.iter().take(self.cable_count).enumerate() {
+                let Some(cable) = cable_opt else {
+                    continue;
+                };
                 if cable.to_node == node_idx {
                     let src = &self.node_outputs[cable.from_node][cable.from_ch];
                     let dst = &mut self.node_inputs[node_idx][cable.to_ch];
-                    let g = cable.gain;
+                    let target_g = cable.gain;
+                    let mut g = self.cable_smooth_gains[c_idx];
                     for (d, &s) in dst.iter_mut().zip(src.iter()).take(n) {
+                        g += (target_g - g) * 0.0005;
                         *d += s * g;
                     }
+                    self.cable_smooth_gains[c_idx] = g;
                 }
             }
 
             let slot = &mut self.nodes[node_idx];
             let inputs = &self.node_inputs[node_idx];
+            let target_mute = if slot.muted { 0.0 } else { 1.0 };
 
-            if slot.muted {
+            if slot.muted && slot.mute_gain < 1e-4 {
+                slot.mute_gain = 0.0;
                 for ch in 0..MAX_CHANNELS {
                     self.node_outputs[node_idx][ch][..n].fill(0.0);
                 }
@@ -643,7 +662,7 @@ impl RealtimeCore {
                     &mut self.scratch_new,
                     n,
                     self.sample_pos,
-                    self.bpm,
+                    active_bpm,
                 );
 
                 if let Some(old) = slot.fading_out.as_mut() {
@@ -652,7 +671,7 @@ impl RealtimeCore {
                         &mut self.scratch_old,
                         n,
                         self.sample_pos,
-                        self.bpm,
+                        active_bpm,
                     );
                     let total = self.crossfade_samples as f32;
                     let start_pos = slot.crossfade_pos;
@@ -677,6 +696,18 @@ impl RealtimeCore {
                         self.node_outputs[node_idx][ch][..n]
                             .copy_from_slice(&self.scratch_new[ch][..n]);
                     }
+                }
+
+                // Fade doux anti-clic (25 ms) lors du Mute/Unmute d'un nœud
+                if (slot.mute_gain - target_mute).abs() > 1e-5 || slot.mute_gain < 0.9999 {
+                    let mut mg = slot.mute_gain;
+                    for i in 0..n {
+                        mg += (target_mute - mg) * 0.0012;
+                        for ch in 0..MAX_CHANNELS {
+                            self.node_outputs[node_idx][ch][i] *= mg;
+                        }
+                    }
+                    slot.mute_gain = mg;
                 }
             } else {
                 for (dst, src) in self.node_outputs[node_idx].iter_mut().zip(inputs.iter()) {
