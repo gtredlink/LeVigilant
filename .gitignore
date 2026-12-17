@@ -9,3 +9,6 @@
 *.log
 HANDOFF_LOCAL.md
 recordings/
+
+# Local Sound Lab user presets
+user_presets.json

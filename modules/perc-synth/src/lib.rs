@@ -1,11 +1,14 @@
 #![no_std]
 #![allow(static_mut_refs)]
 
-//! Module WASM `perc-synth` (ABI v2) : Boîte à rythmes 4 Kits distincts (param 8 = KIT_MODE).
-//! - 0 : 909 TECHNO (Kick rond 50 Hz, Clap/Snare 909, Hats métalliques)
-//! - 1 : DNB BREAK (Kick sec 56 Hz, Snare claquante 205 Hz + ghost snares, shuffle hats)
-//! - 2 : ROCK / POST-PUNK KIT (Kick acoustique boisé, Caisse claire timbre, Crash cymbale & Toms !)
-//! - 3 : DUB PERCUSSION (Kick profond roots, Rimshot sec boisé, Shaker dub)
+//! Module WASM `perc-synth` (ABI v2) : "TOPGUN DRUM" — Kit Combat 80s (Gated Snare, Afterburner Kick, Radar Hats, Toms & Crash)
+//! Décodage bus ch0 :
+//! - > 1.08 : Crash Cymbal + Kick
+//! - > 0.90 : Afterburner Kick
+//! - > 0.72 : 80s Gated-Reverb Snare
+//! - > 0.58 : Ghost Snare
+//! - > 0.46 : Action Tom Fill (pitch descendant)
+//! - > 0.30 : Tactical Radar Hi-Hat
 
 use core::f32::consts::{PI, TAU};
 use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE, IO_BUFFER_FLOATS};
@@ -16,12 +19,13 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-struct DrumState {
+struct CombatDrumState {
     sample_rate: f32,
     prev_trig: f32,
     kick_env: f32,
     kick_ph: f32,
     snare_env: f32,
+    snare_gate_cnt: u32,
     snare_vel: f32,
     snare_ph: f32,
     hat_env: f32,
@@ -29,6 +33,7 @@ struct DrumState {
     crash_env: f32,
     tom_env: f32,
     tom_ph: f32,
+    tom_pitch: f32,
     hat_hp_prev: f32,
     snare_hp_prev: f32,
     rng: u32,
@@ -38,40 +43,38 @@ struct DrumState {
     hat_lvl: f32,
     punch: f32,
     energy: f32,
-    density: f32,
-    kit_mode: usize,
 }
 
-static mut STATE: DrumState = DrumState {
+static mut STATE: CombatDrumState = CombatDrumState {
     sample_rate: 48_000.0,
     prev_trig: 0.0,
     kick_env: 0.0,
     kick_ph: 0.0,
     snare_env: 0.0,
+    snare_gate_cnt: 0,
     snare_vel: 1.0,
     snare_ph: 0.0,
     hat_env: 0.0,
-    hat_vel: 0.5,
+    hat_vel: 0.6,
     crash_env: 0.0,
     tom_env: 0.0,
     tom_ph: 0.0,
+    tom_pitch: 180.0,
     hat_hp_prev: 0.0,
     snare_hp_prev: 0.0,
     rng: 0x517C_C1B7,
     kick_lvl: 0.90,
-    snare_lvl: 0.90,
-    hat_lvl: 0.65,
-    punch: 0.75,
-    energy: 0.75,
-    density: 0.70,
-    kit_mode: 1,
+    snare_lvl: 0.88,
+    hat_lvl: 0.58,
+    punch: 0.78,
+    energy: 0.85,
 };
 
 static mut INPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
 static mut OUTPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
 
 #[inline(always)]
-fn next_noise(st: &mut DrumState) -> f32 {
+fn next_noise(st: &mut CombatDrumState) -> f32 {
     let mut x = st.rng;
     x ^= x << 13;
     x ^= x >> 17;
@@ -128,8 +131,6 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
             2 => st.hat_lvl = v,
             3 => st.punch = v,
             4 => st.energy = v,
-            5 => st.density = v,
-            8 => st.kit_mode = ((v * 3.0 + 0.5) as usize).min(3),
             _ => {}
         }
     }
@@ -151,122 +152,104 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
     unsafe {
         let st = &mut *core::ptr::addr_of_mut!(STATE);
         let sr = st.sample_rate;
-        let kit = st.kit_mode;
-
-        // Caractéristiques acoustiques propres à chaque kit
-        let (kick_base, kick_sweep, kick_dec) = match kit {
-            0 => (48.0, 145.0, 0.99942), // 909 Techno : gros kick profond
-            1 => (56.0, 125.0, 0.99908), // DnB Break : court & percutant
-            2 => (62.0, 95.0, 0.99918),  // Rock : boisé & punchy
-            _ => (44.0, 110.0, 0.99952), // Dub : subby roots
-        };
-        let (snare_base, snare_dec) = match kit {
-            0 => (175.0, 0.99930), // 909
-            1 => (210.0, 0.99918), // DnB crack
-            2 => (165.0, 0.99945), // Rock snare organique
-            _ => (340.0, 0.99820), // Dub rimshot sec
-        };
-        let hat_dec = match kit {
-            2 => 0.9984, // Rock open/semi-open hat
-            3 => 0.9978, // Dub shaker
-            _ => 0.9968 + st.density * 0.0010,
-        };
+        let gate_samples = (sr * (0.11 + st.punch * 0.08)) as u32;
 
         for i in 0..n {
             let trig = INPUT_BUF[i];
-            if trig > 0.25 && st.prev_trig <= 0.25 {
+            let rising = trig > 0.25 && st.prev_trig <= 0.25;
+            st.prev_trig = trig;
+
+            if rising {
                 if trig > 1.08 {
-                    // Kick + Crash (Rock bar 0 beat 1)
+                    // Crash + Kick
+                    st.crash_env = 1.0;
                     st.kick_env = 1.0;
                     st.kick_ph = 0.0;
-                    st.crash_env = 1.0;
                 } else if trig > 0.90 {
-                    // Kick
                     st.kick_env = 1.0;
                     st.kick_ph = 0.0;
                 } else if trig > 0.72 {
-                    // Main Snare
+                    // Big 80s Gated Snare
                     st.snare_env = 1.0;
                     st.snare_vel = 1.0;
+                    st.snare_gate_cnt = gate_samples;
                     st.snare_ph = 0.0;
-                    st.hat_env = 0.55;
-                    st.hat_vel = 0.55;
                 } else if trig > 0.58 {
                     // Ghost Snare
-                    st.snare_env = 0.75;
-                    st.snare_vel = 0.36;
-                    st.snare_ph = 0.0;
-                    st.hat_env = 0.85;
-                    st.hat_vel = 0.70;
+                    st.snare_env = 0.45;
+                    st.snare_vel = 0.45;
+                    st.snare_gate_cnt = gate_samples / 3;
                 } else if trig > 0.46 {
-                    // Rock Tom Fill
+                    // Descending Action Tom
                     st.tom_env = 1.0;
                     st.tom_ph = 0.0;
+                    st.tom_pitch = if st.tom_pitch < 95.0 { 205.0 } else { st.tom_pitch * 0.80 };
                 } else {
-                    // Hat / Shaker
+                    // Tactical 16th Hi-Hat
                     st.hat_env = 1.0;
-                    st.hat_vel = 0.55 + st.energy * 0.35;
+                    st.hat_vel = if (st.rng & 1) == 0 { 0.85 } else { 0.48 };
                 }
             }
-            st.prev_trig = trig;
 
-            // --- KICK ---
-            let k_hz = kick_base + kick_sweep * (st.kick_env * st.kick_env * st.kick_env);
-            st.kick_ph += k_hz / sr;
+            // 1. Afterburner Kick (50 Hz + sweep punchy 190 Hz -> 48 Hz)
+            let kick_hz = 48.0 + st.kick_env * st.kick_env * (140.0 + st.punch * 70.0);
+            st.kick_ph += kick_hz / sr;
             if st.kick_ph >= 1.0 {
                 st.kick_ph -= 1.0;
             }
-            let beater = if st.kick_env > 0.90 {
-                next_noise(st) * if kit == 2 { 0.55 } else { 0.32 }
+            let kick_click = if st.kick_env > 0.88 {
+                (st.kick_env - 0.88) * 5.0 * next_noise(st)
             } else {
                 0.0
             };
-            let kick = (fast_sin(st.kick_ph * TAU) * st.kick_env + beater)
-                * st.kick_lvl
-                * (1.05 + st.punch * 0.5);
-            st.kick_env *= kick_dec;
+            let kick_s = (fast_sin(st.kick_ph * TAU) * st.kick_env + kick_click * 0.35) * st.kick_lvl;
+            st.kick_env *= 0.9987;
 
-            // --- SNARE / RIMSHOT ---
-            let s_hz = snare_base + 55.0 * (st.snare_env * st.snare_env);
-            st.snare_ph += s_hz / sr;
+            // 2. 80s Gated-Reverb Snare (corps 195 Hz + burst bruit saturé coupé net par gate !)
+            let n1 = next_noise(st);
+            let hp_sn = n1 - st.snare_hp_prev * 0.78;
+            st.snare_hp_prev = n1;
+            st.snare_ph += (185.0 + st.snare_env * 55.0) / sr;
             if st.snare_ph >= 1.0 {
                 st.snare_ph -= 1.0;
             }
-            let raw_n = next_noise(st);
-            let s_hp = raw_n - st.snare_hp_prev * 0.72;
-            st.snare_hp_prev = raw_n;
-            let body_w = if kit == 3 { 0.85 } else { 0.60 };
-            let noise_w = if kit == 3 { 0.25 } else { 0.88 };
-            let snare = (fast_sin(st.snare_ph * TAU) * st.snare_env * st.snare_env * body_w
-                + s_hp * st.snare_env * noise_w)
-                * st.snare_vel
-                * st.snare_lvl;
-            st.snare_env *= snare_dec;
+            let sn_body = fast_sin(st.snare_ph * TAU) * st.snare_env * st.snare_env;
+            let sn_gate = if st.snare_gate_cnt > 0 {
+                st.snare_gate_cnt -= 1;
+                1.0
+            } else {
+                0.0
+            };
+            let sn_noise = soft_clip(hp_sn * 1.9) * (st.snare_env * 0.65 + sn_gate * 0.42 * st.snare_vel);
+            let snare_l = (sn_body * 0.55 + sn_noise * 0.78) * st.snare_lvl;
+            let snare_r = (sn_body * 0.55 + (sn_noise * 0.72 - hp_sn * 0.14 * sn_gate)) * st.snare_lvl;
+            st.snare_env *= if st.snare_gate_cnt > 0 { 0.99935 } else { 0.9925 };
 
-            // --- TOM FILL (Rock) ---
-            let t_hz = 95.0 + 75.0 * (st.tom_env * st.tom_env);
-            st.tom_ph += t_hz / sr;
+            // 3. Tactical Radar Hi-Hats (stéréo métallique)
+            let n2 = next_noise(st);
+            let hp_hat = n2 - st.hat_hp_prev * 0.92;
+            st.hat_hp_prev = n2;
+            let hat_s = hp_hat * st.hat_env * st.hat_vel * st.hat_lvl * 0.52;
+            st.hat_env *= 0.9945;
+
+            // 4. Action Toms + Crash
+            let tom_hz = st.tom_pitch * (0.65 + st.tom_env * 0.65);
+            st.tom_ph += tom_hz / sr;
             if st.tom_ph >= 1.0 {
                 st.tom_ph -= 1.0;
             }
-            let tom = fast_sin(st.tom_ph * TAU) * st.tom_env * st.snare_lvl * 0.85;
-            st.tom_env *= 0.99935;
+            let tom_s = fast_sin(st.tom_ph * TAU) * st.tom_env * 0.65 * st.snare_lvl;
+            st.tom_env *= 0.9988;
 
-            // --- HATS & CRASH CYMBAL ---
-            let n2 = next_noise(st);
-            let h_hp = n2 - st.hat_hp_prev * 0.86;
-            st.hat_hp_prev = n2;
-            let hat = h_hp * st.hat_env * st.hat_env * st.hat_vel * st.hat_lvl * 0.44;
-            st.hat_env *= hat_dec;
+            let crash_s = hp_hat * st.crash_env * 0.42 * st.hat_lvl;
+            st.crash_env *= 0.99972;
 
-            let crash = h_hp * st.crash_env * st.crash_env * st.hat_lvl * 0.55;
-            st.crash_env *= 0.99982; // Longue queue de cymbale crash
+            let drive = 1.15 + st.punch * 0.55 + st.energy * 0.20;
+            let out_l = soft_clip((kick_s + snare_l + hat_s * 1.10 + tom_s * 1.15 + crash_s) * drive * 0.72);
+            let out_r = soft_clip((kick_s + snare_r + hat_s * 0.85 + tom_s * 0.80 - crash_s * 0.95) * drive * 0.72);
 
-            let l = soft_clip((kick + snare * 1.04 + tom * 1.15 + hat * 0.85 + crash * 0.9) * 0.78);
-            let r = soft_clip((kick + snare * 0.96 + tom * 0.85 + hat * 1.15 + crash * 1.1) * 0.78);
-
-            OUTPUT_BUF[i] = l;
-            OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = r;
+            OUTPUT_BUF[i] = out_l;
+            OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = out_r;
         }
     }
 }

@@ -7,11 +7,13 @@
 //!   révèle Rebuild/Reload/Revert WASM, Probe, éditeur de code et logs.
 
 mod presets;
+mod sound_lab;
 mod widgets;
 
 use crate::presets::{
     DRUM_KITS, LEAD_ENGINES, PRESETS, PresetCategory, STYLE_NAMES, presets_in_category,
 };
+use crate::sound_lab::{MutateRng, SceneSnapshot, UserSound, load_user_sounds, save_user_sounds};
 
 use std::collections::VecDeque;
 use std::process::Command;
@@ -50,12 +52,13 @@ const HUMAN_NAMES: [&str; 5] = ["SEQUENCER", "LEAD / BASS", "CHORDS", "DRUMS", "
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum MainViewTab {
-    Visuals, // Scope + Spectrum 32 bandes
-    Drums,   // Step Sequencer 16 pas cliquable (Kick/Snare/Hats) + Sélecteur de Moteurs
-    Presets, // Navigateur de Presets (7 catégories x 3 sous-presets)
-    Mixer,   // Vrai Mixer musical (Lead, Chords, Drums)
-    Gates,   // Matrice de Gates + Courbe Loudness
-    DevCode, // Visible uniquement en mode DEV
+    Visuals,  // Scope + Spectrum 32 bandes
+    Drums,    // Step Sequencer 16/14 pas cliquable + Sélecteur de Moteurs
+    SoundLab, // Création, édition & sauvegarde de sons utilisateur (JSON)
+    Presets,  // Navigateur de Presets (8 catégories x 3 sous-presets)
+    Mixer,    // Vrai Mixer musical (Lead, Chords, Drums)
+    Gates,    // Matrice de Gates + Courbe Loudness
+    DevCode,  // Visible uniquement en mode DEV
 }
 
 pub struct CockpitInit {
@@ -107,6 +110,15 @@ pub struct LeVigilantApp {
     drum_kit: usize,
     style_mode: usize,
     pattern_line: String,
+    // Mutation % par piste + Lock + Scènes A-H + Undo + Sound Lab persistant
+    mutate_amount: f32,
+    track_locked: [bool; 5],
+    scenes: [Option<SceneSnapshot>; 8],
+    active_scene: usize,
+    undo_stack: Vec<SceneSnapshot>,
+    user_sounds: Vec<UserSound>,
+    lab_name: String,
+    lab_category: String,
     node_muted: [bool; 8],
     solo_node: Option<usize>,
     // Niveaux de mixage des 3 pistes sonores (N1 Lead/Bass, N2 Chords, N3 Drums)
@@ -199,6 +211,14 @@ impl LeVigilantApp {
             style_mode: 0,
             pattern_line: "k: x.........x..... | s: ....x.......x... | h: xxxxxxxxxxxxxxxx"
                 .to_string(),
+            mutate_amount: 0.35,
+            track_locked: [false; 5],
+            scenes: core::array::from_fn(|_| None),
+            active_scene: 0,
+            undo_stack: Vec::new(),
+            user_sounds: load_user_sounds(),
+            lab_name: "My Custom Sound".to_string(),
+            lab_category: "USER LAB".to_string(),
             node_muted: [false; 8],
             solo_node: None,
             track_levels: [0.52, 0.55, 0.78], // N1 Lead, N2 Chords, N3 Drums
@@ -622,18 +642,187 @@ impl LeVigilantApp {
         }
     }
 
+    fn capture_snapshot(&self) -> SceneSnapshot {
+        let mut node_params = [[0.5; 4]; 5];
+        for (n, row) in node_params.iter_mut().enumerate() {
+            if let Some(page) = self.bank.pages.get(n) {
+                for (p, val) in row.iter_mut().enumerate() {
+                    *val = page.slots[p].value;
+                }
+            }
+        }
+        SceneSnapshot {
+            bpm: self.kernel.bpm,
+            auto_arrange: self.kernel.auto_arrange,
+            kick_mask: self.kick_mask,
+            snare_mask: self.snare_mask,
+            hat_mask: self.hat_mask,
+            meter_7_8: self.meter_7_8,
+            lead_engine: self.lead_engine,
+            drum_kit: self.drum_kit,
+            style_mode: self.style_mode,
+            track_levels: self.track_levels,
+            node_muted: [
+                self.node_muted[0],
+                self.node_muted[1],
+                self.node_muted[2],
+                self.node_muted[3],
+                self.node_muted[4],
+            ],
+            node_params,
+            macros: [
+                self.kernel.macros.energy,
+                self.kernel.macros.density,
+                self.kernel.macros.tension,
+                self.kernel.macros.morph,
+            ],
+        }
+    }
+
+    fn restore_snapshot(&mut self, snap: &SceneSnapshot) {
+        self.kick_mask = snap.kick_mask;
+        self.snare_mask = snap.snare_mask;
+        self.hat_mask = snap.hat_mask;
+        self.meter_7_8 = snap.meter_7_8;
+        self.lead_engine = snap.lead_engine.min(LEAD_ENGINES.len() - 1);
+        self.drum_kit = snap.drum_kit.min(DRUM_KITS.len() - 1);
+        self.style_mode = snap.style_mode.min(STYLE_NAMES.len() - 1);
+        self.sync_sequencer_and_engines();
+
+        self.dispatch_command(ControlCommand::SetBpm(snap.bpm));
+        self.dispatch_command(ControlCommand::SetAutoArrange(snap.auto_arrange));
+        self.solo_node = None;
+        for (n, &muted) in snap.node_muted.iter().enumerate() {
+            self.dispatch_command(ControlCommand::SetNodeMuted {
+                node: NodeId(n as u32),
+                muted,
+            });
+        }
+        for (t_idx, &lvl) in snap.track_levels.iter().enumerate() {
+            self.set_track_mix_level(t_idx, lvl);
+        }
+        for (i, &v) in snap.macros.iter().enumerate() {
+            self.dispatch_command(ControlCommand::SetMacro {
+                index: i as u8,
+                value: v,
+            });
+        }
+        for (n, params) in snap.node_params.iter().enumerate() {
+            for (p, &v) in params.iter().enumerate() {
+                self.dispatch_command(ControlCommand::SetNodeParam {
+                    node: NodeId(n as u32),
+                    param: p as u32,
+                    value: v,
+                });
+            }
+        }
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= 16 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.capture_snapshot());
+    }
+
+    fn undo_last(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.restore_snapshot(&prev);
+            self.push_log("[UNDO] Restored previous state");
+        }
+    }
+
+    fn mutate_single_track(&mut self, node_idx: usize, amount: f32) {
+        let amt = amount.clamp(0.05, 1.0);
+        let mut rng = MutateRng::from_clock(node_idx as u64 + 17);
+        match node_idx {
+            0 => {
+                // SEQUENCER / RIFF : nouveau seed musical + légère variation groove/swing
+                let seed = (rng.next_f32() * 0.96 + 0.02).clamp(0.02, 0.98);
+                let cur_g = self.bank.pages[0].slots[0].value;
+                let new_g = rng.jitter(cur_g, amt);
+                self.dispatch_command(ControlCommand::SetNodeParam {
+                    node: NodeId(0),
+                    param: 0,
+                    value: new_g,
+                });
+                self.dispatch_command(ControlCommand::SetNodeParam {
+                    node: NodeId(0),
+                    param: 3,
+                    value: seed,
+                });
+            }
+            3 => {
+                // DRUMS : flip des pas Kick/Snare/Hats selon le % + variation punch/niveaux
+                let len = if self.meter_7_8 { 14 } else { 16 };
+                let flip_p = amt * 0.35;
+                for s in 1..len {
+                    let bit = 1u16 << s;
+                    if rng.next_f32() < flip_p * 0.6 {
+                        self.kick_mask ^= bit;
+                    }
+                    if rng.next_f32() < flip_p * 0.45 {
+                        self.snare_mask ^= bit;
+                    }
+                    if rng.next_f32() < flip_p * 0.8 {
+                        self.hat_mask ^= bit;
+                    }
+                }
+                self.kick_mask |= 1; // Garde le temps 1 musical
+                if amt >= 0.80 {
+                    self.drum_kit = (rng.next_u64() as usize) % DRUM_KITS.len();
+                }
+                self.sync_sequencer_and_engines();
+                for p in 0..4 {
+                    let cur = self.bank.pages[3].slots[p].value;
+                    let nv = rng.jitter(cur, amt * 0.6);
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(3),
+                        param: p as u32,
+                        value: nv,
+                    });
+                }
+            }
+            1 | 2 | 4 => {
+                if node_idx == 1 && amt >= 0.78 {
+                    self.lead_engine = (rng.next_u64() as usize) % LEAD_ENGINES.len();
+                    self.sync_sequencer_and_engines();
+                }
+                for p in 0..4 {
+                    let cur = self.bank.pages[node_idx].slots[p].value;
+                    let nv = rng.jitter(cur, amt);
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(node_idx as u32),
+                        param: p as u32,
+                        value: nv,
+                    });
+                }
+            }
+            _ => {}
+        }
+        self.push_log(format!(
+            "[MUTATE {:.0}%] {}",
+            amt * 100.0,
+            HUMAN_NAMES.get(node_idx).copied().unwrap_or("TRACK")
+        ));
+    }
+
+    fn mutate_all_unlocked(&mut self) {
+        self.push_undo();
+        let amt = self.mutate_amount;
+        for n in 0..5 {
+            if !self.track_locked[n] {
+                self.mutate_single_track(n, amt);
+            }
+        }
+    }
+
     fn roll_new_seed(&mut self) {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1337, |d| d.subsec_nanos());
-        let seed_norm = ((nanos % 997) as f32) / 997.0;
-        self.bank.pages[0].slots[3].value = seed_norm;
-        self.dispatch_command(ControlCommand::SetNodeParam {
-            node: NodeId(0),
-            param: 3,
-            value: seed_norm,
-        });
-        self.push_log(format!("[SEED] New riff (seed={seed_norm:.3})"));
+        self.push_undo();
+        self.mutate_single_track(0, self.mutate_amount.max(0.45));
+        if !self.track_locked[1] {
+            self.mutate_single_track(1, (self.mutate_amount * 0.5).clamp(0.15, 0.45));
+        }
     }
 
     fn trigger_cargo_rebuild(&mut self, target_node: Option<NodeId>) {
@@ -1131,6 +1320,23 @@ impl eframe::App for LeVigilantApp {
                         }
                         if ui
                             .selectable_label(
+                                self.view_tab == MainViewTab::SoundLab,
+                                RichText::new("SOUND LAB")
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(if self.view_tab == MainViewTab::SoundLab {
+                                        AMBER_GOLD
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .clicked()
+                        {
+                            self.view_tab = MainViewTab::SoundLab;
+                        }
+                        if ui
+                            .selectable_label(
                                 self.view_tab == MainViewTab::Presets,
                                 RichText::new("PRESETS (24)")
                                     .monospace()
@@ -1454,6 +1660,253 @@ impl eframe::App for LeVigilantApp {
                                 self.apply_pattern_line();
                             } else if changed {
                                 self.sync_sequencer_and_engines();
+                            }
+                        }
+                        MainViewTab::SoundLab => {
+                            let mut eng_changed = false;
+                            let mut param_updates: Vec<(u32, u32, f32)> = Vec::new();
+                            let mut do_save_lab = false;
+                            let mut load_user_idx: Option<usize> = None;
+                            let mut del_user_idx: Option<usize> = None;
+
+                            egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(10, 15, 21))
+                                .show(ui, |ui| {
+                                    ui.set_min_height(276.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("SOUND LAB")
+                                                .monospace()
+                                                .strong()
+                                                .color(AMBER_GOLD),
+                                        );
+                                        egui::ComboBox::from_id_salt("lab_eng_cb")
+                                            .width(118.0)
+                                            .selected_text(LEAD_ENGINES[self.lead_engine])
+                                            .show_ui(ui, |ui| {
+                                                for (idx, name) in LEAD_ENGINES.iter().enumerate() {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.lead_engine,
+                                                            idx,
+                                                            *name,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        eng_changed = true;
+                                                    }
+                                                }
+                                            });
+                                        egui::ComboBox::from_id_salt("lab_kit_cb")
+                                            .width(102.0)
+                                            .selected_text(DRUM_KITS[self.drum_kit])
+                                            .show_ui(ui, |ui| {
+                                                for (idx, name) in DRUM_KITS.iter().enumerate() {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.drum_kit,
+                                                            idx,
+                                                            *name,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        eng_changed = true;
+                                                    }
+                                                }
+                                            });
+                                        egui::ComboBox::from_id_salt("lab_style_cb")
+                                            .width(110.0)
+                                            .selected_text(STYLE_NAMES[self.style_mode])
+                                            .show_ui(ui, |ui| {
+                                                for (idx, name) in STYLE_NAMES.iter().enumerate() {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.style_mode,
+                                                            idx,
+                                                            *name,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        eng_changed = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+
+                                    ui.add_space(6.0);
+                                    // Sliders rapides de Sound Design (Lead + FX)
+                                    egui::Grid::new("sound_lab_grid")
+                                        .num_columns(2)
+                                        .spacing([12.0, 4.0])
+                                        .show(ui, |ui| {
+                                            let specs = [
+                                                (1u32, 0u32, "LEAD COLOR/DRV", NEON_MINT),
+                                                (4u32, 0u32, "FX CUTOFF     ", NEON_CYAN),
+                                                (1u32, 1u32, "LEAD FILTER   ", NEON_MINT),
+                                                (4u32, 2u32, "FX DELAY      ", NEON_CYAN),
+                                                (1u32, 2u32, "LEAD DECAY    ", NEON_MINT),
+                                                (4u32, 3u32, "FX REVERB     ", NEON_CYAN),
+                                                (2u32, 2u32, "CHORDS FILTER ", Color32::from_rgb(145, 130, 255)),
+                                                (3u32, 3u32, "DRUMS PUNCH   ", NEON_MAGENTA),
+                                            ];
+                                            for (idx, (node, p, lbl, col)) in specs.into_iter().enumerate() {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(lbl)
+                                                            .monospace()
+                                                            .size(9.5)
+                                                            .color(col),
+                                                    );
+                                                    let mut v = self.bank.pages[node as usize].slots[p as usize].value;
+                                                    if ui
+                                                        .add_sized(
+                                                            Vec2::new(112.0, 16.0),
+                                                            egui::Slider::new(&mut v, 0.0..=1.0)
+                                                                .show_value(false),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        param_updates.push((node, p, v));
+                                                    }
+                                                });
+                                                if idx % 2 == 1 {
+                                                    ui.end_row();
+                                                }
+                                            }
+                                        });
+
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    ui.add_space(6.0);
+
+                                    // Barre de sauvegarde User Sound (JSON persistant)
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("NAME")
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.lab_name)
+                                                .desired_width(170.0),
+                                        );
+                                        if ui
+                                            .button(
+                                                RichText::new("💾 SAVE TO LAB")
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(NEON_MINT),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_save_lab = true;
+                                        }
+                                    });
+
+                                    ui.add_space(6.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("user_sounds_scroll")
+                                        .max_height(88.0)
+                                        .show(ui, |ui| {
+                                            if self.user_sounds.is_empty() {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Aucun son sauvegardé — sculpte ton son et clique SAVE TO LAB.",
+                                                    )
+                                                    .size(10.5)
+                                                    .color(TEXT_MUTED),
+                                                );
+                                            } else {
+                                                for (idx, us) in self.user_sounds.iter().enumerate() {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{} ({:.0} BPM · {})",
+                                                                us.name,
+                                                                us.snapshot.bpm,
+                                                                LEAD_ENGINES[us.snapshot.lead_engine.min(LEAD_ENGINES.len() - 1)]
+                                                            ))
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(Color32::WHITE),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(egui::Align::Center),
+                                                            |ui| {
+                                                                if ui.small_button("DEL").clicked() {
+                                                                    del_user_idx = Some(idx);
+                                                                }
+                                                                if ui
+                                                                    .small_button(
+                                                                        RichText::new("LOAD")
+                                                                            .monospace()
+                                                                            .color(NEON_CYAN),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    load_user_idx = Some(idx);
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                }
+                                            }
+                                        });
+                                });
+
+                            if eng_changed {
+                                self.sync_sequencer_and_engines();
+                            }
+                            for (node, p, v) in param_updates {
+                                self.dispatch_command(ControlCommand::SetNodeParam {
+                                    node: NodeId(node),
+                                    param: p,
+                                    value: v,
+                                });
+                            }
+                            if do_save_lab {
+                                let name = self.lab_name.trim();
+                                let clean_name = if name.is_empty() {
+                                    format!("Custom #{}", self.user_sounds.len() + 1)
+                                } else {
+                                    name.to_string()
+                                };
+                                let entry = UserSound {
+                                    name: clean_name.clone(),
+                                    category: self.lab_category.clone(),
+                                    snapshot: self.capture_snapshot(),
+                                };
+                                if let Some(existing) = self
+                                    .user_sounds
+                                    .iter_mut()
+                                    .find(|u| u.name.eq_ignore_ascii_case(&clean_name))
+                                {
+                                    *existing = entry;
+                                } else {
+                                    self.user_sounds.push(entry);
+                                }
+                                match save_user_sounds(&self.user_sounds) {
+                                    Ok(()) => self.push_log(format!(
+                                        "[SOUND LAB] Saved '{clean_name}' to user_presets.json"
+                                    )),
+                                    Err(e) => self.push_log(format!("[SOUND LAB ERR] {e}")),
+                                }
+                            }
+                            if let Some(idx) = load_user_idx
+                                && let Some(us) = self.user_sounds.get(idx).cloned()
+                            {
+                                self.push_undo();
+                                self.restore_snapshot(&us.snapshot);
+                                self.lab_name = us.name.clone();
+                                self.push_log(format!("[SOUND LAB] Loaded '{}'", us.name));
+                            }
+                            if let Some(idx) = del_user_idx
+                                && idx < self.user_sounds.len()
+                            {
+                                let removed = self.user_sounds.remove(idx);
+                                let _ = save_user_sounds(&self.user_sounds);
+                                self.push_log(format!("[SOUND LAB] Deleted '{}'", removed.name));
                             }
                         }
                         MainViewTab::Presets => {
@@ -1809,7 +2262,168 @@ impl eframe::App for LeVigilantApp {
                         self.dispatch_command(cmd);
                     }
 
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
+                    // SCÈNES LIVE A-H (façon Maschine)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("SCENES A-H")
+                                .monospace()
+                                .strong()
+                                .size(10.5)
+                                .color(NEON_CYAN),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button(
+                                    RichText::new("💾 SAVE")
+                                        .monospace()
+                                        .color(NEON_MINT),
+                                )
+                                .on_hover_text("Sauvegarder l'état actuel dans la scène sélectionnée")
+                                .clicked()
+                            {
+                                self.scenes[self.active_scene] = Some(self.capture_snapshot());
+                                self.push_log(format!(
+                                    "[SCENE] Saved slot {}",
+                                    (b'A' + self.active_scene as u8) as char
+                                ));
+                            }
+                        });
+                    });
+                    ui.add_space(3.0);
+                    let mut load_scene: Option<usize> = None;
+                    ui.horizontal(|ui| {
+                        let sc_w = ((right_w - 28.0) / 8.0).clamp(24.0, 42.0);
+                        for idx in 0..8 {
+                            let letter = (b'A' + idx as u8) as char;
+                            let has_data = self.scenes[idx].is_some();
+                            let is_active = self.active_scene == idx;
+                            let fill = if is_active {
+                                Color32::from_rgb(24, 58, 72)
+                            } else if has_data {
+                                Color32::from_rgb(18, 34, 44)
+                            } else {
+                                Color32::from_rgb(12, 17, 24)
+                            };
+                            let col = if is_active {
+                                NEON_MINT
+                            } else if has_data {
+                                NEON_CYAN
+                            } else {
+                                TEXT_MUTED
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(letter.to_string())
+                                            .monospace()
+                                            .strong()
+                                            .color(col),
+                                    )
+                                    .fill(fill)
+                                    .min_size(Vec2::new(sc_w, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                self.active_scene = idx;
+                                if has_data {
+                                    load_scene = Some(idx);
+                                }
+                            }
+                        }
+                    });
+                    if let Some(idx) = load_scene
+                        && let Some(snap) = self.scenes[idx].clone()
+                    {
+                        self.push_undo();
+                        self.restore_snapshot(&snap);
+                        self.push_log(format!("[SCENE] Loaded {}", (b'A' + idx as u8) as char));
+                    }
+
+                    ui.add_space(10.0);
+                    // MUTATE % PAR PISTE + LOCK + UNDO
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("MUTATE {:.0}%", self.mutate_amount * 100.0))
+                                .monospace()
+                                .strong()
+                                .size(10.5)
+                                .color(NEON_MAGENTA),
+                        );
+                        ui.add_sized(
+                            Vec2::new((right_w - 210.0).max(70.0), 16.0),
+                            egui::Slider::new(&mut self.mutate_amount, 0.05..=1.0)
+                                .show_value(false),
+                        );
+                        if ui
+                            .small_button(
+                                RichText::new("🎲 ALL")
+                                    .monospace()
+                                    .strong()
+                                    .color(NEON_MAGENTA),
+                            )
+                            .on_hover_text("Muter toutes les pistes non verrouillées")
+                            .clicked()
+                        {
+                            self.mutate_all_unlocked();
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.undo_stack.is_empty(),
+                                egui::Button::new(RichText::new("↩").monospace()).small(),
+                            )
+                            .on_hover_text("Annuler la dernière mutation / scène")
+                            .clicked()
+                        {
+                            self.undo_last();
+                        }
+                    });
+                    ui.add_space(3.0);
+                    let mut mutate_one: Option<usize> = None;
+                    let short_tracks = ["SEQ", "LEAD", "CHRD", "DRUM", "FX"];
+                    ui.horizontal(|ui| {
+                        for (idx, lbl) in short_tracks.iter().enumerate() {
+                            let locked = self.track_locked[idx];
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !locked,
+                                            egui::Button::new(
+                                                RichText::new(format!("🎲{lbl}"))
+                                                    .monospace()
+                                                    .size(9.5),
+                                            )
+                                            .small(),
+                                        )
+                                        .on_hover_text(format!("Muter uniquement {lbl}"))
+                                        .clicked()
+                                    {
+                                        mutate_one = Some(idx);
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            locked,
+                                            RichText::new(if locked { "🔒" } else { "·" })
+                                                .size(9.5)
+                                                .color(if locked { AMBER_GOLD } else { TEXT_MUTED }),
+                                        )
+                                        .on_hover_text("Verrouiller/Déverrouiller cette piste")
+                                        .clicked()
+                                    {
+                                        self.track_locked[idx] = !self.track_locked[idx];
+                                    }
+                                });
+                            });
+                        }
+                    });
+                    if let Some(idx) = mutate_one {
+                        self.push_undo();
+                        let amt = self.mutate_amount;
+                        self.mutate_single_track(idx, amt);
+                    }
+
+                    ui.add_space(10.0);
                     ui.label(
                         RichText::new("GESTES LIVE")
                             .monospace()

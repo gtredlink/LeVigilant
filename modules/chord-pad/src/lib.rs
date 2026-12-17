@@ -1,13 +1,13 @@
 #![no_std]
 #![allow(static_mut_refs)]
 
-//! Module WASM `chord-pad` (ABI v2) : Moteur d'accords multi-styles (param 8 = HARMONY_MODE).
-//! - 0 : Liquid DnB / Dub (Cm9 -> Fm9 -> Abmaj7 -> Gm7, velouté)
-//! - 1 : Dark Techno (C Phrygien sombre)
-//! - 2 : Rock Power Chords (Em5 -> C5 -> G5 -> D5, rythmique saturée style ampli rock !)
-//! - 3 : Dub Chords (Cm -> Bb -> Ab -> G)
-//! - 4 : Dystopic Sci-Fi (F Lydien cinématique large)
-//! - 5 : House / Melodic (Dm9 -> Gm7 -> Bbmaj7 -> A7)
+//! Module WASM `chord-pad` (ABI v2) : "007 BRASS" — Cuivres & Cordes Suspense James Bond / Top Gun
+//! - Progression chromatique 007 sur 4 mesures :
+//!   Bar 0 : Em        (E3, B3, E4, G4)
+//!   Bar 1 : Em(maj7)  (E3, B3, D#4, G4) — tension chromatique iconique
+//!   Bar 2 : Em7       (E3, B3, D4, G4)  — tension poursuite aérienne
+//!   Bar 3 : B7b9/C    (C3, B3, D#4, F#4) — suspense dramatique avant résolution
+//! - Stabs de cuivres synchronisés sur les temps forts (pas 0, 6, 12) + nappe cordes large
 
 use core::f32::consts::{PI, TAU};
 use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE, IO_BUFFER_FLOATS};
@@ -18,96 +18,60 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-// 7 styles x 4 mesures x 4 voix (Hz)
-const HARMONIES: [[[f32; 4]; 4]; 7] = [
-    // 0: Liquid DnB (Cm9 -> Fm9 -> Abmaj7 -> Gm7)
-    [
-        [130.81, 155.56, 196.00, 293.66],
-        [174.61, 207.65, 261.63, 392.00],
-        [207.65, 261.63, 311.13, 392.00],
-        [196.00, 233.08, 293.66, 349.23],
-    ],
-    // 1: Dark Techno (C Phrygian)
-    [
-        [130.81, 138.59, 196.00, 261.63],
-        [130.81, 155.56, 196.00, 277.18],
-        [138.59, 196.00, 207.65, 261.63],
-        [130.81, 155.56, 196.00, 233.08],
-    ],
-    // 2: Rock Power Chords (E5 -> C5 -> G5 -> D5)
-    [
-        [164.81, 246.94, 329.63, 493.88], // E3, B3, E4, B4
-        [130.81, 196.00, 261.63, 392.00], // C3, G3, C4, G4
-        [196.00, 293.66, 392.00, 246.94], // G3, D4, G4, B3
-        [146.83, 220.00, 293.66, 440.00], // D3, A3, D4, A4
-    ],
-    // 3: Dub (Cm -> Bb -> Ab -> G)
-    [
-        [130.81, 155.56, 196.00, 233.08],
-        [116.54, 146.83, 174.61, 233.08],
-        [103.83, 130.81, 155.56, 207.65],
-        [98.00, 116.54, 146.83, 196.00],
-    ],
-    // 4: Dystopic Sci-Fi (F Lydian cinématique)
-    [
-        [174.61, 220.00, 246.94, 329.63], // Fmaj7#11
-        [196.00, 246.94, 293.66, 392.00], // G
-        [220.00, 261.63, 329.63, 392.00], // Am7
-        [174.61, 220.00, 261.63, 329.63], // Fmaj7
-    ],
-    // 5: House / Melodic (Dm9 -> Gm7 -> Bbmaj7 -> A7)
-    [
-        [146.83, 174.61, 220.00, 329.63],
-        [196.00, 233.08, 293.66, 349.23],
-        [233.08, 293.66, 349.23, 440.00],
-        [220.00, 277.18, 329.63, 392.00],
-    ],
-    // 6: Metalcore Drop-C Power Chords (C5 -> Db5 -> Bb5 -> Ab5)
-    [
-        [130.81, 196.00, 261.63, 392.00],
-        [138.59, 207.65, 277.18, 415.30],
-        [116.54, 174.61, 233.08, 349.23],
-        [103.83, 155.56, 207.65, 311.13],
-    ],
+const BOND_CHORDS: [[f32; 4]; 4] = [
+    [164.81, 246.94, 329.63, 392.00], // Em       (E3, B3, E4, G4)
+    [164.81, 246.94, 311.13, 392.00], // Em(maj7) (E3, B3, D#4, G4)
+    [164.81, 246.94, 293.66, 392.00], // Em7      (E3, B3, D4, G4)
+    [130.81, 246.94, 311.13, 369.99], // C/B7b9   (C3, B3, D#4, F#4)
 ];
 
-struct PadState {
+struct BrassState {
     sample_rate: f32,
-    phases: [f32; 4],
+    phases_a: [f32; 4],
+    phases_b: [f32; 4],
     lfo_phase: f32,
-    lp_l: f32,
-    lp_r: f32,
+    lp1_l: f32,
+    lp2_l: f32,
+    lp1_r: f32,
+    lp2_r: f32,
     sc_env: f32,
     prev_kick: f32,
+    stab_env: f32,
+    last_step: u64,
 
     level: f32,
-    spread: f32,
+    brass: f32,
     filter: f32,
     sidechain: f32,
     s_level: f32,
     s_filter: f32,
     energy: f32,
+    tension: f32,
     morph: f32,
-    harmony_mode: usize,
 }
 
-static mut STATE: PadState = PadState {
+static mut STATE: BrassState = BrassState {
     sample_rate: 48_000.0,
-    phases: [0.0, 0.25, 0.5, 0.75],
+    phases_a: [0.0, 0.25, 0.5, 0.75],
+    phases_b: [0.12, 0.37, 0.62, 0.87],
     lfo_phase: 0.0,
-    lp_l: 0.0,
-    lp_r: 0.0,
+    lp1_l: 0.0,
+    lp2_l: 0.0,
+    lp1_r: 0.0,
+    lp2_r: 0.0,
     sc_env: 0.0,
     prev_kick: 0.0,
-    level: 0.52,
-    spread: 0.55,
-    filter: 0.55,
-    sidechain: 0.55,
-    s_level: 0.52,
-    s_filter: 0.55,
-    energy: 0.70,
+    stab_env: 0.0,
+    last_step: u64::MAX,
+    level: 0.62,
+    brass: 0.72,
+    filter: 0.62,
+    sidechain: 0.52,
+    s_level: 0.62,
+    s_filter: 0.62,
+    energy: 0.85,
+    tension: 0.65,
     morph: 0.35,
-    harmony_mode: 0,
 };
 
 static mut INPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
@@ -157,12 +121,12 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
         let st = &mut *core::ptr::addr_of_mut!(STATE);
         match index {
             0 => st.level = v,
-            1 => st.spread = v,
+            1 => st.brass = v,
             2 => st.filter = v,
             3 => st.sidechain = v,
             4 => st.energy = v,
+            6 => st.tension = v,
             7 => st.morph = v,
-            8 => st.harmony_mode = ((v * 6.0 + 0.5) as usize).min(6),
             _ => {}
         }
     }
@@ -184,19 +148,26 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
     unsafe {
         let st = &mut *core::ptr::addr_of_mut!(STATE);
         let sr = st.sample_rate;
-        let safe_bpm = bpm.clamp(40.0, 240.0);
-        let samples_per_bar = (sr as f64 * 60.0 / safe_bpm as f64) * 4.0;
-        let samples_per_8th = (sr as f64 * 60.0 / safe_bpm as f64) * 0.5;
-        let mode = st.harmony_mode;
-        let is_rock = mode == 2 || mode == 6;
+        let safe_bpm = bpm.clamp(40.0, 240.0) as f64;
+        let samples_per_step = (sr as f64 * 60.0 / safe_bpm) / 4.0;
 
         for i in 0..n {
             st.s_level += (st.level - st.s_level) * 0.0008;
             st.s_filter += (st.filter - st.s_filter) * 0.0008;
 
             let pos = (sample_pos + i as u64) as f64;
-            let bar = ((pos / samples_per_bar) as usize) & 3;
-            let chord = HARMONIES[mode][bar];
+            let total_steps = (pos / samples_per_step) as u64;
+            let s16 = (total_steps % 16) as usize;
+            let bar = ((total_steps / 16) % 4) as usize;
+
+            // Déclenchement des Stabs de Cuivres 007 (temps 1, contretemps 6, accent 12 en mesure 3)
+            if total_steps != st.last_step {
+                st.last_step = total_steps;
+                if s16 == 0 || s16 == 6 || (bar == 3 && (s16 == 8 || s16 == 12)) {
+                    st.stab_env = 1.0;
+                }
+            }
+            st.stab_env *= 0.99935;
 
             // Sidechain sur le kick (ch1)
             let kick = INPUT_BUF[DEFAULT_BLOCK_SIZE + i];
@@ -204,66 +175,62 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                 st.sc_env = 1.0;
             }
             st.prev_kick = kick;
-            st.sc_env *= 0.9992;
+            st.sc_env *= 0.9991;
 
-            // LFO lent
-            st.lfo_phase += 0.22 / sr;
+            // Vibrato cinématique lent
+            st.lfo_phase += 4.6 / sr;
             if st.lfo_phase >= 1.0 {
                 st.lfo_phase -= 1.0;
             }
-            let lfo = 0.5 + 0.5 * fast_sin(st.lfo_phase * TAU);
+            let vib = 1.0 + fast_sin(st.lfo_phase * TAU) * (0.0018 + st.tension * 0.0022);
 
-            // Pulse rythmique 8e pour Power Chords Rock
-            let rock_env = if is_rock {
-                let eighth_phase = ((pos / samples_per_8th) % 1.0) as f32;
-                (1.0 - eighth_phase * 0.72).clamp(0.25, 1.0)
-            } else {
-                1.0
-            };
-
+            let chord = BOND_CHORDS[bar];
             let mut sum_l = 0.0f32;
             let mut sum_r = 0.0f32;
 
             for v in 0..4 {
-                let det = 1.0 + (v as f32 - 1.5) * (0.002 + st.spread * 0.005);
-                st.phases[v] += (chord[v] * det) / sr;
-                if st.phases[v] >= 1.0 {
-                    st.phases[v] -= 1.0;
+                let f = chord[v] * vib;
+                let det = 0.0035 + st.brass * 0.0045;
+                st.phases_a[v] += (f * (1.0 + det)) / sr;
+                st.phases_b[v] += (f * (1.0 - det)) / sr;
+                if st.phases_a[v] >= 1.0 {
+                    st.phases_a[v] -= 1.0;
                 }
-                let p = st.phases[v];
+                if st.phases_b[v] >= 1.0 {
+                    st.phases_b[v] -= 1.0;
+                }
 
-                let sig = if is_rock {
-                    // Power chord crunch : saw saturée façon guitare rythmique
-                    soft_sat((p * 2.0 - 1.0) * 2.4)
-                } else {
-                    // Nappe veloutée sinus + triangle doux
-                    let sin_v = fast_sin(p * TAU);
-                    let tri_v = if p < 0.5 {
-                        p * 4.0 - 1.0
-                    } else {
-                        3.0 - p * 4.0
-                    };
-                    sin_v * (0.65 - st.morph * 0.3) + tri_v * (0.35 + st.morph * 0.3)
-                };
+                // Double Saw cuivrée façon Yamaha CS-80 / Prophet Brass
+                let saw_a = st.phases_a[v] * 2.0 - 1.0;
+                let saw_b = st.phases_b[v] * 2.0 - 1.0;
+                let sig = (saw_a + saw_b) * 0.5;
 
-                let pan = 0.2 + (v as f32) * 0.2;
+                let pan = 0.18 + (v as f32) * 0.21;
                 sum_l += sig * (1.0 - pan);
                 sum_r += sig * pan;
             }
 
-            let cut_hz = if is_rock {
-                450.0 + st.s_filter * 2400.0
-            } else {
-                240.0 + (st.s_filter * 0.7 + lfo * 0.25 + st.energy * 0.2).clamp(0.0, 1.0) * 2200.0
-            };
-            let fc = (TAU * cut_hz / sr).clamp(0.01, 0.65);
-            st.lp_l += fc * (sum_l * 0.38 - st.lp_l);
-            st.lp_r += fc * (sum_r * 0.38 - st.lp_r);
+            // Ouverture de filtre cuivrée sur les stabs + swell suspense
+            let brass_flare = st.stab_env * (0.35 + st.brass * 0.55);
+            let cut_hz = 260.0
+                + (st.s_filter * 0.50 + brass_flare + st.energy * 0.18).clamp(0.0, 1.15) * 3200.0;
+            let fc = (TAU * cut_hz / sr).clamp(0.012, 0.72);
+            let reso = (0.18 + st.tension * 0.25).clamp(0.0, 0.55);
 
-            let duck = 1.0 - st.sc_env * st.sidechain * 0.72;
-            let gain = st.s_level * duck * rock_env * (0.6 + st.energy * 0.45);
-            OUTPUT_BUF[i] = soft_sat(st.lp_l * gain);
-            OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = soft_sat(st.lp_r * gain);
+            let fb_l = (sum_l * 0.34 - st.lp2_l * reso * 1.4).clamp(-2.0, 2.0);
+            st.lp1_l += fc * (fb_l - st.lp1_l);
+            st.lp2_l += fc * (st.lp1_l - st.lp2_l);
+
+            let fb_r = (sum_r * 0.34 - st.lp2_r * reso * 1.4).clamp(-2.0, 2.0);
+            st.lp1_r += fc * (fb_r - st.lp1_r);
+            st.lp2_r += fc * (st.lp1_r - st.lp2_r);
+
+            let duck = 1.0 - st.sc_env * st.sidechain * 0.62;
+            let stab_boost = 0.62 + st.stab_env * 0.55;
+            let gain = st.s_level * duck * stab_boost * (0.65 + st.energy * 0.40);
+
+            OUTPUT_BUF[i] = soft_sat(st.lp2_l * gain * 1.35);
+            OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = soft_sat(st.lp2_r * gain * 1.35);
         }
     }
 }

@@ -1656,6 +1656,8 @@ dependencies = [
  "levigilant-engine",
  "levigilant-kernel",
  "rtrb",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

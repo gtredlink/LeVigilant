@@ -1,15 +1,9 @@
 #![no_std]
 #![allow(static_mut_refs)]
 
-//! Module WASM `clock-logic` (ABI v2) :
-//! - Séquenceur 16 pas éditable en temps réel pour KICK / SNARE / HATS (params 8, 9, 10 en bitmasks 16-bit).
-//! - 6 Styles harmoniques et rythmiques (param 11) :
-//!   0 = DnB / Liquid (Cm9 -> Fm9 -> Abmaj7 -> Gm7)
-//!   1 = Dark Techno (C Phrygien)
-//!   2 = Rock / Post-Punk (Em -> C -> G -> D + Crash & Tom fills)
-//!   3 = Dub / Bass (Cm -> Bb -> Ab -> G)
-//!   4 = Dystopic Sci-Fi (F Lydien lent)
-//!   5 = House / Acid (Dm9 -> Gm7 -> Bbmaj7 -> A7)
+//! Module WASM `clock-logic` (ABI v2) : Mode "007 SUSPENSE / TOP GUN COMBAT"
+//! - Ostinato espionnage 007 (Em -> Em(maj7) -> Em7 -> C/B7b9) + chug 16e Top Gun
+//! - Rythmique combat 80s : Kick syncopé, Gated Snare sur 2 & 4, Crash mesure 0, Tom fill mesure 3
 
 use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE, IO_BUFFER_FLOATS};
 
@@ -21,107 +15,57 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 
 struct ClockState {
     sample_rate: f32,
-    groove: f32,
-    swing: f32,
+    drive: f32,
+    suspense: f32,
     octave: f32,
     seed: f32,
     energy: f32,
     density: f32,
-    kick_mask: u16,
-    snare_mask: u16,
-    hat_mask: u16,
-    style: usize,
-    loop_len: usize,
 }
 
 static mut STATE: ClockState = ClockState {
     sample_rate: 48_000.0,
-    groove: 0.65,
-    swing: 0.15,
-    octave: 0.0,
-    seed: 0.50,
-    energy: 0.78,
-    density: 0.72,
-    // Default: Two-Step DnB (Kick 0,10 | Snare 4,12 | Hats all 16)
-    kick_mask: (1 << 0) | (1 << 10),
-    snare_mask: (1 << 4) | (1 << 12),
-    hat_mask: 0xFFFF,
-    style: 0,
-    loop_len: 16,
+    drive: 0.78,
+    suspense: 0.65,
+    octave: 0.45,
+    seed: 0.25,
+    energy: 0.85,
+    density: 0.80,
 };
 
 static mut INPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
 static mut OUTPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
 
-// 7 progressions de 4 mesures x 4 notes caractéristiques (en Hz)
-const STYLE_NOTES: [[[f32; 4]; 4]; 7] = [
-    // 0: DnB Liquid (Cm9 -> Fm9 -> Abmaj7 -> Gm7)
+// 4 mesures x 16 pas en Hz : Em -> Em(maj7) -> Em7 -> B7b9/C (cliché chromatique 007 + pulse Top Gun)
+const RIFF_HZ: [[f32; 16]; 4] = [
+    // Bar 0: Em — vamp 007 iconique (E - E - F# - F# - G - G - F# - E)
     [
-        [32.70, 38.89, 49.00, 58.27], // C1, Eb1, G1, Bb1
-        [43.65, 51.91, 65.41, 49.00], // F1, Ab1, C2, G1
-        [51.91, 58.27, 65.41, 49.00], // Ab1, Bb1, C2, G1
-        [49.00, 58.27, 43.65, 38.89], // G1, Bb1, F1, Eb1
+        82.41, 82.41, 92.50, 92.50, 98.00, 98.00, 92.50, 82.41, 82.41, 82.41, 98.00, 98.00, 123.47,
+        110.00, 98.00, 92.50,
     ],
-    // 1: Dark Techno (C Phrygien hypnotique)
+    // Bar 1: Em(maj7) — montée chromatique tension espionnage (B -> C -> C# -> D#)
     [
-        [65.41, 69.30, 65.41, 98.00], // C2, Db2, C2, G2
-        [65.41, 69.30, 77.78, 69.30], // C2, Db2, Eb2, Db2
-        [65.41, 98.00, 103.83, 98.00],
-        [69.30, 65.41, 58.27, 65.41],
+        82.41, 82.41, 123.47, 82.41, 130.81, 82.41, 138.59, 82.41, 155.56, 82.41, 138.59, 130.81,
+        123.47, 98.00, 92.50, 82.41,
     ],
-    // 2: Rock / Post-Punk (Em -> C -> G -> D, tessiture basse/guitare E2..D3)
+    // Bar 2: Em7 — poursuite aérienne Top Gun (octaves E2/E3 + descente héroïque)
     [
-        [82.41, 82.41, 98.00, 123.47],  // E2, E2, G2, B2
-        [65.41, 65.41, 98.00, 130.81],  // C2, C2, G2, C3
-        [98.00, 98.00, 123.47, 146.83], // G2, G2, B2, D3
-        [73.42, 73.42, 110.00, 146.83], // D2, D2, A2, D3
+        82.41, 164.81, 82.41, 82.41, 146.83, 82.41, 130.81, 82.41, 123.47, 82.41, 146.83, 82.41,
+        164.81, 146.83, 130.81, 123.47,
     ],
-    // 3: Dub / Bass (Cm -> Bb -> Ab -> G)
+    // Bar 3: C -> B7b9 — suspense dramatique avant résolution sur Em
     [
-        [65.41, 77.78, 98.00, 65.41],
-        [58.27, 73.42, 87.31, 58.27],
-        [51.91, 65.41, 77.78, 51.91],
-        [49.00, 58.27, 73.42, 65.41],
-    ],
-    // 4: Dystopic Sci-Fi (F Lydien lent, graves profonds)
-    [
-        [43.65, 65.41, 87.31, 98.00],   // F1, C2, F2, G2
-        [49.00, 73.42, 98.00, 110.00],  // G1, D2, G2, A2
-        [55.00, 82.41, 110.00, 123.47], // A1, E2, A2, B2
-        [43.65, 65.41, 82.41, 65.41],   // F1, C2, E2, C2
-    ],
-    // 5: House / Acid (Dm9 -> Gm7 -> Bbmaj7 -> A7)
-    [
-        [73.42, 87.31, 110.00, 130.81],  // D2, F2, A2, C3
-        [98.00, 116.54, 146.83, 130.81], // G2, Bb2, D3, C3
-        [58.27, 87.31, 116.54, 110.00],  // Bb1, F2, Bb2, A2
-        [55.00, 82.41, 110.00, 98.00],   // A1, E2, A2, G2
-    ],
-    // 6: Metalcore / Nu-Metal Drop-C (C1/Db1/Eb1/G1 chugs lourds & dissonants)
-    [
-        [65.41, 65.41, 69.30, 65.41], // C2, C2, Db2 (triton/Phrygien lourd), C2
-        [65.41, 77.78, 69.30, 65.41], // C2, Eb2, Db2, C2
-        [58.27, 58.27, 65.41, 69.30], // Bb1, Bb1, C2, Db2
-        [61.74, 65.41, 51.91, 65.41], // B1 (tension), C2, Ab1, C2
+        65.41, 65.41, 130.81, 65.41, 98.00, 98.00, 123.47, 65.41, 61.74, 61.74, 77.78, 92.50,
+        110.00, 123.47, 155.56, 123.47,
     ],
 ];
 
-// Pattern de déclenchement mélodique par style (16 pas : 0 = silence/hold, 1..4 = index note + 1)
-const MELODY_GRID: [[u8; 16]; 7] = [
-    // 0: DnB rolling bass
-    [1, 0, 0, 1, 0, 0, 2, 0, 1, 0, 3, 0, 0, 2, 0, 4],
-    // 1: Dark Techno 16th hypnotic
-    [1, 0, 1, 2, 0, 1, 0, 3, 1, 0, 2, 0, 1, 4, 0, 2],
-    // 2: Rock driving 8th / post-punk riff
-    [1, 0, 1, 0, 2, 0, 3, 1, 1, 0, 1, 0, 4, 0, 3, 2],
-    // 3: Dub sparse offbeat
-    [1, 0, 0, 2, 0, 0, 1, 0, 0, 0, 3, 0, 0, 4, 0, 0],
-    // 4: Dystopic Sci-Fi sustained slow notes
-    [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0],
-    // 5: House / 303 Acid bouncy
-    [1, 0, 2, 1, 0, 3, 0, 2, 1, 0, 4, 0, 2, 0, 3, 4],
-    // 6: Metalcore syncopated palm-mute chugs (0-0-0 rest 0-0 rest 1-0-0-0)
-    [1, 1, 1, 0, 2, 0, 1, 1, 0, 3, 1, 1, 0, 4, 2, 0],
+// Accent / Gate pattern (0 = repos, 1 = note courte staccato, 2 = accent fort)
+const GATE_GRID: [[u8; 16]; 4] = [
+    [2, 0, 1, 1, 2, 0, 1, 1, 2, 0, 1, 1, 2, 1, 1, 1],
+    [2, 1, 2, 1, 2, 1, 2, 1, 2, 0, 1, 1, 2, 1, 1, 0],
+    [2, 1, 1, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1],
+    [2, 1, 2, 1, 2, 0, 2, 1, 2, 1, 2, 2, 2, 2, 2, 1],
 ];
 
 #[unsafe(no_mangle)]
@@ -147,17 +91,12 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
     unsafe {
         let st = &mut *core::ptr::addr_of_mut!(STATE);
         match index {
-            0 => st.groove = v,
-            1 => st.swing = v,
+            0 => st.drive = v,
+            1 => st.suspense = v,
             2 => st.octave = v,
             3 => st.seed = v,
             4 => st.energy = v,
             5 => st.density = v,
-            8 => st.kick_mask = (v * 65535.0 + 0.5) as u16,
-            9 => st.snare_mask = (v * 65535.0 + 0.5) as u16,
-            10 => st.hat_mask = (v * 65535.0 + 0.5) as u16,
-            11 => st.style = ((v * 6.0 + 0.5) as usize).min(6),
-            12 => st.loop_len = if v > 0.5 { 14 } else { 16 }, // 14 = 7/8 (Korn/Tool), 16 = 4/4
             _ => {}
         }
     }
@@ -181,80 +120,62 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
         let sr = st.sample_rate as f64;
         let safe_bpm = bpm.clamp(40.0, 240.0) as f64;
         let samples_per_step = (sr * 60.0 / safe_bpm) / 4.0;
-        let oct_mul = if st.octave > 0.65 {
+
+        let oct_mul = if st.octave > 0.72 {
             2.0f32
-        } else if st.octave < 0.2 {
+        } else if st.octave < 0.22 {
             0.5f32
         } else {
             1.0f32
         };
-        let seed_shift = ((st.seed * 7.0) as usize) & 3;
-        let style = st.style;
+
+        // Variation mineure de tension chromatique selon SEED
+        let transpose = if st.seed > 0.75 {
+            1.059463f32 // +1 demi-ton (Fm)
+        } else if st.seed < 0.20 {
+            0.890899f32 // -2 demi-tons (Dm)
+        } else {
+            1.0f32 // Em (007 classique)
+        };
 
         for i in 0..n {
             let pos = (sample_pos + i as u64) as f64;
             let step_f = pos / samples_per_step;
             let total_steps = step_f as u64;
             let phase_in_step = (step_f - total_steps as f64) as f32;
-            let loop_len = st.loop_len.clamp(8, 16) as u64;
-            let s16 = (total_steps % loop_len) as usize;
-            let bar = ((total_steps / loop_len) % 4) as usize;
+            let s16 = (total_steps % 16) as usize;
+            let bar = ((total_steps / 16) % 4) as usize;
 
-            // Mélodie / Basse / Riff
-            let grid_val = MELODY_GRID[style][s16];
-            let mut note_slot = 0usize;
-            let mut is_trig = false;
-            for k in (0..=s16).rev() {
-                let gv = MELODY_GRID[style][k];
-                if gv != 0 {
-                    note_slot = ((gv as usize - 1) + seed_shift) & 3;
-                    if k == s16 {
-                        is_trig = true;
-                    }
-                    break;
-                }
+            let mut pitch_hz = RIFF_HZ[bar][s16] * oct_mul * transpose;
+            // Accent octave haute sur certains temps forts quand SUSPENSE est poussé
+            if st.suspense > 0.6 && bar == 2 && (s16 == 4 || s16 == 12) {
+                pitch_hz *= 2.0;
             }
-            let pitch_hz = STYLE_NOTES[style][bar][note_slot] * oct_mul;
 
-            // Enveloppe Gate adaptée au style :
-            // - DnB (0) & Sci-Fi (4) : legato/sustain avec micro-retrig
-            // - Rock (2), Techno (1), House (5) : attaques nettes sur chaque note
-            let lead_gate = if st.energy < 0.08 {
+            let g = GATE_GRID[bar][s16];
+            let gate_len = if g == 2 { 0.78 } else { 0.42 + st.drive * 0.30 };
+            let lead_gate = if st.energy < 0.06 {
                 0.0
-            } else if style == 0 || style == 4 {
-                if is_trig && phase_in_step < 0.08 {
-                    0.0
-                } else {
-                    1.0
-                }
-            } else if grid_val != 0 && phase_in_step < (0.55 + st.groove * 0.35) {
+            } else if g != 0 && phase_in_step < gate_len {
                 1.0
             } else {
                 0.0
             };
 
-            // Séquenceur percussions 16 pas (piloté par les bitmasks KICK / SNARE / HATS)
-            let bit = 1u16 << s16;
-            let is_kick = (st.kick_mask & bit) != 0;
-            let is_snare = (st.snare_mask & bit) != 0;
-            let is_hat = (st.hat_mask & bit) != 0;
+            // Rythmique Top Gun / Action Chase (Kick puissant, Gated Snare 4 & 12, Crash bar 0, Tom fill bar 3)
+            let is_crash = bar == 0 && s16 == 0;
+            let is_tom = bar == 3 && (s16 >= 12);
+            let is_kick = matches!(s16, 0 | 6 | 8 | 10)
+                || (st.drive > 0.55 && s16 == 14)
+                || (st.density > 0.70 && bar == 2 && s16 == 3);
+            let is_snare = s16 == 4 || s16 == 12;
+            let is_ghost = (s16 == 7 || s16 == 15) && st.density > 0.50;
+            let is_hat = (s16 & 1) == 0 || st.density > 0.35;
 
-            // Crash sur le temps 1 mesure 0 (style Rock/Metal) & Fill de toms fin de mesure 3
-            let is_rock_crash = (style == 2 || style == 6) && bar == 0 && s16 == 0;
-            let is_rock_tom = (style == 2 || style == 6)
-                && bar == 3
-                && (s16 == 12 || s16 == 13 || s16 == 14 || s16 == 15);
-            let is_ghost = style == 0 && (s16 == 7 || s16 == 9 || s16 == 15) && st.density > 0.45;
-
-            // Encodage bus percussions (ch3) :
-            // 1.00 = Kick (+ crash si rock bar 0 step 0 -> 1.15)
-            // 0.80 = Snare
-            // 0.65 = Ghost Snare / Tom fill (0.52 = Tom)
-            // 0.40 = Hat
             let perc_bus = if phase_in_step < 0.22 {
-                if is_rock_crash {
+                if is_crash {
                     1.15
-                } else if is_rock_tom {
+                } else if is_tom {
                     0.52
                 } else if is_kick {
                     1.00
@@ -273,11 +194,12 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
 
             OUTPUT_BUF[i] = lead_gate;
             OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = pitch_hz;
-            OUTPUT_BUF[2 * DEFAULT_BLOCK_SIZE + i] = if is_kick && phase_in_step < 0.22 {
-                1.0
-            } else {
-                0.0
-            };
+            OUTPUT_BUF[2 * DEFAULT_BLOCK_SIZE + i] =
+                if (is_kick || is_crash) && phase_in_step < 0.22 {
+                    1.0
+                } else {
+                    0.0
+                };
             OUTPUT_BUF[3 * DEFAULT_BLOCK_SIZE + i] = perc_bus;
         }
     }
