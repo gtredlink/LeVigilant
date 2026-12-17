@@ -14,28 +14,28 @@ fn default_dag_specs() -> Vec<NodeWatchSpec> {
     let base = PathBuf::from("target/wasm32-unknown-unknown/release");
 
     let mut p_clock = [0.0; MAX_PARAMS];
-    p_clock[0] = 0.65; // DENSITY
-    p_clock[1] = 0.18; // MUTATE
-    p_clock[2] = 0.25; // SCALE
+    p_clock[0] = 0.55; // DENSITY
+    p_clock[1] = 0.14; // MUTATE
+    p_clock[2] = 0.28; // SWING
     p_clock[3] = 0.37; // SEED
     p_clock[4] = 0.50;
     p_clock[5] = 0.50;
     p_clock[6] = 0.25;
 
     let mut p_fm = [0.0; MAX_PARAMS];
-    p_fm[0] = 0.35; // RATIO
-    p_fm[1] = 0.45; // FM INDEX
-    p_fm[2] = 0.55; // DECAY
-    p_fm[3] = 0.65; // GAIN
+    p_fm[0] = 0.25; // VOICE (Acid / Pluck / Sub)
+    p_fm[1] = 0.52; // FILTER
+    p_fm[2] = 0.52; // DECAY
+    p_fm[3] = 0.68; // GAIN
     p_fm[4] = 0.50;
     p_fm[5] = 0.50;
     p_fm[6] = 0.25;
 
     let mut p_pad = [0.0; MAX_PARAMS];
-    p_pad[0] = 0.48; // LEVEL
-    p_pad[1] = 0.55; // SPREAD
-    p_pad[2] = 0.48; // FILTER
-    p_pad[3] = 0.68; // SIDECHAIN
+    p_pad[0] = 0.44; // LEVEL
+    p_pad[1] = 0.50; // SPREAD
+    p_pad[2] = 0.44; // FILTER
+    p_pad[3] = 0.78; // SIDECHAIN
     p_pad[4] = 0.50;
     p_pad[5] = 0.50;
     p_pad[6] = 0.25;
@@ -43,17 +43,17 @@ fn default_dag_specs() -> Vec<NodeWatchSpec> {
     let mut p_perc = [0.0; MAX_PARAMS];
     p_perc[0] = 0.78; // KICK
     p_perc[1] = 0.56; // SNARE
-    p_perc[2] = 0.45; // GLITCH / HAT
+    p_perc[2] = 0.45; // HATS
     p_perc[3] = 0.58; // PUNCH
     p_perc[4] = 0.50;
     p_perc[5] = 0.50;
     p_perc[6] = 0.25;
 
     let mut p_dub = [0.0; MAX_PARAMS];
-    p_dub[0] = 0.72; // CUTOFF
-    p_dub[1] = 0.30; // RESO
-    p_dub[2] = 0.34; // DELAY MIX
-    p_dub[3] = 0.42; // REVERB
+    p_dub[0] = 0.78; // CUTOFF
+    p_dub[1] = 0.28; // RESO
+    p_dub[2] = 0.36; // DELAY
+    p_dub[3] = 0.45; // REVERB
     p_dub[4] = 0.50;
     p_dub[5] = 0.50;
     p_dub[6] = 0.25;

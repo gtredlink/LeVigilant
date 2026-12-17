@@ -1,21 +1,8 @@
 #![no_std]
 
-//! Module WASM `chord-pad` (ABI v2) : nappe polyphonique 4 voix stéréo avec sidechain ducking.
-//!
-//! Entrées planaires :
-//! - ch0 : Pitch CV depuis `clock-logic` ch1 (ancre harmonique)
-//! - ch1 : Bus percussions depuis `clock-logic` ch3 (>0.75 = Kick -> déclenche le sidechain)
-//!
-//! Sorties planaires :
-//! - ch0 : Audio Left
-//! - ch1 : Audio Right (voix réparties en stéréo)
-//!
-//! Paramètres :
-//! - P0 : LEVEL (niveau de la nappe)
-//! - P1 : SPREAD (detune / richesse harmonique)
-//! - P2 : FILTER (ouverture passe-bas interne)
-//! - P3 : SIDECHAIN (profondeur de pompage sur le kick)
-//! - P4..P7 : Macros Kernel (ENERGY, DENSITY, TENSION, MORPH)
+//! Module WASM `chord-pad` v2 (ABI v2) : nappe polyphonique 4 voix veloutée (sinus + triangle)
+//! avec LFO de filtre lent et sidechain ducking profond sur le kick.
+//! Synchronisée sur la même progression d'accords que `clock-logic` (Cm9 -> Fm9 -> Abmaj7 -> Gm7).
 
 use core::f32::consts::{PI, TAU};
 use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE, IO_BUFFER_FLOATS};
@@ -26,10 +13,9 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-/// 4 accords mineurs / cinématiques en demi-tons (progression lente sur 4 mesures)
 const CHORD_VOICINGS: [[f32; 4]; 4] = [
-    [0.0, 3.0, 7.0, 10.0],   // Cm7
-    [5.0, 8.0, 12.0, 15.0],  // Fm7
+    [0.0, 3.0, 7.0, 14.0],   // Cm9
+    [5.0, 8.0, 12.0, 19.0],  // Fm9
     [8.0, 12.0, 15.0, 19.0], // Abmaj7
     [7.0, 10.0, 14.0, 17.0], // Gm7
 ];
@@ -37,6 +23,7 @@ const CHORD_VOICINGS: [[f32; 4]; 4] = [
 struct PadState {
     sample_rate: f32,
     phases: [f32; 4],
+    lfo_phase: f32,
     lp_l: f32,
     lp_r: f32,
     sc_env: f32,
@@ -54,14 +41,15 @@ struct PadState {
 static mut STATE: PadState = PadState {
     sample_rate: 48_000.0,
     phases: [0.0; 4],
+    lfo_phase: 0.0,
     lp_l: 0.0,
     lp_r: 0.0,
     sc_env: 0.0,
     prev_kick: 0.0,
-    level: 0.48,
-    spread: 0.55,
-    filter: 0.48,
-    sidechain: 0.68,
+    level: 0.44,
+    spread: 0.50,
+    filter: 0.44,
+    sidechain: 0.78,
     macro_energy: 0.50,
     macro_tension: 0.25,
     macro_morph: 0.00,
@@ -85,6 +73,17 @@ fn fast_sin(mut angle: f32) -> f32 {
     let y = B * x + C * x * ax;
     let ay = if y < 0.0 { -y } else { y };
     -(P * (y * ay - y) + y)
+}
+
+#[inline(always)]
+fn fast_tri(phase: f32) -> f32 {
+    let p = phase / TAU; // 0..1
+    let t = if p < 0.5 {
+        p * 4.0 - 1.0
+    } else {
+        3.0 - p * 4.0
+    };
+    t
 }
 
 #[inline(always)]
@@ -115,7 +114,8 @@ pub extern "C" fn lv_init(sample_rate: f32, _block_size: u32) {
         } else {
             48_000.0
         };
-        st.phases = [0.0, 0.7, 1.9, 3.1];
+        st.phases = [0.0, 0.9, 2.1, 3.7];
+        st.lfo_phase = 0.0;
         st.lp_l = 0.0;
         st.lp_r = 0.0;
         st.sc_env = 0.0;
@@ -158,23 +158,20 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
         let st = &mut *core::ptr::addr_of_mut!(STATE);
         let sr = st.sample_rate;
         let safe_bpm = bpm.clamp(30.0, 280.0);
-        // Un accord toutes les 2 mesures (8 temps)
         let samples_per_chord = (sr * 60.0 / safe_bpm) * 8.0;
         let chord_idx = (((sample_pos as f32) / samples_per_chord) as usize) & 3;
         let voicing = CHORD_VOICINGS[chord_idx];
 
-        let detune_cents = 0.002 + st.spread * 0.012 + st.macro_tension * 0.008;
-        let lp_coeff = (0.018 + (st.filter + st.macro_energy * 0.35).clamp(0.0, 1.0) * 0.24)
-            .clamp(0.015, 0.35);
+        let detune_cents = 0.0015 + st.spread * 0.008;
         let sc_depth = st.sidechain;
         let lvl = st.level * (0.55 + 0.45 * st.macro_energy);
         let morph = st.macro_morph;
+        let lfo_inc = TAU * 0.18 / sr;
 
         let mut incs = [0.0f32; 4];
         for v in 0..4 {
-            let semi = voicing[v] + if v == 3 { st.macro_tension * 2.0 } else { 0.0 };
             let detune = 1.0 + (v as f32 - 1.5) * detune_cents;
-            let hz = 130.81 * fast_pow2(semi / 12.0) * detune; // C3 base
+            let hz = 130.81 * fast_pow2(voicing[v] / 12.0) * detune; // C3
             incs[v] = TAU * hz / sr;
         }
 
@@ -184,9 +181,17 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                 st.sc_env = 1.0;
             }
             st.prev_kick = kick_bus;
-            st.sc_env *= 0.9990;
+            st.sc_env *= 0.99925;
 
-            // Somme stéréo des 4 voix (onde riche sinus + saw douce contrôlée par morph)
+            let lfo = 0.5 + 0.5 * fast_sin(st.lfo_phase);
+            st.lfo_phase += lfo_inc;
+            if st.lfo_phase >= TAU {
+                st.lfo_phase -= TAU;
+            }
+            let lp_coeff = (0.012
+                + (st.filter * 0.65 + lfo * 0.20 + st.macro_energy * 0.20).clamp(0.0, 1.0) * 0.16)
+                .clamp(0.01, 0.24);
+
             let mut sum_l = 0.0f32;
             let mut sum_r = 0.0f32;
             let pans_l = [0.85, 0.35, 0.65, 0.20];
@@ -194,10 +199,8 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
 
             for v in 0..4 {
                 let ph = st.phases[v];
-                let s_sin = fast_sin(ph);
-                let s_saw = (ph / PI) - 1.0; // [-1, 1]
-                let wave = s_sin * (0.65 - morph * 0.35) + s_saw * (0.35 + morph * 0.35);
-
+                let wave =
+                    fast_sin(ph) * (0.60 - morph * 0.25) + fast_tri(ph) * (0.40 + morph * 0.25);
                 sum_l += wave * pans_l[v];
                 sum_r += wave * pans_r[v];
 
@@ -207,11 +210,10 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                 }
             }
 
-            // Filtre passe-bas chaud + pompage sidechain
-            st.lp_l += (sum_l * 0.32 - st.lp_l) * lp_coeff;
-            st.lp_r += (sum_r * 0.32 - st.lp_r) * lp_coeff;
+            st.lp_l += (sum_l * 0.30 - st.lp_l) * lp_coeff;
+            st.lp_r += (sum_r * 0.30 - st.lp_r) * lp_coeff;
 
-            let duck = (1.0 - st.sc_env * sc_depth * 0.85).clamp(0.12, 1.0);
+            let duck = (1.0 - st.sc_env * sc_depth * 0.88).clamp(0.08, 1.0);
             OUTPUT_BUF[i] = soft_clip(st.lp_l * duck * lvl);
             OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = soft_clip(st.lp_r * duck * lvl);
         }

@@ -133,11 +133,11 @@ impl ControlBank {
 
         let m0 = macros(0.50, 0.50, 0.25, 0.00);
         let p_clock = ParameterPage {
-            title: "N0 CLOCK-LOGIC".to_string(),
+            title: "N0 CLOCK".to_string(),
             slots: [
-                EncoderSlot::node_param("DENSITY", NodeId(0), 0, 0.65),
-                EncoderSlot::node_param("MUTATE", NodeId(0), 1, 0.18),
-                EncoderSlot::node_param("SCALE", NodeId(0), 2, 0.25),
+                EncoderSlot::node_param("DENSITY", NodeId(0), 0, 0.55),
+                EncoderSlot::node_param("MUTATE", NodeId(0), 1, 0.14),
+                EncoderSlot::node_param("SWING", NodeId(0), 2, 0.28),
                 EncoderSlot::node_param("SEED", NodeId(0), 3, 0.37),
                 m0[0].clone(),
                 m0[1].clone(),
@@ -147,12 +147,12 @@ impl ControlBank {
         };
 
         let p_fm = ParameterPage {
-            title: "N1 FM-VOICE".to_string(),
+            title: "N1 VOICE".to_string(),
             slots: [
-                EncoderSlot::node_param("RATIO", NodeId(1), 0, 0.35),
-                EncoderSlot::node_param("FM INDEX", NodeId(1), 1, 0.45),
-                EncoderSlot::node_param("DECAY", NodeId(1), 2, 0.55),
-                EncoderSlot::node_param("GAIN", NodeId(1), 3, 0.65),
+                EncoderSlot::node_param("VOICE", NodeId(1), 0, 0.25),
+                EncoderSlot::node_param("FILTER", NodeId(1), 1, 0.52),
+                EncoderSlot::node_param("DECAY", NodeId(1), 2, 0.52),
+                EncoderSlot::node_param("GAIN", NodeId(1), 3, 0.68),
                 m0[0].clone(),
                 m0[1].clone(),
                 m0[2].clone(),
@@ -161,12 +161,12 @@ impl ControlBank {
         };
 
         let p_pad = ParameterPage {
-            title: "N2 CHORD-PAD".to_string(),
+            title: "N2 CHORD".to_string(),
             slots: [
-                EncoderSlot::node_param("LEVEL", NodeId(2), 0, 0.48),
-                EncoderSlot::node_param("SPREAD", NodeId(2), 1, 0.55),
-                EncoderSlot::node_param("FILTER", NodeId(2), 2, 0.48),
-                EncoderSlot::node_param("SIDECHN", NodeId(2), 3, 0.68),
+                EncoderSlot::node_param("LEVEL", NodeId(2), 0, 0.44),
+                EncoderSlot::node_param("SPREAD", NodeId(2), 1, 0.50),
+                EncoderSlot::node_param("FILTER", NodeId(2), 2, 0.44),
+                EncoderSlot::node_param("SIDECHN", NodeId(2), 3, 0.78),
                 m0[0].clone(),
                 m0[1].clone(),
                 m0[2].clone(),
@@ -175,11 +175,11 @@ impl ControlBank {
         };
 
         let p_perc = ParameterPage {
-            title: "N3 PERC-SYNTH".to_string(),
+            title: "N3 DRUMS".to_string(),
             slots: [
                 EncoderSlot::node_param("KICK", NodeId(3), 0, 0.78),
                 EncoderSlot::node_param("SNARE", NodeId(3), 1, 0.56),
-                EncoderSlot::node_param("GLITCH", NodeId(3), 2, 0.45),
+                EncoderSlot::node_param("HATS", NodeId(3), 2, 0.45),
                 EncoderSlot::node_param("PUNCH", NodeId(3), 3, 0.58),
                 m0[0].clone(),
                 m0[1].clone(),
@@ -189,12 +189,12 @@ impl ControlBank {
         };
 
         let p_dub = ParameterPage {
-            title: "N4 DUB-SPACE".to_string(),
+            title: "N4 SPACE".to_string(),
             slots: [
-                EncoderSlot::node_param("CUTOFF", NodeId(4), 0, 0.72),
-                EncoderSlot::node_param("RESO", NodeId(4), 1, 0.30),
-                EncoderSlot::node_param("DLY MIX", NodeId(4), 2, 0.34),
-                EncoderSlot::node_param("REVERB", NodeId(4), 3, 0.42),
+                EncoderSlot::node_param("CUTOFF", NodeId(4), 0, 0.78),
+                EncoderSlot::node_param("RESO", NodeId(4), 1, 0.28),
+                EncoderSlot::node_param("DELAY", NodeId(4), 2, 0.36),
+                EncoderSlot::node_param("REVERB", NodeId(4), 3, 0.45),
                 m0[0].clone(),
                 m0[1].clone(),
                 m0[2].clone(),
@@ -362,7 +362,7 @@ mod tests {
     fn multi_page_bank_maps_nodes_and_syncs_macros() {
         let mut bank = ControlBank::default_phase2();
         assert_eq!(bank.pages.len(), 5);
-        assert_eq!(bank.current().title, "N0 CLOCK-LOGIC");
+        assert_eq!(bank.current().title, "N0 CLOCK");
 
         match bank.current().slots[0].command_for_value(1.5) {
             Some(ControlCommand::SetNodeParam { node, param, value }) => {
@@ -374,7 +374,7 @@ mod tests {
         }
 
         bank.select_page(2);
-        assert_eq!(bank.current().title, "N2 CHORD-PAD");
+        assert_eq!(bank.current().title, "N2 CHORD");
         bank.sync_macro(0, 0.91);
         for page in &bank.pages {
             assert!((page.slots[4].value - 0.91).abs() < f32::EPSILON);
@@ -403,7 +403,7 @@ mod tests {
         let fb = SurfaceFeedback::from_bank(&bank, &kernel, 0.72, [1.0, 0.5, 0.8, 0.0]);
         assert_eq!(fb.page_index, 4);
         assert_eq!(fb.page_count, 5);
-        assert_eq!(fb.page_title, "N4 DUB-SPACE");
+        assert_eq!(fb.page_title, "N4 SPACE");
         assert_eq!(fb.labels[0], "CUTOFF");
         assert_eq!(fb.labels[4], "ENERGY");
         assert!((fb.bpm - 132.0).abs() < f32::EPSILON);

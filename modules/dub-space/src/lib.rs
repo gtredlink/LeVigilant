@@ -46,6 +46,9 @@ struct DubState {
     damp_l: f32,
     damp_r: f32,
 
+    // Passe-haut 180 Hz sur le send Delay/Reverb pour garder le Kick & Sub 100 % secs et punchy
+    send_hp_l: f32,
+    send_hp_r: f32,
     rev_idx: [usize; 4],
     rev_damp: [f32; 4],
 
@@ -66,6 +69,8 @@ static mut STATE: DubState = DubState {
     write_pos: 0,
     damp_l: 0.0,
     damp_r: 0.0,
+    send_hp_l: 0.0,
+    send_hp_r: 0.0,
     rev_idx: [0; 4],
     rev_damp: [0.0; 4],
     cutoff: 0.72,
@@ -111,6 +116,8 @@ pub extern "C" fn lv_init(sample_rate: f32, _block_size: u32) {
         st.bp_r = 0.0;
         st.damp_l = 0.0;
         st.damp_r = 0.0;
+        st.send_hp_l = 0.0;
+        st.send_hp_r = 0.0;
         st.write_pos = 0;
         st.rev_idx = [0; 4];
         st.rev_damp = [0.0; 4];
@@ -194,47 +201,52 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                 st.bp_r * (1.0 - t) + hp_r * t
             };
 
-            // 2. Delay Ping-Pong BPM
+            // 2. Filtre passe-haut (~180 Hz) sur le send Delay/Reverb :
+            // le bas du spectre (Kick + Sub) reste sec, tendu et centré !
+            st.send_hp_l += (filt_l - st.send_hp_l) * 0.024;
+            st.send_hp_r += (filt_r - st.send_hp_r) * 0.024;
+            let wet_src_l = filt_l - st.send_hp_l;
+            let wet_src_r = filt_r - st.send_hp_r;
+
+            // Delay Ping-Pong BPM uniquement sur le signal filtré passe-haut
             let read_l = (st.write_pos.wrapping_sub(dly_l_samples)) & DELAY_MASK;
             let read_r = (st.write_pos.wrapping_sub(dly_r_samples)) & DELAY_MASK;
             let tap_l = DELAY_L[read_l];
             let tap_r = DELAY_R[read_r];
 
-            st.damp_l += (tap_r - st.damp_l) * 0.32;
-            st.damp_r += (tap_l - st.damp_r) * 0.32;
+            st.damp_l += (tap_r - st.damp_l) * 0.30;
+            st.damp_r += (tap_l - st.damp_r) * 0.30;
 
-            DELAY_L[st.write_pos] = soft_clip(filt_l + st.damp_l * dly_fb);
-            DELAY_R[st.write_pos] = soft_clip(filt_r + st.damp_r * dly_fb);
+            DELAY_L[st.write_pos] = soft_clip(wet_src_l + st.damp_l * dly_fb);
+            DELAY_R[st.write_pos] = soft_clip(wet_src_r + st.damp_r * dly_fb);
             st.write_pos = (st.write_pos + 1) & DELAY_MASK;
 
             let post_dly_l = filt_l + tap_l * dly_wet;
             let post_dly_r = filt_r + tap_r * dly_wet;
 
-            // 3. Reverb FDN 4 lignes (matrice de Hadamard 4x4 orthogonale)
+            // 3. Reverb FDN 4 lignes (alimentée par le send passe-haut + queue de delay)
             let d0 = REV_0[st.rev_idx[0]];
             let d1 = REV_1[st.rev_idx[1]];
             let d2 = REV_2[st.rev_idx[2]];
             let d3 = REV_3[st.rev_idx[3]];
 
-            // Damping passe-bas chaud sur chaque ligne
-            st.rev_damp[0] += (d0 - st.rev_damp[0]) * 0.42;
-            st.rev_damp[1] += (d1 - st.rev_damp[1]) * 0.40;
-            st.rev_damp[2] += (d2 - st.rev_damp[2]) * 0.38;
-            st.rev_damp[3] += (d3 - st.rev_damp[3]) * 0.36;
+            st.rev_damp[0] += (d0 - st.rev_damp[0]) * 0.40;
+            st.rev_damp[1] += (d1 - st.rev_damp[1]) * 0.38;
+            st.rev_damp[2] += (d2 - st.rev_damp[2]) * 0.36;
+            st.rev_damp[3] += (d3 - st.rev_damp[3]) * 0.34;
 
             let a = st.rev_damp[0];
             let b = st.rev_damp[1];
             let c = st.rev_damp[2];
             let d = st.rev_damp[3];
 
-            // Matrice Hadamard normalisée (facteur 0.5)
             let fb0 = 0.5 * (a + b + c + d) * rev_fb;
             let fb1 = 0.5 * (a - b + c - d) * rev_fb;
             let fb2 = 0.5 * (a + b - c - d) * rev_fb;
             let fb3 = 0.5 * (a - b - c + d) * rev_fb;
 
-            let rev_in_l = post_dly_l * 0.35;
-            let rev_in_r = post_dly_r * 0.35;
+            let rev_in_l = (wet_src_l + tap_l * 0.4) * 0.32;
+            let rev_in_r = (wet_src_r + tap_r * 0.4) * 0.32;
             REV_0[st.rev_idx[0]] = soft_clip(fb0 + rev_in_l);
             REV_1[st.rev_idx[1]] = soft_clip(fb1 + rev_in_r);
             REV_2[st.rev_idx[2]] = soft_clip(fb2 + rev_in_l);
