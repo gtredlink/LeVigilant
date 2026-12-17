@@ -20,7 +20,6 @@ use std::thread;
 
 use eframe::egui;
 use egui::{Color32, Rect, RichText, Vec2};
-use levigilant_abi::ABI_VERSION;
 use levigilant_control::{
     ControlBank, ControlCommand, LiveSnapshot, NodeSnapshot, ParamSnapshot, SurfaceFeedback,
 };
@@ -660,7 +659,7 @@ impl eframe::App for LeVigilantApp {
                         .color(NEON_MINT),
                 );
                 ui.label(
-                    RichText::new(format!("v{} · ABI{ABI_VERSION}", env!("CARGO_PKG_VERSION")))
+                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                         .monospace()
                         .size(10.5)
                         .color(TEXT_MUTED),
