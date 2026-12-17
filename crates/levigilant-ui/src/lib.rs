@@ -1068,10 +1068,53 @@ impl LeVigilantApp {
 
     fn roll_new_seed(&mut self) {
         self.push_undo();
-        self.mutate_single_track(0, self.mutate_amount.max(0.45));
-        if !self.track_locked[1] {
-            self.mutate_single_track(1, (self.mutate_amount * 0.5).clamp(0.15, 0.45));
+        let scale = self.scale_notes_12();
+        let mut rng = MutateRng::from_clock(self.last_telem.bar_index + 42);
+        let step_count = if self.meter_7_8 { 14 } else { 16 };
+
+        // Efface l'ancienne mélodie puis génère un vrai nouveau riff musical sur 1.5 octave !
+        self.clear_user_melody();
+        let contour = (rng.next_u64() as usize) % 4;
+        let density = (0.42 + self.kernel.macros.density * 0.40).clamp(0.35, 0.85);
+
+        for s in 0..step_count {
+            let fire = s == 0 || (s % 4 == 0 && rng.next_f32() < 0.78) || rng.next_f32() < density;
+            if !fire {
+                continue;
+            }
+            let deg = match contour {
+                // 0: Arpège ascendant/descendant expressif
+                0 => ((s * 2 + (rng.next_u64() as usize % 3)) % 10).min(11),
+                // 1: Ligne syncopée grave + sauts aigus
+                1 => {
+                    if s % 4 == 0 {
+                        0
+                    } else if rng.next_f32() < 0.35 {
+                        7 + (rng.next_u64() as usize % 5)
+                    } else {
+                        (rng.next_u64() as usize) % 6
+                    }
+                }
+                // 2: Motif hypnotique 3-4 notes
+                2 => {
+                    let motif = [0usize, 2, 4, 7];
+                    motif[(s + (rng.next_u64() as usize % 2)) % motif.len()]
+                }
+                // 3: Mélodie libre pondérée sur la gamme
+                _ => (rng.next_u64() as usize) % 12,
+            };
+            let midi = scale[deg];
+            self.user_melody_ui[s] = midi;
+            let packed = (s * 128 + midi as usize) as f32 / 2048.0;
+            self.dispatch_command(ControlCommand::SetNodeParam {
+                node: NodeId(0),
+                param: 14,
+                value: packed.clamp(0.001, 0.998),
+            });
         }
+        self.push_log(format!(
+            "[NEW RIFF] Generated fresh {step_count}-step melody (contour #{contour})"
+        ));
     }
 
     fn trigger_cargo_rebuild(&mut self, target_node: Option<NodeId>) {
