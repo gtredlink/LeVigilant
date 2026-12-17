@@ -31,6 +31,9 @@ struct VoiceState {
     prev_gate: f32,
     lp1: f32,
     lp2: f32,
+    lp3: f32,
+    lp4: f32,
+    ph4: f32,
     cab_lp: f32,
     cab_hp: f32,
     ks_buf: [f32; KS_BUF_LEN],
@@ -64,6 +67,9 @@ static mut STATE: VoiceState = VoiceState {
     prev_gate: 0.0,
     lp1: 0.0,
     lp2: 0.0,
+    lp3: 0.0,
+    lp4: 0.0,
+    ph4: 0.0,
     cab_lp: 0.0,
     cab_hp: 0.0,
     ks_buf: [0.0; KS_BUF_LEN],
@@ -99,6 +105,19 @@ fn fast_sin(mut angle: f32) -> f32 {
     let y = (4.0 / PI) * x - (4.0 / (PI * PI)) * x * ax;
     let ay = if y < 0.0 { -y } else { y };
     -(0.225 * (y * ay - y) + y)
+}
+
+#[inline(always)]
+fn poly_blep(t: f32, dt: f32) -> f32 {
+    if t < dt {
+        let x = t / dt;
+        x + x - x * x - 1.0
+    } else if t > 1.0 - dt {
+        let x = (t - 1.0) / dt;
+        x * x + x + x + 1.0
+    } else {
+        0.0
+    }
 }
 
 #[inline(always)]
@@ -157,7 +176,7 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
             4 => st.energy = v,
             6 => st.tension = v,
             7 => st.morph = v,
-            8 => st.engine = ((v * 5.0 + 0.5) as usize).min(5),
+            8 => st.engine = ((v * 7.0 + 0.5) as usize).min(7),
             _ => {}
         }
     }
@@ -379,7 +398,7 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                 }
 
                 // ===== 5: BASS HOUSE WUB / DIRTY FM GROWL (Sub Sinus massif + FM Wobble sync BPM) =====
-                _ => {
+                5 => {
                     if rising {
                         st.env = 1.0;
                     } else {
@@ -437,6 +456,147 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     soft_sat(
                         (sub * 0.78 + growl_mid * (0.62 + st.s_p0 * 0.35)) * (0.25 + 0.75 * st.env),
                     )
+                }
+
+                // ===== 6: MOOG LADDER (3-Osc Analog PolyBLEP + 4-Pole 24dB/oct Transistor Ladder) =====
+                6 => {
+                    if rising {
+                        st.env = 1.0;
+                    } else if gate > 0.5 {
+                        let dec = 0.9994 + st.s_p2 * 0.00045;
+                        st.env = (st.env * dec).max(0.35);
+                    } else {
+                        st.env *= 0.9982 + st.s_p2 * 0.0014;
+                    }
+
+                    // Légère dérive analogique chaude (0.18 Hz)
+                    st.ph_lfo += 0.18 / sr;
+                    if st.ph_lfo >= 1.0 {
+                        st.ph_lfo -= 1.0;
+                    }
+                    let drift = fast_sin(st.ph_lfo * TAU) * 0.0018;
+
+                    let f1 = (st.freq_smooth * (1.0 + drift)).clamp(28.0, 960.0);
+                    let f2 = f1 * (1.0045 + st.morph * 0.008); // Osc 2 detuned saw
+                    let f3 = (f1 * 0.5).clamp(24.0, 480.0); // Osc 3 sub-octave square
+
+                    let dt1 = f1 / sr;
+                    let dt2 = f2 / sr;
+                    let dt3 = f3 / sr;
+                    st.ph1 += dt1;
+                    st.ph2 += dt2;
+                    st.ph3 += dt3;
+                    if st.ph1 >= 1.0 {
+                        st.ph1 -= 1.0;
+                    }
+                    if st.ph2 >= 1.0 {
+                        st.ph2 -= 1.0;
+                    }
+                    if st.ph3 >= 1.0 {
+                        st.ph3 -= 1.0;
+                    }
+
+                    // Oscillateurs PolyBLEP (zéro aliasing métallique)
+                    let osc1 = (st.ph1 * 2.0 - 1.0) - poly_blep(st.ph1, dt1);
+                    let osc2 = (st.ph2 * 2.0 - 1.0) - poly_blep(st.ph2, dt2);
+                    let mut osc3 = if st.ph3 < 0.5 { 1.0 } else { -1.0 };
+                    osc3 += poly_blep(st.ph3, dt3);
+                    osc3 -= poly_blep((st.ph3 + 0.5) % 1.0, dt3);
+
+                    let drive = 1.0 + st.s_p0 * 2.4;
+                    let mix = soft_sat(
+                        (osc1 * 0.42 + osc2 * 0.36 + osc3 * (0.28 + st.s_p0 * 0.35)) * drive,
+                    );
+
+                    // Vrai Filtre Transistor Ladder 4-pôles (24 dB/oct) avec saturation dans chaque étage
+                    let cut_hz = 75.0
+                        + (st.s_p1 * 0.52 + st.env * 0.48 + st.energy * 0.20).clamp(0.0, 1.0)
+                            * 3800.0;
+                    let g = (TAU * cut_hz / sr).clamp(0.008, 0.72);
+                    let k_res = (st.tension * 3.4 + st.s_p0 * 0.4).clamp(0.0, 3.65);
+
+                    let fb_in = soft_sat(mix - k_res * st.lp4);
+                    st.lp1 += g * (fb_in - st.lp1);
+                    st.lp2 += g * (st.lp1 - st.lp2);
+                    st.lp3 += g * (st.lp2 - st.lp3);
+                    st.lp4 += g * (st.lp3 - st.lp4);
+
+                    soft_sat(st.lp4 * 1.45) * st.env
+                }
+
+                // ===== 7: FM-1 MINI (4-Operator DX/FM-1 Synth avec 4 Algorithmes) =====
+                _ => {
+                    if rising {
+                        st.env = 1.0;
+                    } else {
+                        let dec = 0.9988 + st.s_p2 * 0.00105;
+                        st.env *= dec;
+                    }
+
+                    let f = (st.freq_smooth * 2.0).clamp(40.0, 1200.0);
+                    let algo = ((st.s_p0 * 3.99) as usize).min(3);
+                    let (r1, r2, r3, r4) = match algo {
+                        0 => (1.0, 1.0, 1.0, 14.0), // Algo 1 : Electric Piano / Bell (DX / FM-1)
+                        1 => (0.5, 1.0, 2.0, 3.0),  // Algo 2 : Solid FM Bass (4-op cascade)
+                        2 => (1.0, 2.0, 3.0, 4.0),  // Algo 3 : Warm FM Organ / Pad
+                        _ => (1.0, 2.0, 3.0, 7.0),  // Algo 4 : Glassy Pluck / Koto
+                    };
+
+                    st.ph1 += (f * r1) / sr;
+                    st.ph2 += (f * r2) / sr;
+                    st.ph3 += (f * r3) / sr;
+                    st.ph4 += (f * r4) / sr;
+                    if st.ph1 >= 1.0 {
+                        st.ph1 -= 1.0;
+                    }
+                    if st.ph2 >= 1.0 {
+                        st.ph2 -= 1.0;
+                    }
+                    if st.ph3 >= 1.0 {
+                        st.ph3 -= 1.0;
+                    }
+                    if st.ph4 >= 1.0 {
+                        st.ph4 -= 1.0;
+                    }
+
+                    let idx = (0.3 + st.s_p1 * 3.4 + st.energy * 0.8) * st.env;
+                    let idx_fast = idx * st.env; // Enveloppe harmonique rapide façon DX7/FM-1
+
+                    let sig = match algo {
+                        0 => {
+                            // (Op4 -> Op3) bell tine + (Op2 -> Op1) warm body
+                            let op4 = fast_sin(st.ph4 * TAU) * idx_fast * 0.55;
+                            let op3 = fast_sin(st.ph3 * TAU + op4) * 0.35;
+                            let op2 = fast_sin(st.ph2 * TAU) * idx * 0.9;
+                            let op1 = fast_sin(st.ph1 * TAU + op2) * 0.72;
+                            op1 + op3
+                        }
+                        1 => {
+                            // Cascade 4-op Solid FM Bass
+                            let op4 = fast_sin(st.ph4 * TAU) * idx_fast * 0.8;
+                            let op3 = fast_sin(st.ph3 * TAU + op4) * idx * 0.9;
+                            let op2 = fast_sin(st.ph2 * TAU + op3) * idx * 0.85;
+                            fast_sin(st.ph1 * TAU + op2)
+                        }
+                        2 => {
+                            // 3 modulateurs parallèles -> 1 porteur
+                            let m = (fast_sin(st.ph2 * TAU)
+                                + fast_sin(st.ph3 * TAU) * 0.6
+                                + fast_sin(st.ph4 * TAU) * 0.35)
+                                * idx
+                                * 0.45;
+                            fast_sin(st.ph1 * TAU + m)
+                        }
+                        _ => {
+                            // Glassy Pluck / Koto
+                            let op4 = fast_sin(st.ph4 * TAU) * idx_fast * 1.4;
+                            let op3 = fast_sin(st.ph3 * TAU + op4) * idx_fast * 0.9;
+                            let op2 = fast_sin(st.ph2 * TAU) * idx * 0.5;
+                            fast_sin(st.ph1 * TAU + op3 + op2)
+                        }
+                    };
+
+                    soft_sat(sig * 1.15) * st.env
                 }
             };
 

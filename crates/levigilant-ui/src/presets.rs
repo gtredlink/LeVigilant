@@ -7,13 +7,15 @@
 //! - 16-step Kick / Snare / Hat bitmasks (editable live in the Drum Sequencer tab)
 //! - BPM, Mix levels, Macros & FX space.
 
-pub const LEAD_ENGINES: [&str; 6] = [
+pub const LEAD_ENGINES: [&str; 8] = [
     "ACID 303",
     "REESE BASS",
     "ROCK GUITAR",
     "DYSTOPIC BRASS",
     "FM PLUCK",
     "BASS HOUSE WUB",
+    "MOOG LADDER",
+    "FM-1 MINI 4-OP",
 ];
 
 pub const DRUM_KITS: [&str; 4] = ["909 TECHNO", "DNB BREAK", "ROCK KIT", "DUB PERC"];
@@ -31,6 +33,7 @@ pub const STYLE_NAMES: [&str; 7] = [
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum PresetCategory {
     BassHouse,
+    AnalogFm1,
     DrumAndBass,
     MetalCore,
     RockPostPunk,
@@ -42,8 +45,9 @@ pub enum PresetCategory {
 }
 
 impl PresetCategory {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::BassHouse,
+        Self::AnalogFm1,
         Self::DrumAndBass,
         Self::MetalCore,
         Self::RockPostPunk,
@@ -57,6 +61,7 @@ impl PresetCategory {
     pub fn label(self) -> &'static str {
         match self {
             Self::BassHouse => "BASS HOUSE",
+            Self::AnalogFm1 => "ANALOG / FM-1",
             Self::DrumAndBass => "DRUM & BASS",
             Self::MetalCore => "METAL / CORE",
             Self::RockPostPunk => "ROCK / POST-PUNK",
@@ -168,6 +173,67 @@ pub const PRESETS: &[MusicalPreset] = &[
         lead_params: [0.82, 0.72, 0.58, 0.96],
         chord_params: [0.36, 0.54, 0.52, 0.82],
         fx_params: [0.94, 0.28, 0.18, 0.22],
+    },
+    // ==================== ANALOG / FM-1 ====================
+    MusicalPreset {
+        category: PresetCategory::AnalogFm1,
+        name: "Minimoog Fat Bass",
+        subtitle: "3-Osc PolyBLEP analog stack + 24dB Transistor Ladder saturation",
+        bpm: 118.0,
+        auto_arrange: false,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 3,  // Cm warm
+        lead_engine: 6, // MOOG LADDER
+        drum_kit: 0,    // 909
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[2, 6, 10, 14]),
+        mix: [0.96, 0.42, 0.88],
+        macros: [0.76, 0.64, 0.46, 0.35],
+        lead_params: [0.68, 0.44, 0.64, 0.92],
+        chord_params: [0.46, 0.54, 0.48, 0.60],
+        fx_params: [0.86, 0.24, 0.28, 0.34],
+    },
+    MusicalPreset {
+        category: PresetCategory::AnalogFm1,
+        name: "FM-1 Electric Keys",
+        subtitle: "4-Operator DX/FM-1 tine bell & warm electric piano groove",
+        bpm: 114.0,
+        auto_arrange: false,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 5,  // Dm9 jazzy
+        lead_engine: 7, // FM-1 MINI 4-OP (Algo 1 EP)
+        drum_kit: 3,    // Soft perc
+        kick_mask: steps(&[0, 6, 8]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
+        mix: [0.84, 0.56, 0.72],
+        macros: [0.60, 0.56, 0.24, 0.30],
+        lead_params: [0.10, 0.54, 0.76, 0.88], // Algo 1 = EP / Bell
+        chord_params: [0.62, 0.60, 0.58, 0.40],
+        fx_params: [0.84, 0.18, 0.42, 0.54],
+    },
+    MusicalPreset {
+        category: PresetCategory::AnalogFm1,
+        name: "FM-1 Solid Bass",
+        subtitle: "4-Op cascaded punchy FM bassline with tight 909 house pulse",
+        bpm: 124.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 5,
+        lead_engine: 7, // FM-1 MINI 4-OP (Algo 2 Solid Bass)
+        drum_kit: 0,
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[2, 6, 10, 14]),
+        mix: [0.92, 0.48, 0.90],
+        macros: [0.78, 0.70, 0.36, 0.42],
+        lead_params: [0.36, 0.68, 0.52, 0.92], // Algo 2 = 4-Op Solid FM Bass
+        chord_params: [0.54, 0.52, 0.58, 0.62],
+        fx_params: [0.88, 0.22, 0.26, 0.30],
     },
     // ==================== DRUM & BASS ====================
     MusicalPreset {

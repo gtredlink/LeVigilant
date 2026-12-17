@@ -385,7 +385,7 @@ impl LeVigilantApp {
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(1),
             param: 8,
-            value: self.lead_engine as f32 / 5.0,
+            value: self.lead_engine as f32 / 7.0,
         });
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(2),
@@ -1781,7 +1781,7 @@ impl eframe::App for LeVigilantApp {
                         if ui
                             .selectable_label(
                                 self.view_tab == MainViewTab::Presets,
-                                RichText::new("PRESETS (27)")
+                                RichText::new("PRESETS (30)")
                                     .monospace()
                                     .strong()
                                     .size(11.0)
