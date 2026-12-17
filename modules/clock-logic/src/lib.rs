@@ -430,18 +430,25 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             let is_snare = (st.snare_mask & bit) != 0;
             let is_hat = (st.hat_mask & bit) != 0;
 
+            // Turnaround musical automatique en fin de 4e mesure (bar == 3, pas 13..15)
+            // pour que les boucles respirent comme un vrai batteur / groovebox pro !
+            let is_turnaround_ghost =
+                bar == 3 && st.energy > 0.45 && (s16 == 13 || s16 == 15) && !is_kick;
+            let is_turnaround_kick = bar == 3 && st.energy > 0.65 && s16 == 14;
+
             let is_rock_crash = (style == 2 || style == 6) && bar == 0 && s16 == 0;
             let is_rock_tom = (style == 2 || style == 6)
                 && bar == 3
                 && (s16 == 12 || s16 == 13 || s16 == 14 || s16 == 15);
-            let is_ghost = style == 0 && (s16 == 7 || s16 == 9 || s16 == 15) && st.density > 0.45;
+            let is_ghost = is_turnaround_ghost
+                || (style == 0 && (s16 == 7 || s16 == 9 || s16 == 15) && st.density > 0.45);
 
             let perc_bus = if phase_in_step < 0.22 {
                 if is_rock_crash {
                     1.15
                 } else if is_rock_tom {
                     0.52
-                } else if is_kick {
+                } else if is_kick || is_turnaround_kick {
                     1.00
                 } else if is_snare {
                     0.80

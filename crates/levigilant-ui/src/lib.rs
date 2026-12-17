@@ -621,14 +621,15 @@ impl LeVigilantApp {
     }
 
     fn sync_drone(&mut self) {
-        // Synchronise automatiquement la fondamentale du drone avec le style actif :
-        // 0=DnB(C), 1=Techno(C), 2=Rock(E), 3=Dub(C), 4=Dystopic(F), 5=House(D), 6=Metal(C)
-        let root_idx = match self.style_mode {
-            2 => 2, // E
-            4 => 3, // F
-            5 => 1, // D
+        // Synchronise automatiquement la fondamentale du drone sur les 12 demi-tons chromatiques
+        // en incluant la transposition globale `key_transpose` (zéro fausse note !)
+        let base_semi: i32 = match self.style_mode {
+            2 => 4, // E
+            4 => 5, // F
+            5 => 2, // D
             _ => 0, // C
         };
+        let root_semi = (base_semi + self.key_transpose as i32).rem_euclid(12) as usize;
         let eff_lvl = if self.drone_enabled {
             self.drone_level.clamp(0.0, 1.0)
         } else {
@@ -642,7 +643,7 @@ impl LeVigilantApp {
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(4),
             param: 9,
-            value: root_idx as f32 / 5.0,
+            value: root_semi as f32 / 11.0,
         });
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(4),

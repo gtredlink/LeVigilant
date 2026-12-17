@@ -41,13 +41,19 @@ const REV_LEN_1: usize = 1973;
 const REV_LEN_2: usize = 2381;
 const REV_LEN_3: usize = 2897;
 
-const DRONE_ROOTS_HZ: [f32; 6] = [
+const DRONE_ROOTS_HZ: [f32; 12] = [
     65.41,  // 0: C2
-    73.42,  // 1: D2
-    82.41,  // 2: E2
-    87.31,  // 3: F2
-    98.00,  // 4: G2
-    110.00, // 5: A2
+    69.30,  // 1: Db2
+    73.42,  // 2: D2
+    77.78,  // 3: Eb2
+    82.41,  // 4: E2
+    87.31,  // 5: F2
+    92.50,  // 6: F#2
+    98.00,  // 7: G2
+    103.83, // 8: Ab2
+    110.00, // 9: A2
+    116.54, // 10: Bb2
+    123.47, // 11: B2
 ];
 
 struct DubState {
@@ -215,7 +221,7 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
             4 => st.macro_energy = v,
             7 => st.macro_morph = v,
             8 => st.drone_level = v,
-            9 => st.drone_root = ((v * 5.0 + 0.5) as usize).min(5),
+            9 => st.drone_root = ((v * 11.0 + 0.5) as usize).min(11),
             10 => st.drone_mode = ((v * 3.0 + 0.5) as usize).min(3),
             11 => st.fx_drive = v,
             12 => st.fx_chorus = v,
