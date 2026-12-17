@@ -49,6 +49,8 @@ pub struct TelemetryBlock {
     pub rms: f32,
     pub limiter_active: bool,
     pub beat_phase: f32,
+    pub bar_index: u64,
+    pub step_16: u8,
     /// Instantané des 4 canaux de sortie du nœud 0 (`clock-logic`) pour la matrice de gates.
     pub gate_lanes: [f32; MAX_CHANNELS],
     /// Niveau crête instantané (canal 0) de chaque nœud pour les câbles & cartes du DAG.
@@ -69,6 +71,8 @@ impl Default for TelemetryBlock {
             rms: 0.0,
             limiter_active: false,
             beat_phase: 0.0,
+            bar_index: 0,
+            step_16: 0,
             gate_lanes: [0.0; MAX_CHANNELS],
             node_peaks: [0.0; MAX_NODES],
             node_generations: [0; MAX_NODES],
@@ -213,7 +217,7 @@ impl RealtimeCore {
             nodes,
             cables: [None; MAX_CABLES],
             cable_count: 0,
-            output_node: 3, // Par défaut : sortie stéréo sur Node 3 (dub-space)
+            output_node: 4, // Par défaut : sortie stéréo sur Node 4 (dub-space)
             probe_node: None,
             crossfade_samples: crossfade_samples.max(1),
             quantized_swap: false,
@@ -231,8 +235,8 @@ impl RealtimeCore {
             node_peaks: [0.0; MAX_NODES],
         };
 
-        // Patch DAG Stéréo 4 nœuds par défaut :
-        // N0 (clock-logic) -> N1 (fm-voice) + N2 (perc-synth) -> N3 (dub-space) -> MASTER L/R
+        // Patch DAG Stéréo 5 nœuds par défaut :
+        // N0 (clock-logic) -> N1 (fm-voice) + N2 (chord-pad) + N3 (perc-synth) -> N4 (dub-space)
         core.add_cable(PatchCable {
             from_node: 0,
             from_ch: 0,
@@ -254,55 +258,84 @@ impl RealtimeCore {
             to_ch: 2,
             gain: 1.0,
         });
-        // N0 ch3 (Percussion Bus) & ch2 (Accent) -> N2 (perc-synth)
+        // N0 ch1 (Pitch) & ch3 (Kick Sidechain) -> N2 (chord-pad)
+        core.add_cable(PatchCable {
+            from_node: 0,
+            from_ch: 1,
+            to_node: 2,
+            to_ch: 0,
+            gain: 1.0,
+        });
         core.add_cable(PatchCable {
             from_node: 0,
             from_ch: 3,
             to_node: 2,
+            to_ch: 1,
+            gain: 1.0,
+        });
+        // N0 ch3 (Percussion Bus) & ch2 (Accent) -> N3 (perc-synth)
+        core.add_cable(PatchCable {
+            from_node: 0,
+            from_ch: 3,
+            to_node: 3,
             to_ch: 0,
             gain: 1.0,
         });
         core.add_cable(PatchCable {
             from_node: 0,
             from_ch: 2,
-            to_node: 2,
+            to_node: 3,
             to_ch: 1,
             gain: 1.0,
         });
-        // Somme N1 (fm-voice) + N2 (perc-synth) -> N3 (dub-space L/R)
+        // Somme Stéréo N1 (fm-voice) + N2 (chord-pad) + N3 (perc-synth) -> N4 (dub-space L/R)
         core.add_cable(PatchCable {
             from_node: 1,
             from_ch: 0,
-            to_node: 3,
+            to_node: 4,
             to_ch: 0,
-            gain: 0.65,
+            gain: 0.52,
         });
         core.add_cable(PatchCable {
             from_node: 1,
             from_ch: 0,
-            to_node: 3,
+            to_node: 4,
             to_ch: 1,
-            gain: 0.65,
+            gain: 0.52,
         });
         core.add_cable(PatchCable {
             from_node: 2,
             from_ch: 0,
-            to_node: 3,
+            to_node: 4,
             to_ch: 0,
-            gain: 0.85,
+            gain: 0.55,
         });
         core.add_cable(PatchCable {
             from_node: 2,
             from_ch: 1,
-            to_node: 3,
+            to_node: 4,
             to_ch: 1,
-            gain: 0.85,
+            gain: 0.55,
         });
-        // Accent CV N0 ch2 -> N3 (dub-space) ch2 (modulation cutoff)
+        core.add_cable(PatchCable {
+            from_node: 3,
+            from_ch: 0,
+            to_node: 4,
+            to_ch: 0,
+            gain: 0.78,
+        });
+        core.add_cable(PatchCable {
+            from_node: 3,
+            from_ch: 1,
+            to_node: 4,
+            to_ch: 1,
+            gain: 0.78,
+        });
+        // Accent CV N0 ch2 -> N4 (dub-space) ch2 (modulation cutoff)
         core.add_cable(PatchCable {
             from_node: 0,
             from_ch: 2,
-            to_node: 3,
+            to_node: 4,
             to_ch: 2,
             gain: 1.0,
         });
@@ -400,6 +433,8 @@ impl RealtimeCore {
         let beat_f = self.sample_pos as f32 / samples_per_beat;
         let beat_idx = beat_f as u64;
         let beat_phase = beat_f - beat_idx as f32;
+        let bar_index = beat_idx / 4;
+        let step_16 = (((beat_f * 4.0) as u64) & 15) as u8;
 
         // Déclenchement des swaps quantifiés sur chaque nouveau temps fort
         if beat_idx > self.last_beat_idx {
@@ -415,7 +450,7 @@ impl RealtimeCore {
             out_l[..n].fill(0.0);
             out_r[..n].fill(0.0);
             self.node_peaks.fill(0.0);
-            self.push_telemetry(&out_l[..n], false, beat_phase);
+            self.push_telemetry(&out_l[..n], false, beat_phase, bar_index, step_16);
             return;
         }
 
@@ -520,7 +555,13 @@ impl RealtimeCore {
         }
 
         self.sample_pos += n as u64;
-        self.push_telemetry(&scope_slice[..n], limiter_hit, beat_phase);
+        self.push_telemetry(
+            &scope_slice[..n],
+            limiter_hit,
+            beat_phase,
+            bar_index,
+            step_16,
+        );
     }
 
     /// Remplit un buffer audio entrelacé Stéréo/Multi-canaux (`cpal`) en découpant par blocs fixes.
@@ -554,7 +595,14 @@ impl RealtimeCore {
     }
 
     #[inline]
-    fn push_telemetry(&mut self, scope_block: &[f32], limiter_active: bool, beat_phase: f32) {
+    fn push_telemetry(
+        &mut self,
+        scope_block: &[f32],
+        limiter_active: bool,
+        beat_phase: f32,
+        bar_index: u64,
+        step_16: u8,
+    ) {
         let mut peak = 0.0f32;
         let mut sum_sq = 0.0f32;
         for &s in scope_block {
@@ -587,6 +635,8 @@ impl RealtimeCore {
             rms,
             limiter_active,
             beat_phase,
+            bar_index,
+            step_16,
             gate_lanes,
             node_peaks: self.node_peaks,
             node_generations,

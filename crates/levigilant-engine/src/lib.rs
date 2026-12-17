@@ -1,7 +1,7 @@
-//! Moteur audio temps réel et graphe DAG stéréo de LeVigilant.
+//! Moteur audio temps réel et graphe DAG stéréo 5 nœuds de LeVigilant.
 //!
 //! - `WasmNode` : exécution `wasmtime` ABI v2 (4 canaux planaires Audio/CV/Gate).
-//! - `RealtimeCore` : graphe DAG 4-nœuds Stéréo L/R RT-safe, double DC-Blocker/Limiter,
+//! - `RealtimeCore` : graphe DAG 5-nœuds Stéréo L/R RT-safe, double DC-Blocker/Limiter,
 //!   swap lock-free (`rtrb`) + crossfade par nœud + quantification au temps fort.
 //! - `HotReloadCoordinator` : watcher multi-modules `notify` + historique `Revert`.
 
@@ -45,7 +45,7 @@ impl Default for EngineConfig {
 /// Résumé d'état du moteur.
 pub fn engine_banner(cfg: EngineConfig) -> String {
     format!(
-        "LeVigilant Engine Stereo (ABI v{}, {} Hz, bloc {} samples, crossfade {} samples)",
+        "LeVigilant Engine Stereo 5-Node (ABI v{}, {} Hz, bloc {} samples, crossfade {} samples)",
         ABI_VERSION, cfg.sample_rate, cfg.block_size, cfg.crossfade_samples
     )
 }
@@ -64,12 +64,18 @@ mod tests {
     }
 
     #[test]
-    fn stereo_four_node_dag_and_per_node_hot_reload_crossfade() {
+    fn stereo_five_node_dag_and_per_node_hot_reload_crossfade() {
         let clock_path = wasm_artifact("clock_logic.wasm");
         let fm_path = wasm_artifact("fm_voice.wasm");
+        let pad_path = wasm_artifact("chord_pad.wasm");
         let perc_path = wasm_artifact("perc_synth.wasm");
         let dub_path = wasm_artifact("dub_space.wasm");
-        if !clock_path.exists() || !fm_path.exists() || !perc_path.exists() || !dub_path.exists() {
+        if !clock_path.exists()
+            || !fm_path.exists()
+            || !pad_path.exists()
+            || !perc_path.exists()
+            || !dub_path.exists()
+        {
             return;
         }
 
@@ -110,12 +116,27 @@ mod tests {
         )
         .unwrap();
 
-        let mut p_perc = [0.0; MAX_PARAMS];
-        p_perc[0] = 0.72;
-        p_perc[1] = 0.45;
-        p_perc[2] = 0.42;
-        p_perc[3] = 0.55;
+        let mut p_pad = [0.0; MAX_PARAMS];
+        p_pad[0] = 0.50;
+        p_pad[1] = 0.55;
+        p_pad[2] = 0.50;
+        p_pad[3] = 0.68;
         let n2 = WasmNode::from_bytes(
+            &engine,
+            &std::fs::read(&pad_path).unwrap(),
+            48_000.0,
+            128,
+            &p_pad,
+            1,
+        )
+        .unwrap();
+
+        let mut p_perc = [0.0; MAX_PARAMS];
+        p_perc[0] = 0.78;
+        p_perc[1] = 0.56;
+        p_perc[2] = 0.45;
+        p_perc[3] = 0.58;
+        let n3 = WasmNode::from_bytes(
             &engine,
             &std::fs::read(&perc_path).unwrap(),
             48_000.0,
@@ -126,11 +147,11 @@ mod tests {
         .unwrap();
 
         let mut p_dub = [0.0; MAX_PARAMS];
-        p_dub[0] = 0.68;
-        p_dub[1] = 0.32;
-        p_dub[2] = 0.38;
-        p_dub[3] = 0.48;
-        let n3 = WasmNode::from_bytes(
+        p_dub[0] = 0.72;
+        p_dub[1] = 0.30;
+        p_dub[2] = 0.34;
+        p_dub[3] = 0.42;
+        let n4 = WasmNode::from_bytes(
             &engine,
             &std::fs::read(&dub_path).unwrap(),
             48_000.0,
@@ -140,7 +161,7 @@ mod tests {
         )
         .unwrap();
 
-        for (id, node) in [(0, n0), (1, n1), (2, n2), (3, n3)] {
+        for (id, node) in [(0, n0), (1, n1), (2, n2), (3, n3), (4, n4)] {
             cmd_tx
                 .push(AudioCommand::SwapNode {
                     node: NodeId(id),
@@ -167,23 +188,22 @@ mod tests {
         }
         assert!(
             peak_l > 0.05 && peak_r > 0.05,
-            "la chaîne stéréo 4 nœuds doit produire du son L/R (L={peak_l}, R={peak_r})"
+            "la chaîne stéréo 5 nœuds doit produire du son L/R (L={peak_l}, R={peak_r})"
         );
 
-        // Hot-reload uniquement sur Node 1 (fm-voice) -> génération 2
-        let n1_v2 = WasmNode::from_bytes(
+        let n2_v2 = WasmNode::from_bytes(
             &engine,
-            &std::fs::read(&fm_path).unwrap(),
+            &std::fs::read(&pad_path).unwrap(),
             48_000.0,
             128,
-            &p_fm,
+            &p_pad,
             2,
         )
         .unwrap();
         cmd_tx
             .push(AudioCommand::SwapNode {
-                node: NodeId(1),
-                new_node: Box::new(n1_v2),
+                node: NodeId(2),
+                new_node: Box::new(n2_v2),
             })
             .unwrap();
         rt.render_stereo_block(&mut out_l, &mut out_r);
@@ -195,8 +215,9 @@ mod tests {
             last_gens = t.node_generations;
         }
         assert_eq!(last_gens[0], 1);
-        assert_eq!(last_gens[1], 2);
-        assert_eq!(last_gens[2], 1);
+        assert_eq!(last_gens[1], 1);
+        assert_eq!(last_gens[2], 2);
         assert_eq!(last_gens[3], 1);
+        assert_eq!(last_gens[4], 1);
     }
 }

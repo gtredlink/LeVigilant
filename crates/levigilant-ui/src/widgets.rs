@@ -214,7 +214,7 @@ pub fn draw_phosphor_scope(ui: &mut egui::Ui, view: ScopeView<'_>) {
         rms,
         limiter_active,
     } = view;
-    let desired = Vec2::new(width, 162.0);
+    let desired = Vec2::new(width, 138.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
@@ -332,7 +332,7 @@ pub fn draw_phosphor_scope(ui: &mut egui::Ui, view: ScopeView<'_>) {
 
 /// Dessine la matrice de gates / CV 4 pistes défilante (façon analyseur logique Sentinel 2).
 pub fn draw_gate_matrix(ui: &mut egui::Ui, width: f32, gate_history: &VecDeque<[f32; 4]>) {
-    let desired = Vec2::new(width, 162.0);
+    let desired = Vec2::new(width, 138.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
@@ -423,4 +423,205 @@ pub fn draw_cable_connector(ui: &mut egui::Ui, energy: f32, color: Color32) {
         [Pos2::new(tip.x - 5.0, y + 4.0), tip],
         Stroke::new(1.6, core),
     );
+}
+
+/// Calcule 32 bandes logarithmiques (55 Hz .. 14 kHz) via filtre de Goertzel sur une fenêtre audio.
+pub fn compute_spectrum_32(scope_buf: &VecDeque<f32>, sample_rate: f32, out_bands: &mut [f32; 32]) {
+    let n = 256usize;
+    if scope_buf.len() < n {
+        return;
+    }
+    let start = scope_buf.len() - n;
+
+    for (b, slot) in out_bands.iter_mut().enumerate() {
+        let frac = b as f32 / 31.0;
+        let freq = 55.0 * (250.0f32).powf(frac);
+        let w = 2.0 * PI * freq / sample_rate;
+        let coeff = 2.0 * w.cos();
+        let mut s_prev = 0.0f32;
+        let mut s_prev2 = 0.0f32;
+
+        for i in 0..n {
+            let win = 0.5 * (1.0 - (2.0 * PI * i as f32 / (n - 1) as f32).cos());
+            let x = scope_buf[start + i] * win;
+            let s = x + coeff * s_prev - s_prev2;
+            s_prev2 = s_prev;
+            s_prev = s;
+        }
+        let power = (s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2).max(0.0);
+        let mag = (power.sqrt() / (n as f32 * 0.25)).clamp(0.0, 1.5);
+        let norm = ((1.0 + mag * 14.0).ln() / (1.0 + 14.0f32).ln()).clamp(0.0, 1.0);
+        *slot = if norm > *slot {
+            *slot * 0.35 + norm * 0.65
+        } else {
+            *slot * 0.84 + norm * 0.16
+        };
+    }
+}
+
+/// Dessine l'analyseur de spectre 32 bandes temps réel avec crêtes retombantes.
+pub fn draw_spectrum_32(ui: &mut egui::Ui, width: f32, bands: &[f32; 32], peaks: &[f32; 32]) {
+    let desired = Vec2::new(width, 138.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, 7.0, Color32::from_rgb(7, 11, 15));
+    painter.rect_stroke(
+        rect,
+        7.0,
+        Stroke::new(1.0, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let pad_x = 8.0;
+    let pad_top = 20.0;
+    let pad_bot = 8.0;
+    let plot_w = (rect.width() - pad_x * 2.0).max(16.0);
+    let plot_h = (rect.height() - pad_top - pad_bot).max(16.0);
+    let bar_step = plot_w / 32.0;
+    let bar_w = (bar_step - 2.0).max(2.0);
+
+    for (i, (&band, &peak)) in bands.iter().zip(peaks.iter()).enumerate() {
+        let v = band.clamp(0.0, 1.0);
+        let p = peak.clamp(0.0, 1.0);
+        let x = rect.left() + pad_x + i as f32 * bar_step;
+        let h = v * plot_h;
+        let col = if i < 10 {
+            NEON_MINT
+        } else if i < 22 {
+            NEON_CYAN
+        } else {
+            AMBER_GOLD
+        };
+
+        if h > 1.0 {
+            let bar_rect = Rect::from_min_size(
+                Pos2::new(x, rect.bottom() - pad_bot - h),
+                Vec2::new(bar_w, h),
+            );
+            let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 195);
+            painter.rect_filled(bar_rect, 1.5, fill);
+        }
+
+        let py = rect.bottom() - pad_bot - p * plot_h;
+        painter.line_segment(
+            [Pos2::new(x, py), Pos2::new(x + bar_w, py)],
+            Stroke::new(1.6, Color32::from_rgb(235, 245, 255)),
+        );
+    }
+
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
+        egui::Align2::LEFT_CENTER,
+        "SPECTRUM // 32-BAND LOG",
+        FontId::monospace(10.0),
+        NEON_CYAN,
+    );
+}
+
+/// Dessine la courbe glissante Loudness / RMS (dBFS) façon Sentinel 2.
+pub fn draw_loudness_curve(ui: &mut egui::Ui, width: f32, lufs_history: &VecDeque<f32>) {
+    let desired = Vec2::new(width, 138.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, 7.0, Color32::from_rgb(7, 11, 15));
+    painter.rect_stroke(
+        rect,
+        7.0,
+        Stroke::new(1.0, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let ref_y = rect.top() + rect.height() * 0.32;
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 6.0, ref_y),
+            Pos2::new(rect.right() - 6.0, ref_y),
+        ],
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 190, 75, 70)),
+    );
+
+    let len = lufs_history.len();
+    if len >= 2 {
+        let mut pts = Vec::with_capacity(len);
+        for (i, &db) in lufs_history.iter().enumerate() {
+            let norm = ((db + 54.0) / 54.0).clamp(0.0, 1.0);
+            let x = rect.left() + 6.0 + (i as f32 / (len - 1) as f32) * (rect.width() - 12.0);
+            let y = rect.bottom() - 8.0 - norm * (rect.height() - 28.0);
+            pts.push(Pos2::new(x, y));
+        }
+        let glow = Color32::from_rgba_unmultiplied(245, 190, 75, 45);
+        painter.add(Shape::line(pts.clone(), Stroke::new(4.5, glow)));
+        painter.add(Shape::line(pts, Stroke::new(1.6, AMBER_GOLD)));
+    }
+
+    let cur_db = lufs_history.back().copied().unwrap_or(-60.0);
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
+        egui::Align2::LEFT_CENTER,
+        "LOUDNESS // RMS",
+        FontId::monospace(10.0),
+        AMBER_GOLD,
+    );
+    painter.text(
+        Pos2::new(rect.right() - 10.0, rect.top() + 10.0),
+        egui::Align2::RIGHT_CENTER,
+        format!("{cur_db:+.1} dB"),
+        FontId::monospace(10.0),
+        Color32::from_rgb(220, 232, 242),
+    );
+}
+
+/// Dessine le compteur 16 pas live (`CTRL COUNTER`) synchronisé sur `step_16`.
+pub fn draw_step_counter_16(
+    ui: &mut egui::Ui,
+    width: f32,
+    current_step: u8,
+    step_energy: &[f32; 16],
+) {
+    let desired = Vec2::new(width, 32.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, 5.0, Color32::from_rgb(10, 15, 21));
+    painter.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let label_w = 96.0;
+    painter.text(
+        Pos2::new(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        format!("CTRL {:02}/16", current_step + 1),
+        FontId::monospace(10.5),
+        NEON_CYAN,
+    );
+
+    let grid_left = rect.left() + label_w;
+    let grid_w = (rect.width() - label_w - 8.0).max(32.0);
+    let step_w = grid_w / 16.0;
+
+    for (i, &energy) in step_energy.iter().enumerate() {
+        let is_cur = i == current_step as usize;
+        let is_beat = (i & 3) == 0;
+        let e = energy.clamp(0.0, 1.0);
+        let cell = Rect::from_min_size(
+            Pos2::new(grid_left + i as f32 * step_w + 1.5, rect.top() + 5.0),
+            Vec2::new((step_w - 3.0).max(4.0), rect.height() - 10.0),
+        );
+        let fill = if is_cur {
+            NEON_MINT
+        } else if e > 0.15 {
+            Color32::from_rgba_unmultiplied(82, 185, 255, (50.0 + e * 155.0) as u8)
+        } else if is_beat {
+            Color32::from_rgb(24, 34, 46)
+        } else {
+            Color32::from_rgb(15, 21, 29)
+        };
+        painter.rect_filled(cell, 3.0, fill);
+    }
 }

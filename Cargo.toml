@@ -13,6 +13,7 @@ members = [
     "modules/svf-filter",
     "modules/perc-synth",
     "modules/dub-space",
+    "modules/chord-pad",
 ]
 
 [workspace.package]

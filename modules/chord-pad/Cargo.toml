@@ -1,0 +1,12 @@
+[package]
+name = "chord-pad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "4-voice polyphonic detuned stereo chord pad with kick sidechain ducking WASM module."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+levigilant-abi.workspace = true

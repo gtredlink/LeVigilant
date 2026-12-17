@@ -395,6 +395,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chord-pad"
+version = "0.1.0"
+dependencies = [
+ "levigilant-abi",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -36,13 +36,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Build all WASM modules (release)
-        run: cargo build -p osc-sine -p clock-logic -p fm-voice -p svf-filter -p perc-synth -p dub-space --target wasm32-unknown-unknown --release
+        run: cargo build -p osc-sine -p clock-logic -p fm-voice -p svf-filter -p perc-synth -p dub-space -p chord-pad --target wasm32-unknown-unknown --release
 
-      - name: Run workspace unit & Stereo DAG hot-reload integration tests
-        run: cargo test --workspace --exclude osc-sine --exclude clock-logic --exclude fm-voice --exclude svf-filter --exclude perc-synth --exclude dub-space
+      - name: Run workspace unit & 5-Node Stereo DAG hot-reload integration tests
+        run: cargo test --workspace --exclude osc-sine --exclude clock-logic --exclude fm-voice --exclude svf-filter --exclude perc-synth --exclude dub-space --exclude chord-pad
 
       - name: Run Clippy (host workspace)
-        run: cargo clippy --workspace --exclude osc-sine --exclude clock-logic --exclude fm-voice --exclude svf-filter --exclude perc-synth --exclude dub-space --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude osc-sine --exclude clock-logic --exclude fm-voice --exclude svf-filter --exclude perc-synth --exclude dub-space --exclude chord-pad --all-targets -- -D warnings
 
       - name: Check offline/no-audio feature build
         run: cargo check -p levigilant --no-default-features

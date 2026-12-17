@@ -28,6 +28,7 @@ pub enum ControlCommand {
         node: NodeId,
     },
     SetQuantizedSwap(bool),
+    SetAutoArrange(bool),
     SetProbeNode(Option<NodeId>),
     ApplySemantic(SemanticAction),
     SelectPage(usize),
@@ -159,13 +160,27 @@ impl ControlBank {
             ],
         };
 
-        let p_perc = ParameterPage {
-            title: "N2 PERC-SYNTH".to_string(),
+        let p_pad = ParameterPage {
+            title: "N2 CHORD-PAD".to_string(),
             slots: [
-                EncoderSlot::node_param("KICK LVL", NodeId(2), 0, 0.72),
-                EncoderSlot::node_param("KICK DEC", NodeId(2), 1, 0.45),
-                EncoderSlot::node_param("GLITCH", NodeId(2), 2, 0.42),
-                EncoderSlot::node_param("PUNCH", NodeId(2), 3, 0.55),
+                EncoderSlot::node_param("LEVEL", NodeId(2), 0, 0.48),
+                EncoderSlot::node_param("SPREAD", NodeId(2), 1, 0.55),
+                EncoderSlot::node_param("FILTER", NodeId(2), 2, 0.48),
+                EncoderSlot::node_param("SIDECHN", NodeId(2), 3, 0.68),
+                m0[0].clone(),
+                m0[1].clone(),
+                m0[2].clone(),
+                m0[3].clone(),
+            ],
+        };
+
+        let p_perc = ParameterPage {
+            title: "N3 PERC-SYNTH".to_string(),
+            slots: [
+                EncoderSlot::node_param("KICK", NodeId(3), 0, 0.78),
+                EncoderSlot::node_param("SNARE", NodeId(3), 1, 0.56),
+                EncoderSlot::node_param("GLITCH", NodeId(3), 2, 0.45),
+                EncoderSlot::node_param("PUNCH", NodeId(3), 3, 0.58),
                 m0[0].clone(),
                 m0[1].clone(),
                 m0[2].clone(),
@@ -174,12 +189,12 @@ impl ControlBank {
         };
 
         let p_dub = ParameterPage {
-            title: "N3 DUB-SPACE".to_string(),
+            title: "N4 DUB-SPACE".to_string(),
             slots: [
-                EncoderSlot::node_param("CUTOFF", NodeId(3), 0, 0.68),
-                EncoderSlot::node_param("RESO", NodeId(3), 1, 0.32),
-                EncoderSlot::node_param("DLY MIX", NodeId(3), 2, 0.36),
-                EncoderSlot::node_param("FEEDBK", NodeId(3), 3, 0.48),
+                EncoderSlot::node_param("CUTOFF", NodeId(4), 0, 0.72),
+                EncoderSlot::node_param("RESO", NodeId(4), 1, 0.30),
+                EncoderSlot::node_param("DLY MIX", NodeId(4), 2, 0.34),
+                EncoderSlot::node_param("REVERB", NodeId(4), 3, 0.42),
                 m0[0].clone(),
                 m0[1].clone(),
                 m0[2].clone(),
@@ -188,29 +203,29 @@ impl ControlBank {
         };
 
         let mut bank = Self {
-            pages: vec![p_clock, p_fm, p_perc, p_dub],
+            pages: vec![p_clock, p_fm, p_pad, p_perc, p_dub],
             active_page: 0,
             snap_a: None,
             snap_b: None,
             ab_morph: 0.0,
         };
-        // Snapshot A = état initial équilibré ; Snapshot B = état plus intense/dub/mutant
         bank.store_snapshot_a();
         let mut snap_b_vals = bank.capture_snapshot().values;
         snap_b_vals[0][0] = 0.88; // clock density
         snap_b_vals[0][1] = 0.55; // clock mutate
         snap_b_vals[1][0] = 0.62; // fm ratio
         snap_b_vals[1][1] = 0.82; // fm index
-        snap_b_vals[2][0] = 0.88; // kick lvl
-        snap_b_vals[2][2] = 0.75; // glitch lvl
-        snap_b_vals[3][0] = 0.86; // dub cutoff
-        snap_b_vals[3][2] = 0.62; // delay mix
-        snap_b_vals[3][3] = 0.72; // feedback
+        snap_b_vals[2][2] = 0.82; // pad filter open
+        snap_b_vals[3][0] = 0.88; // kick
+        snap_b_vals[3][2] = 0.75; // glitch
+        snap_b_vals[4][0] = 0.88; // dub cutoff
+        snap_b_vals[4][2] = 0.58; // delay mix
+        snap_b_vals[4][3] = 0.72; // reverb
         for page_vals in &mut snap_b_vals {
-            page_vals[4] = 0.85; // ENERGY
-            page_vals[5] = 0.80; // DENSITY
-            page_vals[6] = 0.70; // TENSION
-            page_vals[7] = 0.45; // MORPH
+            page_vals[4] = 0.85;
+            page_vals[5] = 0.80;
+            page_vals[6] = 0.70;
+            page_vals[7] = 0.45;
         }
         bank.snap_b = Some(PatchSnapshot {
             values: snap_b_vals,
@@ -346,7 +361,7 @@ mod tests {
     #[test]
     fn multi_page_bank_maps_nodes_and_syncs_macros() {
         let mut bank = ControlBank::default_phase2();
-        assert_eq!(bank.pages.len(), 4);
+        assert_eq!(bank.pages.len(), 5);
         assert_eq!(bank.current().title, "N0 CLOCK-LOGIC");
 
         match bank.current().slots[0].command_for_value(1.5) {
@@ -358,8 +373,8 @@ mod tests {
             other => panic!("commande inattendue: {other:?}"),
         }
 
-        bank.select_page(1);
-        assert_eq!(bank.current().title, "N1 FM-VOICE");
+        bank.select_page(2);
+        assert_eq!(bank.current().title, "N2 CHORD-PAD");
         bank.sync_macro(0, 0.91);
         for page in &bank.pages {
             assert!((page.slots[4].value - 0.91).abs() < f32::EPSILON);
@@ -370,16 +385,15 @@ mod tests {
     fn ab_morph_interpolates_snapshots_and_emits_commands() {
         let mut bank = ControlBank::default_phase2();
         let cmds_mid = bank.apply_ab_morph(0.5);
-        // 4 pages * 4 node params + 4 global macros = 20 commands
-        assert_eq!(cmds_mid.len(), 20);
-        // Energy should be midpoint between 0.50 (A) and 0.85 (B) = 0.675
+        // 5 pages * 4 node params + 4 global macros = 24 commands
+        assert_eq!(cmds_mid.len(), 24);
         assert!((bank.pages[0].slots[4].value - 0.675).abs() < 0.01);
     }
 
     #[test]
     fn surface_feedback_mirrors_active_page_and_gates() {
         let mut bank = ControlBank::default_phase2();
-        bank.select_page(3);
+        bank.select_page(4);
         let kernel = KernelState {
             bpm: 132.0,
             playing: true,
@@ -387,9 +401,9 @@ mod tests {
         };
 
         let fb = SurfaceFeedback::from_bank(&bank, &kernel, 0.72, [1.0, 0.5, 0.8, 0.0]);
-        assert_eq!(fb.page_index, 3);
-        assert_eq!(fb.page_count, 4);
-        assert_eq!(fb.page_title, "N3 DUB-SPACE");
+        assert_eq!(fb.page_index, 4);
+        assert_eq!(fb.page_count, 5);
+        assert_eq!(fb.page_title, "N4 DUB-SPACE");
         assert_eq!(fb.labels[0], "CUTOFF");
         assert_eq!(fb.labels[4], "ENERGY");
         assert!((fb.bpm - 132.0).abs() < f32::EPSILON);

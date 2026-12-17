@@ -1,10 +1,10 @@
 //! Cockpit temps réel GPU de LeVigilant (`eframe` / `egui` sur backend `wgpu`).
 //!
-//! Interface cyber-modulaire :
-//! - Rack DAG interactif avec câbles lumineux animés, VU par nœud, `PROBE`, `Rebuild`, `Reload`, `Revert`.
-//! - Oscilloscope à halo phosphore (+ badge Limiter -1 dBFS) & Matrice de gates 4 pistes.
-//! - Encodeurs rotatifs vectoriels 8-slots (alignés M-VAVE FM-1) + Pads sémantiques + Morph A ↔ B.
-//! - Barre d'intention rapide (`N`) prête pour le futur serveur MCP Phase 3.
+//! Edition Sentinel :
+//! - Timeline de sections Kernel (`INTRO` -> `FILLING UP` -> `CARRY` -> `BREAK` -> `DROP`) + `AUTO-ARRANGE`.
+//! - Compteur 16 pas live (`CTRL COUNTER`) + Rack DAG 5 nœuds avec câbles lumineux animés.
+//! - Quad-télémétrie temps réel : Oscilloscope phosphore + Spectre 32 bandes + Matrice de gates + Courbe Loudness/RMS.
+//! - Encodeurs rotatifs vectoriels 8-slots (alignés M-VAVE FM-1) + Pads sémantiques + Morph A ↔ B + Barre `INTENT >`.
 
 mod widgets;
 
@@ -24,18 +24,20 @@ use levigilant_control::{ControlBank, ControlCommand, SurfaceFeedback};
 use levigilant_engine::{
     AudioCommand, HotReloadCoordinator, NodeId, ReloadEvent, TelemetryBlock, WasmNode, drain_trash,
 };
-use levigilant_kernel::{KernelState, SemanticAction};
+use levigilant_kernel::{ARRANGEMENT_SECTIONS, KernelState, SemanticAction};
 use rtrb::{Consumer, Producer};
 
 use crate::widgets::{
     ALERT_RED, AMBER_GOLD, BORDER_SUBTLE, NEON_CYAN, NEON_MAGENTA, NEON_MINT, PANEL_DARK,
-    ScopeView, TEXT_MUTED, apply_cyber_theme, draw_cable_connector, draw_gate_matrix,
-    draw_phosphor_scope, draw_rotary_encoder,
+    ScopeView, TEXT_MUTED, apply_cyber_theme, compute_spectrum_32, draw_cable_connector,
+    draw_gate_matrix, draw_loudness_curve, draw_phosphor_scope, draw_rotary_encoder,
+    draw_spectrum_32, draw_step_counter_16,
 };
 
 const SCOPE_HISTORY: usize = 1024;
 const SCOPE_WINDOW: usize = 512;
 const GATE_HISTORY: usize = 96;
+const LUFS_HISTORY: usize = 140;
 
 /// État partagé fourni au cockpit UI au démarrage.
 pub struct CockpitInit {
@@ -64,6 +66,10 @@ pub struct LeVigilantApp {
 
     scope_buf: VecDeque<f32>,
     gate_history: VecDeque<[f32; 4]>,
+    lufs_history: VecDeque<f32>,
+    spec_bands: [f32; 32],
+    spec_peaks: [f32; 32],
+    step_energy: [f32; 16],
     gate_decim: usize,
     last_telem: TelemetryBlock,
     logs: VecDeque<String>,
@@ -76,7 +82,9 @@ impl LeVigilantApp {
     pub fn new(mut init: CockpitInit) -> Self {
         let mut logs = VecDeque::with_capacity(64);
         logs.push_back(format!("Audio : {}", init.audio_status));
-        logs.push_back("Protection active : DC-Blocker + Soft Limiter (-1 dBFS)".to_string());
+        logs.push_back(
+            "Protection active : Double DC-Blocker + Soft Limiter (-1 dBFS)".to_string(),
+        );
 
         for ev in init.coordinator.load_all(&mut init.cmd_tx) {
             match ev {
@@ -98,7 +106,7 @@ impl LeVigilantApp {
 
         let kernel = KernelState {
             playing: true,
-            active_section: "CARRY".to_string(),
+            auto_arrange: true,
             ..Default::default()
         };
 
@@ -107,6 +115,9 @@ impl LeVigilantApp {
 
         let mut gate_history = VecDeque::with_capacity(GATE_HISTORY);
         gate_history.resize(GATE_HISTORY, [0.0; 4]);
+
+        let mut lufs_history = VecDeque::with_capacity(LUFS_HISTORY);
+        lufs_history.resize(LUFS_HISTORY, -48.0);
 
         Self {
             cmd_tx: init.cmd_tx,
@@ -122,6 +133,10 @@ impl LeVigilantApp {
             probe_node: None,
             scope_buf,
             gate_history,
+            lufs_history,
+            spec_bands: [0.0; 32],
+            spec_peaks: [0.0; 32],
+            step_energy: [0.0; 16],
             gate_decim: 0,
             last_telem: TelemetryBlock::default(),
             logs,
@@ -183,11 +198,20 @@ impl LeVigilantApp {
                     "[SYNC] Hot-reload immédiat (crossfade 256 samples)"
                 });
             }
+            ControlCommand::SetAutoArrange(auto) => {
+                self.kernel.auto_arrange = auto;
+                self.push_log(if auto {
+                    "[KERNEL] Auto-Arrangeur ACTIVÉ (INTRO -> FILLING UP -> CARRY -> BREAK -> DROP)"
+                } else {
+                    "[KERNEL] Auto-Arrangeur en mode MANUEL"
+                });
+            }
             ControlCommand::SetProbeNode(opt) => {
                 self.probe_node = opt;
                 let _ = self.cmd_tx.push(AudioCommand::SetProbeNode(opt));
             }
             ControlCommand::ApplySemantic(action) => {
+                self.kernel.auto_arrange = false;
                 let vals = self.kernel.apply_semantic(action);
                 for (i, v) in vals.into_iter().enumerate() {
                     self.dispatch_command(ControlCommand::SetMacro {
@@ -196,7 +220,7 @@ impl LeVigilantApp {
                     });
                 }
                 self.push_log(format!(
-                    "[KERNEL] {} -> section '{}'",
+                    "[KERNEL] {} -> section '{}' (manuel)",
                     action.label(),
                     self.kernel.active_section
                 ));
@@ -250,6 +274,22 @@ impl LeVigilantApp {
         }
     }
 
+    fn roll_new_seed(&mut self) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1337, |d| d.subsec_nanos());
+        let seed_norm = ((nanos % 997) as f32) / 997.0;
+        self.bank.pages[0].slots[3].value = seed_norm;
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 3,
+            value: seed_norm,
+        });
+        self.push_log(format!(
+            "[SEED] Nouveau motif génératif généré (seed={seed_norm:.3})"
+        ));
+    }
+
     fn execute_intent(&mut self, raw: &str) {
         let q = raw.trim().to_lowercase();
         if q.is_empty() {
@@ -257,7 +297,11 @@ impl LeVigilantApp {
         }
         self.push_log(format!("[INTENT] > {raw}"));
 
-        if q.contains("build") || q.contains("monte") || q.contains("fill") {
+        if q.contains("seed") || q.contains("random") || q.contains("new") {
+            self.roll_new_seed();
+        } else if q.contains("auto") {
+            self.dispatch_command(ControlCommand::SetAutoArrange(!self.kernel.auto_arrange));
+        } else if q.contains("build") || q.contains("monte") || q.contains("fill") {
             self.dispatch_command(ControlCommand::ApplySemantic(SemanticAction::Build));
         } else if q.contains("break") || q.contains("calm") || q.contains("pose") {
             self.dispatch_command(ControlCommand::ApplySemantic(SemanticAction::Break));
@@ -269,36 +313,28 @@ impl LeVigilantApp {
             self.dispatch_command(ControlCommand::ApplySemantic(SemanticAction::BoostEnergy));
         } else if q.contains("reset") {
             self.dispatch_command(ControlCommand::ApplySemantic(SemanticAction::Reset));
-        } else if q.contains("seed") || q.contains("random") || q.contains("new") {
-            self.roll_new_seed();
         } else if q.contains("acid") {
             self.dispatch_command(ControlCommand::SetNodeParam {
-                node: NodeId(3),
+                node: NodeId(4),
                 param: 1,
-                value: 0.82,
+                value: 0.84,
             });
+            self.bank.pages[4].slots[1].value = 0.84;
+            self.push_log("[INTENT] DUB-SPACE en mode ACID (RESO 84%)");
+        } else if q.contains("dub") || q.contains("space") || q.contains("reverb") {
             self.dispatch_command(ControlCommand::SetNodeParam {
-                node: NodeId(3),
-                param: 3,
-                value: 0.68,
-            });
-            self.bank.pages[3].slots[1].value = 0.82;
-            self.bank.pages[3].slots[3].value = 0.68;
-            self.push_log("[INTENT] DUB-SPACE réglé en mode ACID (RESO 82%, FEEDBK 68%)");
-        } else if q.contains("dub") || q.contains("space") {
-            self.dispatch_command(ControlCommand::SetNodeParam {
-                node: NodeId(3),
+                node: NodeId(4),
                 param: 2,
-                value: 0.68,
+                value: 0.62,
             });
             self.dispatch_command(ControlCommand::SetNodeParam {
-                node: NodeId(3),
+                node: NodeId(4),
                 param: 3,
-                value: 0.76,
+                value: 0.78,
             });
-            self.bank.pages[3].slots[2].value = 0.68;
-            self.bank.pages[3].slots[3].value = 0.76;
-            self.push_log("[INTENT] DUB-SPACE ouvert (DLY MIX 68%, FEEDBK 76%)");
+            self.bank.pages[4].slots[2].value = 0.62;
+            self.bank.pages[4].slots[3].value = 0.78;
+            self.push_log("[INTENT] DUB-SPACE grand large (DLY 62%, REVERB 78%)");
         } else if q.contains("fast") || q.contains("vite") {
             let next = (self.kernel.bpm + 10.0).min(240.0);
             self.dispatch_command(ControlCommand::SetBpm(next));
@@ -312,26 +348,9 @@ impl LeVigilantApp {
             self.dispatch_command(ControlCommand::RevertModule { node: active_node });
         } else {
             self.push_log(
-                "[INTENT] Mots-clés locaux : build, break, darker, sparser, energy, acid, faster, slower, quant, revert, reset (MCP IA en Phase 3)",
+                "[INTENT] Mots-clés : seed, auto, build, break, darker, sparser, energy, acid, dub, faster, slower, quant, revert, reset",
             );
         }
-    }
-
-    fn roll_new_seed(&mut self) {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1337, |d| d.subsec_nanos());
-        let seed_norm = ((nanos % 997) as f32) / 997.0;
-        self.bank.pages[0].slots[3].value = seed_norm;
-        self.dispatch_command(ControlCommand::SetNodeParam {
-            node: NodeId(0),
-            param: 3,
-            value: seed_norm,
-        });
-        self.push_log(format!(
-            "[SEED] Nouveau motif génératif généré (seed={:.3})",
-            seed_norm
-        ));
     }
 
     fn trigger_cargo_rebuild(&mut self, target_node: Option<NodeId>) {
@@ -407,8 +426,39 @@ impl LeVigilantApp {
                     self.gate_history.pop_front();
                 }
                 self.gate_history.push_back(block.gate_lanes);
+
+                let rms_db = if block.rms > 1e-5 {
+                    (20.0 * block.rms.log10()).clamp(-54.0, 0.0)
+                } else {
+                    -54.0
+                };
+                if self.lufs_history.len() >= LUFS_HISTORY {
+                    self.lufs_history.pop_front();
+                }
+                self.lufs_history.push_back(rms_db);
             }
+            let st = (block.step_16 as usize) & 15;
+            self.step_energy[st] = self.step_energy[st].max(block.gate_lanes[0]);
             self.last_telem = block;
+        }
+
+        compute_spectrum_32(&self.scope_buf, 48_000.0, &mut self.spec_bands);
+        for (p, &b) in self.spec_peaks.iter_mut().zip(self.spec_bands.iter()) {
+            *p = if b > *p { b } else { (*p - 0.008).max(0.0) };
+        }
+        for e in &mut self.step_energy {
+            *e *= 0.992;
+        }
+
+        if let Some(vals) = self.kernel.tick_auto_arrange(self.last_telem.bar_index) {
+            for (i, v) in vals.into_iter().enumerate() {
+                self.bank.sync_macro(i as u8, v);
+                self.coordinator.set_cached_macro(i as u8, v);
+                let _ = self.cmd_tx.push(AudioCommand::SetMacro {
+                    index: i as u8,
+                    value: v,
+                });
+            }
         }
 
         while let Ok(node_id) = self.watcher_rx.try_recv() {
@@ -457,7 +507,6 @@ impl eframe::App for LeVigilantApp {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(3.0);
             ui.horizontal(|ui| {
-                // LED de battement synchronisée sur beat_phase
                 let (led_rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
                 let pulse = (1.0 - self.last_telem.beat_phase).powf(2.5);
                 let led_col = if self.kernel.playing {
@@ -510,11 +559,34 @@ impl eframe::App for LeVigilantApp {
                 }
 
                 ui.separator();
-                ui.label(
-                    RichText::new(format!("SECTION: {}", self.kernel.active_section))
+                let auto_lbl = if self.kernel.auto_arrange {
+                    RichText::new("AUTO-ARRANGE: ON")
                         .monospace()
                         .strong()
-                        .color(AMBER_GOLD),
+                        .color(NEON_MINT)
+                } else {
+                    RichText::new("AUTO-ARRANGE: OFF")
+                        .monospace()
+                        .color(TEXT_MUTED)
+                };
+                if ui
+                    .selectable_label(self.kernel.auto_arrange, auto_lbl)
+                    .clicked()
+                {
+                    self.dispatch_command(ControlCommand::SetAutoArrange(
+                        !self.kernel.auto_arrange,
+                    ));
+                }
+
+                ui.label(
+                    RichText::new(format!(
+                        "BAR {:02} | {}",
+                        self.last_telem.bar_index + 1,
+                        self.kernel.active_section
+                    ))
+                    .monospace()
+                    .strong()
+                    .color(AMBER_GOLD),
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -563,9 +635,10 @@ impl eframe::App for LeVigilantApp {
                         .color(NEON_MINT),
                 );
                 let resp = ui.add_sized(
-                    Vec2::new(360.0, 22.0),
-                    egui::TextEdit::singleline(&mut self.intent_input)
-                        .hint_text("build, break, darker, acid, faster, revert, quant..."),
+                    Vec2::new(380.0, 22.0),
+                    egui::TextEdit::singleline(&mut self.intent_input).hint_text(
+                        "seed, auto, build, break, darker, acid, dub, faster, revert...",
+                    ),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     let cmd_str = std::mem::take(&mut self.intent_input);
@@ -586,7 +659,46 @@ impl eframe::App for LeVigilantApp {
 
         // 3. CENTRAL COCKPIT
         egui::CentralPanel::default().show(ctx, |ui| {
-            // --- A. VISUAL DAG PATCHBAY ---
+            // --- A0. KERNEL SECTION TIMELINE + 16-STEP CTRL COUNTER ---
+            ui.horizontal(|ui| {
+                for (i, sec) in ARRANGEMENT_SECTIONS.iter().enumerate() {
+                    let active = self.kernel.auto_arrange && self.kernel.section_index == i;
+                    let col = if active { NEON_MINT } else { TEXT_MUTED };
+                    let txt = if active {
+                        format!(
+                            "▶ {} ({}/{})",
+                            sec.name,
+                            self.kernel.bar_in_section + 1,
+                            sec.bars
+                        )
+                    } else {
+                        format!("{} ({}b)", sec.name, sec.bars)
+                    };
+                    egui::Frame::group(ui.style())
+                        .fill(if active {
+                            Color32::from_rgba_unmultiplied(59, 245, 192, 28)
+                        } else {
+                            PANEL_DARK
+                        })
+                        .stroke(egui::Stroke::new(
+                            if active { 1.2 } else { 1.0 },
+                            if active { NEON_MINT } else { BORDER_SUBTLE },
+                        ))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(txt).monospace().size(10.5).color(col));
+                        });
+                }
+            });
+            ui.add_space(4.0);
+            draw_step_counter_16(
+                ui,
+                ui.available_width(),
+                self.last_telem.step_16,
+                &self.step_energy,
+            );
+            ui.add_space(6.0);
+
+            // --- A. VISUAL DAG PATCHBAY (5 NŒUDS) ---
             let specs_snapshot: Vec<(NodeId, String, bool)> = self
                 .coordinator
                 .specs()
@@ -607,7 +719,13 @@ impl eframe::App for LeVigilantApp {
             let mut probe_req: Option<Option<NodeId>> = None;
 
             ui.horizontal(|ui| {
-                let node_colors = [NEON_CYAN, NEON_MINT, NEON_MAGENTA, AMBER_GOLD];
+                let node_colors = [
+                    NEON_CYAN,
+                    NEON_MINT,
+                    Color32::from_rgb(145, 130, 255),
+                    NEON_MAGENTA,
+                    AMBER_GOLD,
+                ];
                 for (i, (node_id, pkg_name, can_rev)) in specs_snapshot.iter().enumerate() {
                     let idx = node_id.0 as usize;
                     let gen_num = self.last_telem.node_generations[idx];
@@ -628,7 +746,7 @@ impl eframe::App for LeVigilantApp {
                             if selected { accent } else { BORDER_SUBTLE },
                         ))
                         .show(ui, |ui| {
-                            ui.set_min_width(205.0);
+                            ui.set_min_width(184.0);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     if ui
@@ -641,6 +759,7 @@ impl eframe::App for LeVigilantApp {
                                             ))
                                             .monospace()
                                             .strong()
+                                            .size(11.0)
                                             .color(accent),
                                         )
                                         .clicked()
@@ -658,7 +777,7 @@ impl eframe::App for LeVigilantApp {
                                             ui.label(
                                                 RichText::new(gen_txt)
                                                     .monospace()
-                                                    .size(10.5)
+                                                    .size(10.0)
                                                     .color(if pending {
                                                         NEON_MAGENTA
                                                     } else {
@@ -669,9 +788,8 @@ impl eframe::App for LeVigilantApp {
                                     );
                                 });
 
-                                // Mini barre VU inline du nœud
                                 let (vu_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(198.0, 4.0),
+                                    Vec2::new(178.0, 4.0),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().rect_filled(
@@ -685,15 +803,15 @@ impl eframe::App for LeVigilantApp {
                                 );
                                 ui.painter().rect_filled(fill, 2.0, accent);
 
-                                ui.add_space(3.0);
+                                ui.add_space(2.0);
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .add_enabled(!self.building, egui::Button::new("Rebuild"))
+                                        .add_enabled(!self.building, egui::Button::new("Build"))
                                         .clicked()
                                     {
                                         rebuild_req = Some(*node_id);
                                     }
-                                    if ui.button("Reload").clicked() {
+                                    if ui.button("Load").clicked() {
                                         reload_req = Some(*node_id);
                                     }
                                     if ui
@@ -704,8 +822,8 @@ impl eframe::App for LeVigilantApp {
                                         revert_req = Some(*node_id);
                                     }
                                     if ui
-                                        .selectable_label(probed, "PROBE")
-                                        .on_hover_text("Afficher ce nœud sur l'oscilloscope")
+                                        .selectable_label(probed, "PRB")
+                                        .on_hover_text("Sonder ce nœud sur l'oscilloscope")
                                         .clicked()
                                     {
                                         probe_req =
@@ -737,22 +855,21 @@ impl eframe::App for LeVigilantApp {
                 self.dispatch_command(ControlCommand::SetProbeNode(opt));
             }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
 
-            // --- B. TELEMETRY STAGE : PHOSPHOR SCOPE + GATE MATRIX ---
+            // --- B. QUAD TELEMETRY STAGE : SCOPE + 32-BAND SPECTRUM + GATE MATRIX + LUFS ---
             let avail_w = ui.available_width();
-            let scope_w = (avail_w * 0.56).max(240.0);
-            let gate_w = (avail_w - scope_w - 10.0).max(220.0);
+            let unit_w = ((avail_w - 18.0) / 4.0).max(150.0);
             let probe_label = match self.probe_node {
                 Some(id) => format!("PROBE N{}", id.0),
-                None => "MASTER OUT (SAFE)".to_string(),
+                None => "MASTER L/R".to_string(),
             };
 
             ui.horizontal(|ui| {
                 draw_phosphor_scope(
                     ui,
                     ScopeView {
-                        width: scope_w,
+                        width: unit_w * 1.12,
                         scope_buf: &self.scope_buf,
                         scope_window: SCOPE_WINDOW,
                         probe_label: &probe_label,
@@ -761,20 +878,23 @@ impl eframe::App for LeVigilantApp {
                         limiter_active: self.last_telem.limiter_active,
                     },
                 );
-                ui.add_space(6.0);
-                draw_gate_matrix(ui, gate_w, &self.gate_history);
+                ui.add_space(4.0);
+                draw_spectrum_32(ui, unit_w * 1.08, &self.spec_bands, &self.spec_peaks);
+                ui.add_space(4.0);
+                draw_gate_matrix(ui, unit_w * 0.92, &self.gate_history);
+                ui.add_space(4.0);
+                draw_loudness_curve(ui, unit_w * 0.88, &self.lufs_history);
             });
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
             // --- C. TACTILE PERFORMANCE DECK : 8-ENCODER MATRIX + SEMANTIC & A/B MORPH ---
             ui.horizontal_top(|ui| {
-                // Gauche : Matrice 8 Encodeurs Rotatifs (miroir futur M-VAVE FM-1)
                 ui.vertical(|ui| {
                     let mut next_page = None;
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("BANQUE 8 ENCODEURS (FM-1)")
+                            RichText::new("8 ENCODEURS (FM-1)")
                                 .monospace()
                                 .strong()
                                 .color(NEON_MINT),
@@ -784,7 +904,9 @@ impl eframe::App for LeVigilantApp {
                             if ui
                                 .selectable_label(
                                     self.bank.active_page == i,
-                                    RichText::new(format!("[{}] {}", i + 1, p.title)).monospace(),
+                                    RichText::new(format!("[{}] {}", i + 1, p.title))
+                                        .monospace()
+                                        .size(10.5),
                                 )
                                 .clicked()
                             {
@@ -833,7 +955,6 @@ impl eframe::App for LeVigilantApp {
 
                 ui.add_space(12.0);
 
-                // Droite : Pads Sémantiques + Morph A/B + Journal compact
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new("KERNEL // PADS SÉMANTIQUES")
@@ -859,7 +980,7 @@ impl eframe::App for LeVigilantApp {
                             for (i, &act) in actions.iter().enumerate() {
                                 if ui
                                     .add_sized(
-                                        Vec2::new(112.0, 28.0),
+                                        Vec2::new(112.0, 26.0),
                                         egui::Button::new(
                                             RichText::new(act.label()).monospace().strong(),
                                         ),
@@ -877,9 +998,8 @@ impl eframe::App for LeVigilantApp {
                         self.dispatch_command(ControlCommand::ApplySemantic(act));
                     }
 
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
-                    // Crossfader A <-> B Morph (Octatrack-style)
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("MORPH A ↔ B")
@@ -910,13 +1030,7 @@ impl eframe::App for LeVigilantApp {
                         }
                     }
 
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("JOURNAL")
-                            .monospace()
-                            .size(10.5)
-                            .color(TEXT_MUTED),
-                    );
+                    ui.add_space(4.0);
                     egui::Frame::group(ui.style())
                         .fill(Color32::from_rgb(7, 11, 15))
                         .show(ui, |ui| {
@@ -946,8 +1060,8 @@ pub fn run_cockpit(init: CockpitInit) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_title("LeVigilant — Cyber-Modular Stereo WASM Cockpit")
-            .with_inner_size([1060.0, 670.0]),
+            .with_title("LeVigilant — Cyber-Modular Stereo WASM Cockpit (Sentinel Edition)")
+            .with_inner_size([1180.0, 740.0]),
         ..Default::default()
     };
 

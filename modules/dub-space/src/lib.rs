@@ -1,9 +1,10 @@
 #![no_std]
 
-//! Module WASM `dub-space` (ABI v2) : Filtre SVF stéréo + Delay Ping-Pong synchronisé au BPM.
+//! Module WASM `dub-space` v2 (ABI v2) :
+//! Filtre SVF stéréo + Delay Ping-Pong synchronisé au BPM + Reverb FDN stéréo (4 lignes).
 //!
 //! Entrées planaires :
-//! - ch0 : Audio Left in (somme synthé + percussions)
+//! - ch0 : Audio Left in
 //! - ch1 : Audio Right in
 //! - ch2 : Mod CV (modulation de coupure depuis `clock-logic`)
 //!
@@ -14,8 +15,8 @@
 //! Paramètres :
 //! - P0 : CUTOFF
 //! - P1 : RESO
-//! - P2 : DELAY MIX (espace dub ping-pong)
-//! - P3 : FEEDBACK (traîne & réinjection filtrée)
+//! - P2 : DELAY MIX (ping-pong BPM)
+//! - P3 : REVERB (espace FDN stéréo)
 //! - P4..P7 : Macros Kernel (ENERGY ouvre le filtre, MORPH passe LP -> BP -> HP)
 
 use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE, IO_BUFFER_FLOATS};
@@ -26,26 +27,32 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-/// 32768 samples (~682 ms à 48 kHz) par canal, taille puissance de 2 pour masquage rapide.
 const DELAY_LEN: usize = 32_768;
 const DELAY_MASK: usize = DELAY_LEN - 1;
 
+// 4 lignes de retard premières pour une reverb FDN dense sans résonance métallique
+const REV_LEN_0: usize = 1601;
+const REV_LEN_1: usize = 1973;
+const REV_LEN_2: usize = 2381;
+const REV_LEN_3: usize = 2897;
+
 struct DubState {
     sample_rate: f32,
-    // SVF L/R
     lp_l: f32,
     bp_l: f32,
     lp_r: f32,
     bp_r: f32,
-    // Delay ping-pong write head & damping
     write_pos: usize,
     damp_l: f32,
     damp_r: f32,
 
+    rev_idx: [usize; 4],
+    rev_damp: [f32; 4],
+
     cutoff: f32,
     reso: f32,
     delay_mix: f32,
-    feedback: f32,
+    reverb_mix: f32,
     macro_energy: f32,
     macro_morph: f32,
 }
@@ -59,16 +66,23 @@ static mut STATE: DubState = DubState {
     write_pos: 0,
     damp_l: 0.0,
     damp_r: 0.0,
-    cutoff: 0.68,
-    reso: 0.32,
-    delay_mix: 0.36,
-    feedback: 0.48,
+    rev_idx: [0; 4],
+    rev_damp: [0.0; 4],
+    cutoff: 0.72,
+    reso: 0.30,
+    delay_mix: 0.34,
+    reverb_mix: 0.42,
     macro_energy: 0.50,
     macro_morph: 0.00,
 };
 
 static mut DELAY_L: [f32; DELAY_LEN] = [0.0; DELAY_LEN];
 static mut DELAY_R: [f32; DELAY_LEN] = [0.0; DELAY_LEN];
+static mut REV_0: [f32; REV_LEN_0] = [0.0; REV_LEN_0];
+static mut REV_1: [f32; REV_LEN_1] = [0.0; REV_LEN_1];
+static mut REV_2: [f32; REV_LEN_2] = [0.0; REV_LEN_2];
+static mut REV_3: [f32; REV_LEN_3] = [0.0; REV_LEN_3];
+
 static mut INPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
 static mut OUTPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
 
@@ -98,6 +112,8 @@ pub extern "C" fn lv_init(sample_rate: f32, _block_size: u32) {
         st.damp_l = 0.0;
         st.damp_r = 0.0;
         st.write_pos = 0;
+        st.rev_idx = [0; 4];
+        st.rev_damp = [0.0; 4];
     }
 }
 
@@ -110,7 +126,7 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
             0 => st.cutoff = v,
             1 => st.reso = v,
             2 => st.delay_mix = v,
-            3 => st.feedback = v,
+            3 => st.reverb_mix = v,
             4 => st.macro_energy = v,
             7 => st.macro_morph = v,
             _ => {}
@@ -136,25 +152,26 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
         let safe_bpm = bpm.clamp(40.0, 260.0);
         let beat_samples = st.sample_rate * 60.0 / safe_bpm;
 
-        // Ping-pong asymétrique synchronisé BPM : L = 3/16 (croche pointée), R = 1/2 temps (croche)
         let dly_l_samples = ((beat_samples * 0.75) as usize).clamp(64, DELAY_LEN - 2);
         let dly_r_samples = ((beat_samples * 0.50) as usize).clamp(64, DELAY_LEN - 2);
 
-        let q = (1.0 - st.reso * 0.86).clamp(0.14, 1.0);
-        let energy_lift = (st.macro_energy - 0.5) * 0.32;
+        let q = (1.0 - st.reso * 0.85).clamp(0.15, 1.0);
+        let energy_lift = (st.macro_energy - 0.5) * 0.30;
         let morph = st.macro_morph;
-        let wet = st.delay_mix;
-        let fb = (st.feedback * 0.82).clamp(0.0, 0.84);
+        let dly_wet = st.delay_mix;
+        let dly_fb = (0.35 + st.delay_mix * 0.45).clamp(0.20, 0.78);
+        let rev_wet = st.reverb_mix * 0.65;
+        let rev_fb = (0.45 + st.reverb_mix * 0.42).clamp(0.35, 0.87);
 
         for i in 0..n {
             let in_l = INPUT_BUF[i];
             let in_r = INPUT_BUF[DEFAULT_BLOCK_SIZE + i];
             let cv = INPUT_BUF[2 * DEFAULT_BLOCK_SIZE + i].clamp(0.0, 1.0);
 
-            let cut_norm = (st.cutoff + cv * 0.35 + energy_lift).clamp(0.05, 0.94);
+            let cut_norm = (st.cutoff + cv * 0.32 + energy_lift).clamp(0.06, 0.94);
             let f = (cut_norm * cut_norm * 0.85).clamp(0.008, 0.78);
 
-            // SVF Left
+            // 1. SVF Stéréo
             let hp_l = in_l - st.lp_l - q * st.bp_l;
             st.bp_l = (st.bp_l + f * hp_l).clamp(-2.5, 2.5);
             st.lp_l = (st.lp_l + f * st.bp_l).clamp(-2.5, 2.5);
@@ -166,7 +183,6 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                 st.bp_l * (1.0 - t) + hp_l * t
             };
 
-            // SVF Right
             let hp_r = in_r - st.lp_r - q * st.bp_r;
             st.bp_r = (st.bp_r + f * hp_r).clamp(-2.5, 2.5);
             st.lp_r = (st.lp_r + f * st.bp_r).clamp(-2.5, 2.5);
@@ -178,22 +194,62 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                 st.bp_r * (1.0 - t) + hp_r * t
             };
 
-            // Lecture Ping-Pong Delay
+            // 2. Delay Ping-Pong BPM
             let read_l = (st.write_pos.wrapping_sub(dly_l_samples)) & DELAY_MASK;
             let read_r = (st.write_pos.wrapping_sub(dly_r_samples)) & DELAY_MASK;
             let tap_l = DELAY_L[read_l];
             let tap_r = DELAY_R[read_r];
 
-            // Léger filtre passe-bas "tape" dans la boucle de feedback croisée L <-> R
             st.damp_l += (tap_r - st.damp_l) * 0.32;
             st.damp_r += (tap_l - st.damp_r) * 0.32;
 
-            DELAY_L[st.write_pos] = soft_clip(filt_l + st.damp_l * fb);
-            DELAY_R[st.write_pos] = soft_clip(filt_r + st.damp_r * fb);
+            DELAY_L[st.write_pos] = soft_clip(filt_l + st.damp_l * dly_fb);
+            DELAY_R[st.write_pos] = soft_clip(filt_r + st.damp_r * dly_fb);
             st.write_pos = (st.write_pos + 1) & DELAY_MASK;
 
-            OUTPUT_BUF[i] = soft_clip(filt_l + tap_l * wet);
-            OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = soft_clip(filt_r + tap_r * wet);
+            let post_dly_l = filt_l + tap_l * dly_wet;
+            let post_dly_r = filt_r + tap_r * dly_wet;
+
+            // 3. Reverb FDN 4 lignes (matrice de Hadamard 4x4 orthogonale)
+            let d0 = REV_0[st.rev_idx[0]];
+            let d1 = REV_1[st.rev_idx[1]];
+            let d2 = REV_2[st.rev_idx[2]];
+            let d3 = REV_3[st.rev_idx[3]];
+
+            // Damping passe-bas chaud sur chaque ligne
+            st.rev_damp[0] += (d0 - st.rev_damp[0]) * 0.42;
+            st.rev_damp[1] += (d1 - st.rev_damp[1]) * 0.40;
+            st.rev_damp[2] += (d2 - st.rev_damp[2]) * 0.38;
+            st.rev_damp[3] += (d3 - st.rev_damp[3]) * 0.36;
+
+            let a = st.rev_damp[0];
+            let b = st.rev_damp[1];
+            let c = st.rev_damp[2];
+            let d = st.rev_damp[3];
+
+            // Matrice Hadamard normalisée (facteur 0.5)
+            let fb0 = 0.5 * (a + b + c + d) * rev_fb;
+            let fb1 = 0.5 * (a - b + c - d) * rev_fb;
+            let fb2 = 0.5 * (a + b - c - d) * rev_fb;
+            let fb3 = 0.5 * (a - b - c + d) * rev_fb;
+
+            let rev_in_l = post_dly_l * 0.35;
+            let rev_in_r = post_dly_r * 0.35;
+            REV_0[st.rev_idx[0]] = soft_clip(fb0 + rev_in_l);
+            REV_1[st.rev_idx[1]] = soft_clip(fb1 + rev_in_r);
+            REV_2[st.rev_idx[2]] = soft_clip(fb2 + rev_in_l);
+            REV_3[st.rev_idx[3]] = soft_clip(fb3 - rev_in_r);
+
+            st.rev_idx[0] = (st.rev_idx[0] + 1) % REV_LEN_0;
+            st.rev_idx[1] = (st.rev_idx[1] + 1) % REV_LEN_1;
+            st.rev_idx[2] = (st.rev_idx[2] + 1) % REV_LEN_2;
+            st.rev_idx[3] = (st.rev_idx[3] + 1) % REV_LEN_3;
+
+            let rev_out_l = (d0 + d2) * 0.5;
+            let rev_out_r = (d1 + d3) * 0.5;
+
+            OUTPUT_BUF[i] = soft_clip(post_dly_l + rev_out_l * rev_wet);
+            OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = soft_clip(post_dly_r + rev_out_r * rev_wet);
         }
     }
 }
