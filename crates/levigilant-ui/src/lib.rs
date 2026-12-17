@@ -28,6 +28,9 @@ use eframe::egui;
 use egui::{Color32, Rect, RichText, Vec2};
 use levigilant_control::{
     ControlBank, ControlCommand, LiveSnapshot, NodeSnapshot, ParamSnapshot, SurfaceFeedback,
+    midi::{
+        MidiConnectionHandle, MidiEvent, auto_connect_midi, connect_midi_port, list_midi_inputs,
+    },
 };
 use levigilant_engine::{
     AudioCommand, HotReloadCoordinator, NodeId, PatchCable, RealtimeCore, ReloadEvent,
@@ -54,8 +57,9 @@ const DRONE_MODES: [&str; 4] = ["WARM SUB", "FIFTH", "SHIMMER", "DARK SUB"];
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum MainViewTab {
     Visuals,  // Scope + Spectrum 32 bandes
+    PlayPads, // Clavier / 16 Pads Maschine + MIDI (FM-1) + Rec Mélodie quantifié
     Drums,    // Step Sequencer 16/14 pas cliquable + Sélecteur de Moteurs
-    SoundLab, // Création, édition & sauvegarde de sons utilisateur (JSON)
+    SoundLab, // Création, édition, audition & sauvegarde de sons utilisateur (JSON)
     Presets,  // Navigateur de Presets (8 catégories x 3 sous-presets)
     Mixer,    // Vrai Mixer musical (Lead, Chords, Drums)
     Gates,    // Matrice de Gates + Courbe Loudness
@@ -124,6 +128,17 @@ pub struct LeVigilantApp {
     drone_enabled: bool,
     drone_level: f32,
     drone_mode: usize,
+    // MIDI USB / Virtual (FM-1 ready) + Clavier Live + Enregistrement mélodique quantifié
+    midi_rx: mpsc::Receiver<MidiEvent>,
+    midi_tx_clone: mpsc::Sender<MidiEvent>,
+    _midi_conn: Option<MidiConnectionHandle>,
+    midi_status: String,
+    midi_ports: Vec<String>,
+    rec_melody: bool,
+    scale_lock: bool,
+    play_octave: i8,
+    held_midi: Option<u8>,
+    user_melody_ui: [u8; 16],
     node_muted: [bool; 8],
     solo_node: Option<usize>,
     // Niveaux de mixage des 3 pistes sonores (N1 Lead/Bass, N2 Chords, N3 Drums)
@@ -184,6 +199,11 @@ impl LeVigilantApp {
         let mut lufs_history = VecDeque::with_capacity(LUFS_HISTORY);
         lufs_history.resize(LUFS_HISTORY, -48.0);
 
+        let (midi_tx, midi_rx) = mpsc::channel();
+        let (midi_conn, midi_status) = auto_connect_midi(midi_tx.clone());
+        let midi_ports = list_midi_inputs();
+        logs.push_back(format!("MIDI : {midi_status}"));
+
         Self {
             cmd_tx: init.cmd_tx,
             trash_rx: init.trash_rx,
@@ -227,6 +247,16 @@ impl LeVigilantApp {
             drone_enabled: false,
             drone_level: 0.42,
             drone_mode: 1,
+            midi_rx,
+            midi_tx_clone: midi_tx,
+            _midi_conn: midi_conn,
+            midi_status,
+            midi_ports,
+            rec_melody: false,
+            scale_lock: true,
+            play_octave: 0,
+            held_midi: None,
+            user_melody_ui: [0; 16],
             node_muted: [false; 8],
             solo_node: None,
             track_levels: [0.52, 0.55, 0.78], // N1 Lead, N2 Chords, N3 Drums
@@ -338,6 +368,92 @@ impl LeVigilantApp {
         });
         self.sync_drone();
         self.refresh_pattern_line();
+    }
+
+    fn scale_notes_12(&self) -> [u8; 12] {
+        let (root, intervals): (i32, [i32; 7]) = match self.style_mode {
+            2 => (40, [0, 2, 3, 5, 7, 8, 10]),     // E minor (Rock)
+            4 => (41, [0, 2, 4, 6, 7, 9, 11]),     // F Lydian (Dystopic Sci-Fi)
+            5 => (38, [0, 2, 3, 5, 7, 9, 10]),     // D Dorian (House)
+            1 | 6 => (36, [0, 1, 3, 5, 7, 8, 10]), // C Phrygian (Dark Techno / Metal)
+            _ => (36, [0, 2, 3, 5, 7, 8, 10]),     // C minor (DnB / Dub)
+        };
+        let shift = (self.play_octave as i32) * 12;
+        let mut out = [36u8; 12];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let deg = i % 7;
+            let oct = (i / 7) as i32 * 12;
+            *slot = (root + shift + intervals[deg] + oct).clamp(24, 96) as u8;
+        }
+        out
+    }
+
+    fn snap_midi_to_scale(&self, raw_midi: u8) -> u8 {
+        if !self.scale_lock {
+            return raw_midi.clamp(24, 96);
+        }
+        let scale = self.scale_notes_12();
+        let mut best = scale[0];
+        let mut best_dist = 128i32;
+        for &n in &scale {
+            let d = (n as i32 - raw_midi as i32).abs();
+            if d < best_dist {
+                best_dist = d;
+                best = n;
+            }
+        }
+        best
+    }
+
+    fn trigger_live_note(&mut self, midi: u8, record_if_armed: bool) {
+        let m = midi.clamp(24, 96);
+        self.held_midi = Some(m);
+        let norm = ((m as f32) - 24.0) / 72.0;
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 13,
+            value: norm.clamp(0.01, 1.0),
+        });
+        if record_if_armed && self.rec_melody {
+            let step_count = if self.meter_7_8 { 14 } else { 16 };
+            let step = (self.last_telem.step_16 as usize) % step_count;
+            self.user_melody_ui[step] = m;
+            let packed = (step * 128 + m as usize) as f32 / 2048.0;
+            self.dispatch_command(ControlCommand::SetNodeParam {
+                node: NodeId(0),
+                param: 14,
+                value: packed.clamp(0.001, 0.998),
+            });
+        }
+    }
+
+    fn release_live_note(&mut self, midi: Option<u8>) {
+        if midi.is_none() || self.held_midi == midi {
+            self.held_midi = None;
+            self.dispatch_command(ControlCommand::SetNodeParam {
+                node: NodeId(0),
+                param: 13,
+                value: 0.0,
+            });
+        }
+    }
+
+    fn clear_user_melody(&mut self) {
+        self.user_melody_ui = [0; 16];
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 14,
+            value: 1.0,
+        });
+        self.push_log("[MELODY] Cleared recorded melody (back to generative sequencer)");
+    }
+
+    fn midi_note_name(midi: u8) -> String {
+        const NAMES: [&str; 12] = [
+            "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+        ];
+        let oct = (midi as i32 / 12) - 1;
+        format!("{}{}", NAMES[(midi % 12) as usize], oct)
     }
 
     fn sync_drone(&mut self) {
@@ -928,6 +1044,45 @@ impl LeVigilantApp {
     fn poll_runtime(&mut self) {
         let _ = drain_trash(&mut self.trash_rx);
 
+        // Draine les événements MIDI USB / Virtuels (M-VAVE FM-1 / clavier externe)
+        let mut midi_events = Vec::new();
+        while let Ok(ev) = self.midi_rx.try_recv() {
+            midi_events.push(ev);
+        }
+        for ev in midi_events {
+            match ev {
+                MidiEvent::NoteOn { note, .. } => {
+                    let snapped = self.snap_midi_to_scale(note);
+                    self.trigger_live_note(snapped, true);
+                }
+                MidiEvent::NoteOff { note } => {
+                    let snapped = self.snap_midi_to_scale(note);
+                    self.release_live_note(Some(snapped));
+                }
+                MidiEvent::ControlChange { cc, value } => {
+                    let slot_opt = if (1..=8).contains(&cc) {
+                        Some((cc - 1) as usize)
+                    } else if (16..=23).contains(&cc) {
+                        Some((cc - 16) as usize)
+                    } else if (70..=77).contains(&cc) {
+                        Some((cc - 70) as usize)
+                    } else {
+                        None
+                    };
+                    if let Some(s_idx) = slot_opt {
+                        let cmd_opt = {
+                            let page = self.bank.current_mut();
+                            page.slots[s_idx].value = value.clamp(0.0, 1.0);
+                            page.slots[s_idx].command_for_value(value)
+                        };
+                        if let Some(cmd) = cmd_opt {
+                            self.dispatch_command(cmd);
+                        }
+                    }
+                }
+            }
+        }
+
         while let Ok(block) = self.telem_rx.pop() {
             for &s in &block.samples[..block.valid_len] {
                 if self.scope_buf.len() >= SCOPE_HISTORY {
@@ -1404,6 +1559,23 @@ impl eframe::App for LeVigilantApp {
                         }
                         if ui
                             .selectable_label(
+                                self.view_tab == MainViewTab::PlayPads,
+                                RichText::new("PLAY / PADS")
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(if self.view_tab == MainViewTab::PlayPads {
+                                        NEON_CYAN
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .clicked()
+                        {
+                            self.view_tab = MainViewTab::PlayPads;
+                        }
+                        if ui
+                            .selectable_label(
                                 self.view_tab == MainViewTab::Drums,
                                 RichText::new("DRUMS / SEQ")
                                     .monospace()
@@ -1515,6 +1687,242 @@ impl eframe::App for LeVigilantApp {
                             );
                             ui.add_space(8.0);
                             draw_spectrum_32(ui, left_w, &self.spec_bands, &self.spec_peaks);
+                        }
+                        MainViewTab::PlayPads => {
+                            // Support jeu au clavier PC (touches A Z E R T Y U I / Q S D F)
+                            let scale = self.scale_notes_12();
+                            let pc_keys = [
+                                egui::Key::A,
+                                egui::Key::Z,
+                                egui::Key::E,
+                                egui::Key::R,
+                                egui::Key::T,
+                                egui::Key::Y,
+                                egui::Key::U,
+                                egui::Key::I,
+                                egui::Key::Q,
+                                egui::Key::S,
+                                egui::Key::D,
+                                egui::Key::F,
+                            ];
+                            let mut pc_pressed: Option<u8> = None;
+                            let mut pc_released: Option<u8> = None;
+                            if !ctx.wants_keyboard_input() {
+                                ctx.input(|i| {
+                                    for (idx, &k) in pc_keys.iter().enumerate() {
+                                        if i.key_pressed(k) {
+                                            pc_pressed = Some(scale[idx]);
+                                        } else if i.key_released(k) {
+                                            pc_released = Some(scale[idx]);
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(m) = pc_pressed {
+                                self.trigger_live_note(m, true);
+                            } else if let Some(m) = pc_released {
+                                self.release_live_note(Some(m));
+                            }
+
+                            let mut connect_idx: Option<usize> = None;
+                            let mut do_rescan = false;
+                            let mut do_clear_mel = false;
+                            let mut pad_down: Option<u8> = None;
+                            let mut pad_up = false;
+
+                            egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(10, 15, 21))
+                                .show(ui, |ui| {
+                                    ui.set_min_height(276.0);
+                                    // Barre MIDI (FM-1) + REC OVERDUB + SCALE LOCK + OCTAVE
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("MIDI")
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(NEON_CYAN),
+                                        );
+                                        egui::ComboBox::from_id_salt("midi_port_cb")
+                                            .width(136.0)
+                                            .selected_text(
+                                                RichText::new(&self.midi_status)
+                                                    .monospace()
+                                                    .size(9.5),
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                for (idx, name) in
+                                                    self.midi_ports.iter().enumerate()
+                                                {
+                                                    if ui.selectable_label(false, name).clicked() {
+                                                        connect_idx = Some(idx);
+                                                    }
+                                                }
+                                            });
+                                        if ui.small_button("↻").on_hover_text("Rescan MIDI / FM-1").clicked() {
+                                            do_rescan = true;
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                self.rec_melody,
+                                                RichText::new(if self.rec_melody {
+                                                    "⏺ REC ON"
+                                                } else {
+                                                    "⏺ REC"
+                                                })
+                                                .monospace()
+                                                .strong()
+                                                .size(10.0)
+                                                .color(if self.rec_melody {
+                                                    ALERT_RED
+                                                } else {
+                                                    TEXT_MUTED
+                                                }),
+                                            )
+                                            .on_hover_text("Enregistrer tes notes en rythme sur la boucle 16 pas")
+                                            .clicked()
+                                        {
+                                            self.rec_melody = !self.rec_melody;
+                                        }
+                                        if ui.small_button("CLR").on_hover_text("Effacer la mélodie enregistrée").clicked() {
+                                            do_clear_mel = true;
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                self.scale_lock,
+                                                RichText::new("SCALE LOCK")
+                                                    .monospace()
+                                                    .size(9.5)
+                                                    .color(if self.scale_lock {
+                                                        NEON_MINT
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    }),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.scale_lock = !self.scale_lock;
+                                        }
+                                        if ui.small_button("OCT-").clicked() {
+                                            self.play_octave = (self.play_octave - 1).max(-1);
+                                        }
+                                        if ui.small_button("OCT+").clicked() {
+                                            self.play_octave = (self.play_octave + 1).min(2);
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+                                    // Grille 4x3 = 12 Pads Mélodiques (façon Maschine) + touches clavier PC
+                                    let pad_w = ((left_w - 42.0) / 4.0).clamp(58.0, 120.0);
+                                    let key_hints = ["A", "Z", "E", "R", "T", "Y", "U", "I", "Q", "S", "D", "F"];
+                                    egui::Grid::new("maschine_pads_grid")
+                                        .num_columns(4)
+                                        .spacing([6.0, 6.0])
+                                        .show(ui, |ui| {
+                                            for idx in 0..12 {
+                                                let midi = scale[idx];
+                                                let is_held = self.held_midi == Some(midi);
+                                                let is_root = idx == 0 || idx == 7;
+                                                let fill = if is_held {
+                                                    NEON_CYAN
+                                                } else if is_root {
+                                                    Color32::from_rgb(24, 48, 60)
+                                                } else {
+                                                    Color32::from_rgb(16, 24, 34)
+                                                };
+                                                let label = format!(
+                                                    "{}\n[{}]",
+                                                    Self::midi_note_name(midi),
+                                                    key_hints[idx]
+                                                );
+                                                let resp = ui.add(
+                                                    egui::Button::new(
+                                                        RichText::new(label)
+                                                            .monospace()
+                                                            .strong()
+                                                            .size(10.5)
+                                                            .color(if is_held {
+                                                                Color32::BLACK
+                                                            } else if is_root {
+                                                                NEON_MINT
+                                                            } else {
+                                                                Color32::WHITE
+                                                            }),
+                                                    )
+                                                    .fill(fill)
+                                                    .min_size(Vec2::new(pad_w, 46.0)),
+                                                );
+                                                if resp.is_pointer_button_down_on() {
+                                                    pad_down = Some(midi);
+                                                } else if resp.clicked_elsewhere()
+                                                    || (is_held && !ui.input(|i| i.pointer.any_down()) && pc_pressed.is_none())
+                                                {
+                                                    pad_up = true;
+                                                }
+                                                if idx % 4 == 3 {
+                                                    ui.end_row();
+                                                }
+                                            }
+                                        });
+
+                                    ui.add_space(8.0);
+                                    // Aperçu des 16 pas de la mélodie enregistrée
+                                    let step_count = if self.meter_7_8 { 14 } else { 16 };
+                                    let cur_s = (self.last_telem.step_16 as usize) % step_count;
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("REC")
+                                                .monospace()
+                                                .size(9.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        for s in 0..step_count {
+                                            let m = self.user_melody_ui[s];
+                                            let txt = if m >= 24 {
+                                                Self::midi_note_name(m)
+                                            } else {
+                                                "·".to_string()
+                                            };
+                                            let col = if s == cur_s {
+                                                AMBER_GOLD
+                                            } else if m >= 24 {
+                                                NEON_MINT
+                                            } else {
+                                                TEXT_MUTED
+                                            };
+                                            ui.label(
+                                                RichText::new(format!("{txt:<3}"))
+                                                    .monospace()
+                                                    .size(9.0)
+                                                    .color(col),
+                                            );
+                                        }
+                                    });
+                                });
+
+                            if let Some(m) = pad_down {
+                                if self.held_midi != Some(m) {
+                                    self.trigger_live_note(m, true);
+                                }
+                            } else if pad_up && self.held_midi.is_some() {
+                                self.release_live_note(None);
+                            }
+                            if do_clear_mel {
+                                self.clear_user_melody();
+                            }
+                            if do_rescan {
+                                self.midi_ports = list_midi_inputs();
+                                self.push_log(format!("[MIDI] Found {} port(s)", self.midi_ports.len()));
+                            }
+                            if let Some(idx) = connect_idx {
+                                match connect_midi_port(idx, self.midi_tx_clone.clone()) {
+                                    Ok(handle) => {
+                                        self.midi_status = handle.port_name.clone();
+                                        self._midi_conn = Some(handle);
+                                        self.push_log(format!("[MIDI] Connected: {}", self.midi_status));
+                                    }
+                                    Err(e) => self.push_log(format!("[MIDI ERR] {e}")),
+                                }
+                            }
                         }
                         MainViewTab::Drums => {
                             let mut changed = false;
@@ -1833,6 +2241,69 @@ impl eframe::App for LeVigilantApp {
                                                 }
                                             });
                                     });
+
+                                    // Barre d'Audition instantanée Sound Lab (Solo + 6 notes + Test Riff)
+                                    let lab_scale = self.scale_notes_12();
+                                    let is_solo_lead = self.solo_node == Some(1);
+                                    let mut lab_solo_toggle = false;
+                                    let mut lab_note_down: Option<u8> = None;
+                                    let mut lab_test_riff = false;
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .selectable_label(
+                                                is_solo_lead,
+                                                RichText::new("🔊 SOLO LEAD")
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(9.5)
+                                                    .color(if is_solo_lead {
+                                                        AMBER_GOLD
+                                                    } else {
+                                                        NEON_CYAN
+                                                    }),
+                                            )
+                                            .on_hover_text("Isoler le son Lead/Bass pendant que tu le sculptes")
+                                            .clicked()
+                                        {
+                                            lab_solo_toggle = true;
+                                        }
+                                        for &m in lab_scale.iter().take(6) {
+                                            let resp = ui.small_button(
+                                                RichText::new(Self::midi_note_name(m))
+                                                    .monospace()
+                                                    .size(9.5),
+                                            );
+                                            if resp.is_pointer_button_down_on() {
+                                                lab_note_down = Some(m);
+                                            }
+                                        }
+                                        if ui
+                                            .small_button(
+                                                RichText::new("🎲 TEST")
+                                                    .monospace()
+                                                    .color(NEON_MAGENTA),
+                                            )
+                                            .on_hover_text("Lancer un nouveau riff pour auditionner le son")
+                                            .clicked()
+                                        {
+                                            lab_test_riff = true;
+                                        }
+                                    });
+                                    if lab_solo_toggle {
+                                        self.toggle_solo(1);
+                                    }
+                                    if let Some(m) = lab_note_down {
+                                        if self.held_midi != Some(m) {
+                                            self.trigger_live_note(m, false);
+                                        }
+                                    } else if self.held_midi.is_some()
+                                        && !ui.input(|i| i.pointer.any_down())
+                                    {
+                                        self.release_live_note(None);
+                                    }
+                                    if lab_test_riff {
+                                        self.roll_new_seed();
+                                    }
 
                                     ui.add_space(6.0);
                                     // Sliders rapides de Sound Design (Lead + FX)

@@ -1,9 +1,11 @@
 #![no_std]
 #![allow(static_mut_refs)]
 
-//! Module WASM `clock-logic` (ABI v2) : "007 / TOP GUN SEQ"
-//! Progression harmonique stricte (verrouillée avec chord-pad) : Em -> C -> Am -> B (Mi mineur harmonique)
-//! Uniquement des notes d'accords (fondamentale, quinte, tierce, octave) — zéro fausse note.
+//! Module WASM `clock-logic` (ABI v2) :
+//! - Séquenceur 16 pas (4/4) ou 14 pas (7/8) éditable pour KICK / SNARE / HATS (params 8, 9, 10, 12).
+//! - 7 Styles harmoniques & rythmiques (param 11).
+//! - Générateur de riffs musicaux déterministe (param 3 = SEED).
+//! - Jeu en direct clavier PC / MIDI / FM-1 (param 13 = LIVE MIDI) + Enregistrement mélodique quantifié sur 16 pas (param 14).
 
 use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE, IO_BUFFER_FLOATS};
 
@@ -15,53 +17,138 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 
 struct ClockState {
     sample_rate: f32,
-    drive: f32,
     groove: f32,
+    swing: f32,
     octave: f32,
-    variation: f32,
+    seed: f32,
     energy: f32,
     density: f32,
+    kick_mask: u16,
+    snare_mask: u16,
+    hat_mask: u16,
+    style: usize,
+    loop_len: usize,
+    /// Note jouée en direct (0 = aucune, sinon MIDI 24..=96)
+    live_midi: u8,
+    /// Mélodie utilisateur quantifiée sur 16 pas (0 = pas vide, sinon MIDI 24..=96)
+    user_melody: [u8; 16],
+    has_user_melody: bool,
 }
 
 static mut STATE: ClockState = ClockState {
     sample_rate: 48_000.0,
-    drive: 0.72,
-    groove: 0.55,
+    groove: 0.65,
+    swing: 0.15,
     octave: 0.50,
-    variation: 0.30,
-    energy: 0.85,
-    density: 0.75,
+    seed: 0.50,
+    energy: 0.78,
+    density: 0.72,
+    kick_mask: (1 << 0) | (1 << 10),
+    snare_mask: (1 << 4) | (1 << 12),
+    hat_mask: 0xFFFF,
+    style: 0,
+    loop_len: 16,
+    live_midi: 0,
+    user_melody: [0; 16],
+    has_user_melody: false,
 };
 
 static mut INPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
 static mut OUTPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
 
-// 4 mesures x 16 pas en Hz — 100% notes d'accords Em -> C -> Am -> B
-const RIFF_HZ: [[f32; 16]; 4] = [
-    // Bar 0: Em (E2=82.41, G2=98.00, B2=123.47, E3=164.81) — chug Top Gun + accent 007
+#[inline(always)]
+fn midi_to_hz(midi: u8) -> f32 {
+    let diff = (midi as i32) - 69;
+    let oct = diff.div_euclid(12);
+    let semi = diff.rem_euclid(12) as usize;
+    const SEMI_RATIOS: [f32; 12] = [
+        1.0,
+        1.059_463_1,
+        1.122_462,
+        1.189_207_1,
+        1.259_921,
+        1.334_839_8,
+        1.414_213_5,
+        1.498_307_1,
+        1.587_401,
+        1.681_792_8,
+        1.781_797_4,
+        1.887_748_6,
+    ];
+    let mut f = 440.0 * SEMI_RATIOS[semi];
+    if oct > 0 {
+        for _ in 0..oct {
+            f *= 2.0;
+        }
+    } else if oct < 0 {
+        for _ in 0..(-oct) {
+            f *= 0.5;
+        }
+    }
+    f
+}
+
+const STYLE_NOTES: [[[f32; 4]; 4]; 7] = [
+    // 0: DnB Liquid (Cm9 -> Fm9 -> Abmaj7 -> Gm7)
     [
-        82.41, 82.41, 82.41, 82.41, 123.47, 82.41, 98.00, 82.41, 82.41, 82.41, 164.81, 82.41,
-        123.47, 82.41, 98.00, 82.41,
+        [32.70, 38.89, 49.00, 58.27],
+        [43.65, 51.91, 65.41, 49.00],
+        [51.91, 58.27, 65.41, 49.00],
+        [49.00, 58.27, 43.65, 38.89],
     ],
-    // Bar 1: C (C2=65.41, E2=82.41, G2=98.00, C3=130.81)
+    // 1: Dark Techno (C Phrygien)
     [
-        65.41, 65.41, 65.41, 65.41, 98.00, 65.41, 82.41, 65.41, 65.41, 65.41, 130.81, 65.41, 98.00,
-        65.41, 82.41, 65.41,
+        [65.41, 69.30, 65.41, 98.00],
+        [65.41, 69.30, 77.78, 69.30],
+        [65.41, 98.00, 103.83, 98.00],
+        [69.30, 65.41, 58.27, 65.41],
     ],
-    // Bar 2: Am (A1=55.00, E2=82.41, A2=110.00, C3=130.81)
+    // 2: Rock / Post-Punk (Em -> C -> G -> D)
     [
-        55.00, 55.00, 110.00, 55.00, 82.41, 55.00, 110.00, 55.00, 55.00, 55.00, 130.81, 55.00,
-        110.00, 55.00, 82.41, 55.00,
+        [82.41, 82.41, 98.00, 123.47],
+        [65.41, 65.41, 98.00, 130.81],
+        [98.00, 98.00, 123.47, 146.83],
+        [73.42, 73.42, 110.00, 146.83],
     ],
-    // Bar 3: B (B1=61.74, D#2=77.78, F#2=92.50, B2=123.47) — tension dominante 007 -> retour sur Em
+    // 3: Dub / Bass (Cm -> Bb -> Ab -> G)
     [
-        61.74, 61.74, 61.74, 61.74, 92.50, 61.74, 77.78, 61.74, 61.74, 61.74, 123.47, 61.74, 92.50,
-        92.50, 77.78, 77.78,
+        [65.41, 77.78, 98.00, 65.41],
+        [58.27, 73.42, 87.31, 58.27],
+        [51.91, 65.41, 77.78, 51.91],
+        [49.00, 58.27, 73.42, 65.41],
+    ],
+    // 4: Dystopic Sci-Fi (F Lydien)
+    [
+        [43.65, 65.41, 87.31, 98.00],
+        [49.00, 73.42, 98.00, 110.00],
+        [55.00, 82.41, 110.00, 123.47],
+        [43.65, 65.41, 82.41, 65.41],
+    ],
+    // 5: House / Acid (Dm9 -> Gm7 -> Bbmaj7 -> A7)
+    [
+        [73.42, 87.31, 110.00, 130.81],
+        [98.00, 116.54, 146.83, 130.81],
+        [58.27, 87.31, 116.54, 110.00],
+        [55.00, 82.41, 110.00, 98.00],
+    ],
+    // 6: Metal Drop-C
+    [
+        [65.41, 65.41, 69.30, 65.41],
+        [65.41, 77.78, 69.30, 65.41],
+        [58.27, 58.27, 65.41, 69.30],
+        [61.74, 65.41, 51.91, 65.41],
     ],
 ];
 
-// Pattern rythmique propre en croches/doubles-croches (0 = silence, 1 = note courte, 2 = accent)
-const GATE_GRID: [u8; 16] = [2, 0, 1, 0, 2, 0, 1, 1, 2, 0, 2, 0, 2, 0, 1, 1];
+const MELODY_GRID: [[u8; 16]; 7] = [
+    [1, 0, 0, 1, 0, 0, 2, 0, 1, 0, 3, 0, 0, 2, 0, 4],
+    [1, 0, 1, 2, 0, 1, 0, 3, 1, 0, 2, 0, 1, 4, 0, 2],
+    [1, 0, 1, 0, 2, 0, 3, 1, 1, 0, 1, 0, 4, 0, 3, 2],
+    [1, 0, 0, 2, 0, 0, 1, 0, 0, 0, 3, 0, 0, 4, 0, 0],
+    [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0],
+    [1, 0, 2, 1, 0, 3, 0, 2, 1, 0, 4, 0, 2, 0, 3, 4],
+    [1, 1, 1, 0, 2, 0, 1, 1, 0, 3, 1, 1, 0, 4, 2, 0],
+];
 
 #[unsafe(no_mangle)]
 pub extern "C" fn lv_abi_version() -> u32 {
@@ -86,12 +173,36 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
     unsafe {
         let st = &mut *core::ptr::addr_of_mut!(STATE);
         match index {
-            0 => st.drive = v,
-            1 => st.groove = v,
+            0 => st.groove = v,
+            1 => st.swing = v,
             2 => st.octave = v,
-            3 => st.variation = v,
+            3 => st.seed = v,
             4 => st.energy = v,
             5 => st.density = v,
+            8 => st.kick_mask = (v * 65535.0 + 0.5) as u16,
+            9 => st.snare_mask = (v * 65535.0 + 0.5) as u16,
+            10 => st.hat_mask = (v * 65535.0 + 0.5) as u16,
+            11 => st.style = ((v * 6.0 + 0.5) as usize).min(6),
+            12 => st.loop_len = if v > 0.5 { 14 } else { 16 },
+            13 => {
+                if v < 0.005 {
+                    st.live_midi = 0;
+                } else {
+                    st.live_midi = (24.0 + v * 72.0 + 0.5) as u8;
+                }
+            }
+            14 => {
+                if v >= 0.999 {
+                    st.user_melody = [0; 16];
+                    st.has_user_melody = false;
+                } else if v > 0.0005 {
+                    let packed = (v * 2048.0 + 0.5) as usize;
+                    let step = (packed / 128).min(15);
+                    let midi = (packed % 128) as u8;
+                    st.user_melody[step] = midi;
+                    st.has_user_melody = st.user_melody.iter().any(|&m| m >= 24);
+                }
+            }
             _ => {}
         }
     }
@@ -115,55 +226,157 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
         let sr = st.sample_rate as f64;
         let safe_bpm = bpm.clamp(40.0, 240.0) as f64;
         let samples_per_step = (sr * 60.0 / safe_bpm) / 4.0;
-
-        // Verrouillé en Mi mineur (seul un décalage d'octave propre est autorisé)
-        let oct_mul = if st.octave > 0.80 { 2.0f32 } else { 1.0f32 };
+        let oct_mul = if st.octave > 0.65 {
+            2.0f32
+        } else if st.octave < 0.2 {
+            0.5f32
+        } else {
+            1.0f32
+        };
+        let seed_int = ((st.seed * 997.0) as u32).wrapping_mul(2_654_435_761);
+        let use_seed_riff = (st.seed - 0.50).abs() > 0.015;
+        let style = st.style;
 
         for i in 0..n {
             let pos = (sample_pos + i as u64) as f64;
             let step_f = pos / samples_per_step;
             let total_steps = step_f as u64;
             let phase_in_step = (step_f - total_steps as f64) as f32;
-            let s16 = (total_steps % 16) as usize;
-            let bar = ((total_steps / 16) % 4) as usize;
+            let loop_len = st.loop_len.clamp(8, 16) as u64;
+            let s16 = (total_steps % loop_len) as usize;
+            let bar = ((total_steps / loop_len) % 4) as usize;
 
-            let pitch_hz = RIFF_HZ[bar][s16] * oct_mul;
+            let step_hash = seed_int
+                ^ ((s16 as u32).wrapping_mul(0x9E37_79B9))
+                ^ ((bar as u32).wrapping_mul(0x85EB_CA6B));
+            let h = step_hash ^ (step_hash >> 16);
 
-            // Mode 16e continu si DRIVE > 0.65, sinon pattern croches/syncopes ultra-propre
-            let g = if st.drive > 0.65 && (s16 & 1) == 1 {
-                1
+            let grid_val = if use_seed_riff {
+                let dt = if s16 == 0 {
+                    255
+                } else if (s16 & 3) == 0 {
+                    185
+                } else {
+                    (80.0 + st.density * 115.0) as u32
+                };
+                if (h & 0xFF) < dt {
+                    ((h >> 8) as u8 & 3) + 1
+                } else {
+                    0
+                }
             } else {
-                GATE_GRID[s16]
-            };
-            let gate_len = if g == 2 {
-                0.72
-            } else {
-                0.45 + st.groove * 0.20
-            };
-            let lead_gate = if st.energy < 0.06 {
-                0.0
-            } else if g != 0 && phase_in_step < gate_len {
-                1.0
-            } else {
-                0.0
+                MELODY_GRID[style][s16]
             };
 
-            // Batterie Combat Top Gun 80s : Kick solide 1 & 3 (+ syncope 10), Snare 2 & 4, Tom fill fin bar 3
-            let is_crash = bar == 0 && s16 == 0;
-            let is_tom = bar == 3 && (s16 >= 13);
-            let is_kick = matches!(s16, 0 | 8 | 10) || (st.drive > 0.60 && s16 == 6);
-            let is_snare = s16 == 4 || s16 == 12;
-            let is_hat = (s16 & 1) == 0 || st.density > 0.45;
+            let mut note_slot = 0usize;
+            let mut is_trig = false;
+            let mut oct_jump = 1.0f32;
+            for k in (0..=s16).rev() {
+                let kh = seed_int
+                    ^ ((k as u32).wrapping_mul(0x9E37_79B9))
+                    ^ ((bar as u32).wrapping_mul(0x85EB_CA6B));
+                let kh = kh ^ (kh >> 16);
+                let gv = if use_seed_riff {
+                    let dt = if k == 0 {
+                        255
+                    } else if (k & 3) == 0 {
+                        185
+                    } else {
+                        (80.0 + st.density * 115.0) as u32
+                    };
+                    if (kh & 0xFF) < dt {
+                        ((kh >> 8) as u8 & 3) + 1
+                    } else {
+                        0
+                    }
+                } else {
+                    MELODY_GRID[style][k]
+                };
+                if gv != 0 {
+                    note_slot = (gv as usize - 1) & 3;
+                    if use_seed_riff && ((kh >> 12) & 7) == 0 && style != 0 {
+                        oct_jump = 2.0;
+                    }
+                    if k == s16 {
+                        is_trig = true;
+                    }
+                    break;
+                }
+            }
+            let seq_pitch_hz = STYLE_NOTES[style][bar][note_slot] * oct_mul * oct_jump;
+
+            // Priorité : 1) Note live (Clavier PC / MIDI / FM-1 / Sound Lab)
+            //            2) Mélodie utilisateur quantifiée sur la boucle 16 pas
+            //            3) Séquenceur génératif interne
+            let (pitch_hz, lead_gate) = if st.live_midi >= 24 {
+                (midi_to_hz(st.live_midi), 1.0)
+            } else if st.has_user_melody {
+                let mut u_midi = 0u8;
+                let mut u_trig = false;
+                for k in (0..=s16).rev() {
+                    if st.user_melody[k] >= 24 {
+                        u_midi = st.user_melody[k];
+                        if k == s16 {
+                            u_trig = true;
+                        }
+                        break;
+                    }
+                }
+                if u_midi >= 24 {
+                    let g = if u_trig && phase_in_step < (0.65 + st.groove * 0.30) {
+                        1.0
+                    } else if style == 0 || style == 4 {
+                        if u_trig && phase_in_step < 0.06 {
+                            0.0
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    (midi_to_hz(u_midi), g)
+                } else {
+                    (seq_pitch_hz, 0.0)
+                }
+            } else {
+                let g = if st.energy < 0.08 {
+                    0.0
+                } else if style == 0 || style == 4 {
+                    if is_trig && phase_in_step < 0.08 {
+                        0.0
+                    } else {
+                        1.0
+                    }
+                } else if grid_val != 0 && phase_in_step < (0.55 + st.groove * 0.35) {
+                    1.0
+                } else {
+                    0.0
+                };
+                (seq_pitch_hz, g)
+            };
+
+            let bit = 1u16 << s16;
+            let is_kick = (st.kick_mask & bit) != 0;
+            let is_snare = (st.snare_mask & bit) != 0;
+            let is_hat = (st.hat_mask & bit) != 0;
+
+            let is_rock_crash = (style == 2 || style == 6) && bar == 0 && s16 == 0;
+            let is_rock_tom = (style == 2 || style == 6)
+                && bar == 3
+                && (s16 == 12 || s16 == 13 || s16 == 14 || s16 == 15);
+            let is_ghost = style == 0 && (s16 == 7 || s16 == 9 || s16 == 15) && st.density > 0.45;
 
             let perc_bus = if phase_in_step < 0.22 {
-                if is_crash {
+                if is_rock_crash {
                     1.15
-                } else if is_tom {
+                } else if is_rock_tom {
                     0.52
                 } else if is_kick {
                     1.00
                 } else if is_snare {
                     0.80
+                } else if is_ghost {
+                    0.65
                 } else if is_hat {
                     0.40
                 } else {
@@ -175,12 +388,11 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
 
             OUTPUT_BUF[i] = lead_gate;
             OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = pitch_hz;
-            OUTPUT_BUF[2 * DEFAULT_BLOCK_SIZE + i] =
-                if (is_kick || is_crash) && phase_in_step < 0.22 {
-                    1.0
-                } else {
-                    0.0
-                };
+            OUTPUT_BUF[2 * DEFAULT_BLOCK_SIZE + i] = if is_kick && phase_in_step < 0.22 {
+                1.0
+            } else {
+                0.0
+            };
             OUTPUT_BUF[3 * DEFAULT_BLOCK_SIZE + i] = perc_bus;
         }
     }

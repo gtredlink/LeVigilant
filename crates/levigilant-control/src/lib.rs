@@ -5,6 +5,7 @@
 //! - `ControlSurface` : trait à implémenter pour MIDI CC ou un futur firmware FM-1 sans toucher au moteur.
 
 pub mod mcp_server;
+pub mod midi;
 
 use levigilant_engine::{NodeId, PatchCable};
 use levigilant_kernel::{KernelState, SemanticAction};
