@@ -54,6 +54,17 @@ const LUFS_HISTORY: usize = 140;
 
 const HUMAN_NAMES: [&str; 5] = ["SEQUENCER", "LEAD / BASS", "CHORDS", "DRUMS", "FX SPACE"];
 const DRONE_MODES: [&str; 4] = ["WARM SUB", "FIFTH", "SHIMMER", "DARK SUB"];
+const ARP_MODES: [&str; 9] = [
+    "ARP OFF",
+    "UP",
+    "DOWN",
+    "UP-DOWN",
+    "CONVERGE",
+    "DIVERGE",
+    "OCT JUMP",
+    "EUCLIDEAN",
+    "RND WALK",
+];
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum MainViewTab {
@@ -115,6 +126,7 @@ pub struct LeVigilantApp {
     lead_engine: usize,
     drum_kit: usize,
     style_mode: usize,
+    arp_mode: usize,
     pattern_line: String,
     // Mutation % par piste + Lock + Scènes A-H + Undo + Sound Lab persistant
     mutate_amount: f32,
@@ -239,6 +251,7 @@ impl LeVigilantApp {
             lead_engine: 1,
             drum_kit: 1,
             style_mode: 0,
+            arp_mode: 0,
             pattern_line: "k: x.........x..... | s: ....x.......x... | h: xxxxxxxxxxxxxxxx"
                 .to_string(),
             mutate_amount: 0.35,
@@ -363,6 +376,11 @@ impl LeVigilantApp {
             node: NodeId(0),
             param: 12,
             value: if self.meter_7_8 { 1.0 } else { 0.0 },
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 15,
+            value: self.arp_mode as f32 / 8.0,
         });
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(1),
@@ -922,6 +940,7 @@ impl LeVigilantApp {
             drone_enabled: self.drone_enabled,
             drone_level: self.drone_level,
             drone_mode: self.drone_mode,
+            arp_mode: self.arp_mode,
         }
     }
 
@@ -936,6 +955,7 @@ impl LeVigilantApp {
         self.drone_enabled = snap.drone_enabled;
         self.drone_level = snap.drone_level;
         self.drone_mode = snap.drone_mode.min(DRONE_MODES.len() - 1);
+        self.arp_mode = snap.arp_mode.min(ARP_MODES.len() - 1);
         self.sync_sequencer_and_engines();
 
         self.dispatch_command(ControlCommand::SetBpm(snap.bpm));
@@ -2183,6 +2203,33 @@ impl eframe::App for LeVigilantApp {
                                             self.meter_7_8 = !self.meter_7_8;
                                             changed = true;
                                         }
+
+                                        egui::ComboBox::from_id_salt("arp_mode_cb")
+                                            .width(96.0)
+                                            .selected_text(
+                                                RichText::new(ARP_MODES[self.arp_mode])
+                                                    .monospace()
+                                                    .size(9.5)
+                                                    .color(if self.arp_mode > 0 {
+                                                        NEON_MINT
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    }),
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                for (idx, name) in ARP_MODES.iter().enumerate() {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.arp_mode,
+                                                            idx,
+                                                            *name,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
                                     });
 
                                     ui.add_space(10.0);

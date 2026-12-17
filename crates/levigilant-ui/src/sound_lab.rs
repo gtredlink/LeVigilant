@@ -32,6 +32,9 @@ pub struct SceneSnapshot {
     pub drone_level: f32,
     #[serde(default)]
     pub drone_mode: usize,
+    /// Arpeggiator algorithm (0=OFF, 1..=8)
+    #[serde(default)]
+    pub arp_mode: usize,
 }
 
 fn default_drone_level() -> f32 {

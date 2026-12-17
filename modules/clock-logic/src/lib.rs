@@ -33,6 +33,8 @@ struct ClockState {
     /// Mélodie utilisateur quantifiée sur 16 pas (0 = pas vide, sinon MIDI 24..=96)
     user_melody: [u8; 16],
     has_user_melody: bool,
+    /// Arpégiateur multi-algorithmes : 0=OFF, 1=UP, 2=DOWN, 3=UP-DOWN, 4=CONVERGE, 5=DIVERGE, 6=OCTAVE, 7=EUCLIDEAN, 8=RANDOM WALK
+    arp_mode: usize,
 }
 
 static mut STATE: ClockState = ClockState {
@@ -51,6 +53,7 @@ static mut STATE: ClockState = ClockState {
     live_midi: 0,
     user_melody: [0; 16],
     has_user_melody: false,
+    arp_mode: 0,
 };
 
 static mut INPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
@@ -203,6 +206,7 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
                     st.has_user_melody = st.user_melody.iter().any(|&m| m >= 24);
                 }
             }
+            15 => st.arp_mode = ((v * 8.0 + 0.5) as usize).min(8),
             _ => {}
         }
     }
@@ -306,10 +310,68 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             let seq_pitch_hz = STYLE_NOTES[style][bar][note_slot] * oct_mul * oct_jump;
 
             // Priorité : 1) Note live (Clavier PC / MIDI / FM-1 / Sound Lab)
-            //            2) Mélodie utilisateur quantifiée sur la boucle 16 pas
-            //            3) Séquenceur génératif interne
+            //            2) Arpégiateur 8 algorithmes (si arp_mode > 0)
+            //            3) Mélodie utilisateur quantifiée sur la boucle 16 pas
+            //            4) Séquenceur génératif interne
             let (pitch_hz, lead_gate) = if st.live_midi >= 24 {
                 (midi_to_hz(st.live_midi), 1.0)
+            } else if st.arp_mode > 0 {
+                // Gamme d'accord étendue sur 8 degrés (4 notes x 2 octaves)
+                let chord = STYLE_NOTES[style][bar];
+                let arp_pool: [f32; 8] = [
+                    chord[0],
+                    chord[1],
+                    chord[2],
+                    chord[3],
+                    chord[0] * 2.0,
+                    chord[1] * 2.0,
+                    chord[2] * 2.0,
+                    chord[3] * 2.0,
+                ];
+                let (idx, gate_on) = match st.arp_mode {
+                    // 1: UP
+                    1 => (s16 % 8, true),
+                    // 2: DOWN
+                    2 => (7 - (s16 % 8), true),
+                    // 3: UP-DOWN (14-step ping-pong)
+                    3 => {
+                        let p = s16 % 14;
+                        let i = if p < 8 { p } else { 14 - p };
+                        (i.min(7), true)
+                    }
+                    // 4: CONVERGE (bords -> centre)
+                    4 => {
+                        const CONV: [usize; 8] = [0, 7, 1, 6, 2, 5, 3, 4];
+                        (CONV[s16 % 8], true)
+                    }
+                    // 5: DIVERGE (centre -> bords)
+                    5 => {
+                        const DIV: [usize; 8] = [3, 4, 2, 5, 1, 6, 0, 7];
+                        (DIV[s16 % 8], true)
+                    }
+                    // 6: OCTAVE JUMP (alterne basse et octave sup)
+                    6 => {
+                        let base = (s16 / 2) % 4;
+                        let hi = if (s16 & 1) == 1 { 4 } else { 0 };
+                        (base + hi, true)
+                    }
+                    // 7: EUCLIDEAN E(11,16)
+                    7 => {
+                        let hit = ((s16 * 11) % 16) < 11;
+                        ((s16 * 3) % 8, hit)
+                    }
+                    // 8: RANDOM WALK musical déterministe
+                    _ => {
+                        let rw = (h as usize + s16 * 5) % 8;
+                        (rw, (h & 7) != 0)
+                    }
+                };
+                let g = if gate_on && phase_in_step < (0.45 + st.groove * 0.40) {
+                    1.0
+                } else {
+                    0.0
+                };
+                (arp_pool[idx] * oct_mul, g)
             } else if st.has_user_melody {
                 let mut u_midi = 0u8;
                 let mut u_trig = false;
