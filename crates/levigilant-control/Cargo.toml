@@ -1,0 +1,10 @@
+[package]
+name = "levigilant-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified control bus, MCP server for AI agents, and ControlSurface abstraction (MIDI / future M-VAVE FM-1)."
+
+[dependencies]
+levigilant-engine.workspace = true
+levigilant-kernel.workspace = true

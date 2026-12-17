@@ -1,0 +1,12 @@
+[package]
+name = "levigilant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LeVigilant main binary: real-time generative WASM modular audio environment."
+
+[dependencies]
+levigilant-control.workspace = true
+levigilant-engine.workspace = true
+levigilant-kernel.workspace = true
+levigilant-ui.workspace = true

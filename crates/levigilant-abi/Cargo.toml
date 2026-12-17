@@ -1,0 +1,6 @@
+[package]
+name = "levigilant-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared no_std C-ABI contract between LeVigilant host and hot-reloadable WASM DSP modules."

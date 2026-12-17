@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/levigilant-abi",
+    "crates/levigilant-engine",
+    "crates/levigilant-kernel",
+    "crates/levigilant-control",
+    "crates/levigilant-ui",
+    "crates/levigilant",
+    "modules/osc-sine",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+levigilant-abi = { path = "crates/levigilant-abi" }
+levigilant-engine = { path = "crates/levigilant-engine" }
+levigilant-kernel = { path = "crates/levigilant-kernel" }
+levigilant-control = { path = "crates/levigilant-control" }
+levigilant-ui = { path = "crates/levigilant-ui" }

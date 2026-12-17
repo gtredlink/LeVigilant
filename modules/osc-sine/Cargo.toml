@@ -1,0 +1,12 @@
+[package]
+name = "osc-sine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Example hot-reloadable WASM sine oscillator module for LeVigilant."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+levigilant-abi.workspace = true

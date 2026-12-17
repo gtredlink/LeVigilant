@@ -1,0 +1,9 @@
+[package]
+name = "levigilant-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Musical transport, semantic macros, sections and scene morphing for LeVigilant."
+
+[dependencies]
+levigilant-abi.workspace = true
