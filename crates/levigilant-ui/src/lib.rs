@@ -602,7 +602,7 @@ impl LeVigilantApp {
         });
         self.fx_rack[1] = (self.fx_rack[1] + 0.45).min(0.85);
         self.sync_fx_rack();
-        self.push_log("[LIVE ENGINE] ⚡ BREAKDOWN -> BUILD -> DROP launched (4 bars)");
+        self.push_log("[LIVE ENGINE] BREAKDOWN -> BUILD -> DROP launched (4 bars)");
     }
 
     fn update_live_automation(&mut self) {
@@ -674,7 +674,7 @@ impl LeVigilantApp {
                     });
                     self.fx_rack[3] = self.fx_rack[3].max(0.45);
                     self.sync_fx_rack();
-                    self.push_log("[LIVE ENGINE] 💥 DROP!");
+                    self.push_log("[LIVE ENGINE] DROP!");
                 }
             }
         }
@@ -1750,9 +1750,9 @@ impl eframe::App for LeVigilantApp {
                 ui.separator();
 
                 let play_text = if self.kernel.playing {
-                    RichText::new("■ STOP").strong().color(ALERT_RED)
+                    RichText::new("STOP").strong().color(ALERT_RED)
                 } else {
-                    RichText::new("▶ PLAY").strong().color(NEON_MINT)
+                    RichText::new("PLAY").strong().color(NEON_MINT)
                 };
                 if ui.button(play_text).clicked() {
                     self.dispatch_command(ControlCommand::SetPlaying(!self.kernel.playing));
@@ -1760,9 +1760,9 @@ impl eframe::App for LeVigilantApp {
 
                 let is_rec = self.active_recorder.is_some();
                 let rec_txt = if is_rec {
-                    RichText::new("● REC").strong().color(ALERT_RED)
+                    RichText::new("REC").strong().color(ALERT_RED)
                 } else {
-                    RichText::new("● REC").color(TEXT_MUTED)
+                    RichText::new("REC").color(TEXT_MUTED)
                 };
                 if ui.selectable_label(is_rec, rec_txt).clicked() {
                     self.dispatch_command(ControlCommand::ToggleRecording);
@@ -1822,7 +1822,7 @@ impl eframe::App for LeVigilantApp {
 
                     if ui
                         .button(
-                            RichText::new("🎲 NEW RIFF")
+                            RichText::new("NEW RIFF")
                                 .monospace()
                                 .strong()
                                 .color(NEON_MAGENTA),
@@ -1833,7 +1833,7 @@ impl eframe::App for LeVigilantApp {
                     }
                     if ui
                         .button(
-                            RichText::new("✨ GEN TRACK")
+                            RichText::new("GEN TRACK")
                                 .monospace()
                                 .strong()
                                 .color(NEON_CYAN),
@@ -1917,7 +1917,7 @@ impl eframe::App for LeVigilantApp {
                     });
 
                 if ui
-                    .small_button("◀")
+                    .small_button("<")
                     .on_hover_text("Preset précédent")
                     .clicked()
                 {
@@ -1928,7 +1928,7 @@ impl eframe::App for LeVigilantApp {
                     apply_idx = Some(prev);
                 }
                 if ui
-                    .small_button("▶")
+                    .small_button(">")
                     .on_hover_text("Preset suivant")
                     .clicked()
                 {
@@ -2087,7 +2087,7 @@ impl eframe::App for LeVigilantApp {
                         if ui
                             .selectable_label(
                                 self.view_tab == MainViewTab::Presets,
-                                RichText::new("PRESETS (30)")
+                                RichText::new(format!("PRESETS ({})", PRESETS.len()))
                                     .monospace()
                                     .strong()
                                     .size(11.0)
@@ -2234,16 +2234,16 @@ impl eframe::App for LeVigilantApp {
                                                     }
                                                 }
                                             });
-                                        if ui.small_button("↻").on_hover_text("Rescan MIDI / FM-1").clicked() {
+                                        if ui.small_button("SCAN").on_hover_text("Rescan MIDI / FM-1").clicked() {
                                             do_rescan = true;
                                         }
                                         if ui
                                             .selectable_label(
                                                 self.rec_melody,
                                                 RichText::new(if self.rec_melody {
-                                                    "⏺ REC ON"
+                                                    "REC ON"
                                                 } else {
-                                                    "⏺ REC"
+                                                    "REC"
                                                 })
                                                 .monospace()
                                                 .strong()
@@ -2755,7 +2755,7 @@ impl eframe::App for LeVigilantApp {
                                         if ui
                                             .selectable_label(
                                                 is_solo_lead,
-                                                RichText::new("🔊 SOLO LEAD")
+                                                RichText::new("SOLO LEAD")
                                                     .monospace()
                                                     .strong()
                                                     .size(9.5)
@@ -2782,7 +2782,7 @@ impl eframe::App for LeVigilantApp {
                                         }
                                         if ui
                                             .small_button(
-                                                RichText::new("🎲 TEST")
+                                                RichText::new("TEST RIFF")
                                                     .monospace()
                                                     .color(NEON_MAGENTA),
                                             )
@@ -2868,7 +2868,7 @@ impl eframe::App for LeVigilantApp {
                                         );
                                         if ui
                                             .button(
-                                                RichText::new("💾 SAVE TO LAB")
+                                                RichText::new("SAVE TO LAB")
                                                     .monospace()
                                                     .strong()
                                                     .color(NEON_MINT),
@@ -2887,7 +2887,7 @@ impl eframe::App for LeVigilantApp {
                                             if self.user_sounds.is_empty() {
                                                 ui.label(
                                                     RichText::new(
-                                                        "Aucun son sauvegardé — sculpte ton son et clique SAVE TO LAB.",
+                                                        "Aucun son sauvegardé - sculpte ton son et clique SAVE TO LAB.",
                                                     )
                                                     .size(10.5)
                                                     .color(TEXT_MUTED),
@@ -3343,7 +3343,7 @@ impl eframe::App for LeVigilantApp {
                                                             .color(AMBER_GOLD),
                                                     )
                                                     .on_hover_text(format!(
-                                                        "{} — Clic = audition · Glisse un .wav sur la fenêtre pour remplacer",
+                                                        "{} - Clic = audition · Glisse un .wav sur la fenêtre pour remplacer",
                                                         self.sampler_names[s]
                                                     ))
                                                     .clicked()
@@ -3554,7 +3554,7 @@ impl eframe::App for LeVigilantApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .small_button(
-                                    RichText::new("💾 SAVE")
+                                    RichText::new("SAVE")
                                         .monospace()
                                         .color(NEON_MINT),
                                 )
@@ -3714,7 +3714,7 @@ impl eframe::App for LeVigilantApp {
                         );
                         if ui
                             .small_button(
-                                RichText::new("🎲 MUTATE")
+                                RichText::new("MUTATE")
                                     .monospace()
                                     .strong()
                                     .color(NEON_MAGENTA),
@@ -3725,7 +3725,7 @@ impl eframe::App for LeVigilantApp {
                             self.mutate_targeted();
                         }
                         if ui
-                            .small_button(RichText::new("⚓SET").monospace().size(9.5).color(AMBER_GOLD))
+                            .small_button(RichText::new("ANC SET").monospace().size(9.5).color(AMBER_GOLD))
                             .on_hover_text("Sauvegarder l'état actuel comme Anchor (point de repère)")
                             .clicked()
                         {
@@ -3736,7 +3736,7 @@ impl eframe::App for LeVigilantApp {
                             .add_enabled(
                                 self.anchor.is_some(),
                                 egui::Button::new(
-                                    RichText::new("⚓RST").monospace().size(9.5).color(NEON_CYAN),
+                                    RichText::new("ANC RST").monospace().size(9.5).color(NEON_CYAN),
                                 )
                                 .small(),
                             )
@@ -3751,7 +3751,7 @@ impl eframe::App for LeVigilantApp {
                         if ui
                             .add_enabled(
                                 !self.undo_stack.is_empty(),
-                                egui::Button::new(RichText::new("↩").monospace()).small(),
+                                egui::Button::new(RichText::new("UNDO").monospace()).small(),
                             )
                             .on_hover_text("Annuler")
                             .clicked()
@@ -3773,7 +3773,7 @@ impl eframe::App for LeVigilantApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let s16 = ui.add(
                                 egui::Button::new(
-                                    RichText::new("⚡ 1/16")
+                                    RichText::new("STUT 1/16")
                                         .monospace()
                                         .strong()
                                         .size(9.5)
@@ -3792,7 +3792,7 @@ impl eframe::App for LeVigilantApp {
                             );
                             let s8 = ui.add(
                                 egui::Button::new(
-                                    RichText::new("⚡ STUT 1/8")
+                                    RichText::new("STUT 1/8")
                                         .monospace()
                                         .strong()
                                         .size(9.5)
@@ -3900,7 +3900,7 @@ impl eframe::App for LeVigilantApp {
                         }
                         let ts_btn = ui.add(
                             egui::Button::new(
-                                RichText::new("⏸ TAPE STOP")
+                                RichText::new("TAPE STOP")
                                     .monospace()
                                     .strong()
                                     .size(9.5)
@@ -3932,9 +3932,9 @@ impl eframe::App for LeVigilantApp {
                             .add(
                                 egui::Button::new(
                                     RichText::new(if break_active {
-                                        "⚡ BREAKING..."
+                                        "BREAKING..."
                                     } else {
-                                        "⚡ BREAK→DROP"
+                                        "BREAK > DROP"
                                     })
                                     .monospace()
                                     .strong()
@@ -4054,7 +4054,7 @@ impl eframe::App for LeVigilantApp {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("MORPH A ↔ B")
+                            RichText::new("MORPH A - B")
                                 .monospace()
                                 .strong()
                                 .color(NEON_MAGENTA),
@@ -4251,7 +4251,7 @@ impl eframe::App for LeVigilantApp {
                                         do_rebuild = true;
                                     }
                                     if ui
-                                        .add_enabled(can_rev, egui::Button::new("↺ Revert"))
+                                        .add_enabled(can_rev, egui::Button::new("Revert"))
                                         .clicked()
                                     {
                                         do_revert = true;
