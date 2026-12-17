@@ -1003,48 +1003,90 @@ impl LeVigilantApp {
 
     fn mutate_single_track(&mut self, node_idx: usize, amount: f32) {
         let amt = amount.clamp(0.05, 1.0);
-        let mut rng = MutateRng::from_clock(node_idx as u64 + 17);
+        let mut rng = MutateRng::from_clock(node_idx as u64 + 17 + self.last_telem.bar_index);
+        let jitter_in = |rng: &mut MutateRng, cur: f32, lo: f32, hi: f32, scale: f32| -> f32 {
+            let delta = (rng.next_f32() * 2.0 - 1.0) * amt * scale;
+            (cur + delta).clamp(lo, hi)
+        };
+
         match node_idx {
             0 => {
-                // SEQUENCER / RIFF : nouveau seed musical + légère variation groove/swing
-                let seed = (rng.next_f32() * 0.96 + 0.02).clamp(0.02, 0.98);
-                let cur_g = self.bank.pages[0].slots[0].value;
-                let new_g = rng.jitter(cur_g, amt);
-                self.dispatch_command(ControlCommand::SetNodeParam {
-                    node: NodeId(0),
-                    param: 0,
-                    value: new_g,
-                });
-                self.dispatch_command(ControlCommand::SetNodeParam {
-                    node: NodeId(0),
-                    param: 3,
-                    value: seed,
-                });
+                // SEQUENCER / RIFF : mutation mélodique progressive DANS la gamme active !
+                if amt >= 0.60 || self.user_melody_ui.iter().all(|&m| m < 24) {
+                    self.roll_new_seed();
+                    return;
+                }
+                let scale = self.scale_notes_12();
+                let step_count = if self.meter_7_8 { 14 } else { 16 };
+                // Ne modifie que 2 à 5 pas choisis musicalement (jamais le chaos)
+                let edits = ((amt * 7.0) as usize).clamp(2, 5);
+                for _ in 0..edits {
+                    let s = (rng.next_u64() as usize) % step_count;
+                    // Privilégie les degrés forts (0, 2, 4, 7) pour rester très musical
+                    const STRONG_DEGS: [usize; 8] = [0, 0, 2, 3, 4, 5, 7, 9];
+                    let deg = STRONG_DEGS[(rng.next_u64() as usize) % STRONG_DEGS.len()];
+                    let midi = scale[deg];
+                    self.user_melody_ui[s] = midi;
+                    let packed = (s * 128 + midi as usize) as f32 / 2048.0;
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(0),
+                        param: 14,
+                        value: packed.clamp(0.001, 0.998),
+                    });
+                }
             }
             3 => {
-                // DRUMS : flip des pas Kick/Snare/Hats selon le % + variation punch/niveaux
-                let len = if self.meter_7_8 { 14 } else { 16 };
-                let flip_p = amt * 0.35;
-                for s in 1..len {
-                    let bit = 1u16 << s;
-                    if rng.next_f32() < flip_p * 0.6 {
-                        self.kick_mask ^= bit;
+                // DRUMS : garde TOUJOURS le groove sacré (Kick sur 1, Snare sur 4 & 12)
+                // et choisit / varie des syncopes réellement dansantes !
+                const GROOVE_KICKS_4_4: [u16; 6] = [
+                    (1 << 0) | (1 << 4) | (1 << 8) | (1 << 12), // 4/4 House/Techno
+                    (1 << 0) | (1 << 10),                       // Two-Step DnB
+                    (1 << 0) | (1 << 6) | (1 << 10),            // Electro / Break
+                    (1 << 0) | (1 << 4) | (1 << 8) | (1 << 12) | (1 << 14), // Driving 4/4 + pickup
+                    (1 << 0) | (1 << 3) | (1 << 8) | (1 << 10), // UK Garage / Bass House
+                    (1 << 0) | (1 << 7) | (1 << 10),            // Neuro DnB
+                ];
+                const GROOVE_HATS_4_4: [u16; 5] = [
+                    (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14), // Offbeat classic
+                    0x5555,                                      // 8th notes
+                    0xFFFF,                                      // 16th shuffle
+                    (1 << 2) | (1 << 5) | (1 << 6) | (1 << 10) | (1 << 14) | (1 << 15), // Groovy house
+                    (1 << 0) | (1 << 2) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 14), // Syncopated
+                ];
+
+                if self.meter_7_8 {
+                    self.kick_mask = (1 << 0) | (1 << 6) | (1 << 10);
+                    if rng.next_f32() < amt {
+                        self.kick_mask |= 1 << 2;
                     }
-                    if rng.next_f32() < flip_p * 0.45 {
-                        self.snare_mask ^= bit;
+                    self.snare_mask = (1 << 4) | (1 << 12);
+                    self.hat_mask = 0x1555;
+                } else if amt >= 0.45 {
+                    self.kick_mask =
+                        GROOVE_KICKS_4_4[(rng.next_u64() as usize) % GROOVE_KICKS_4_4.len()];
+                    self.snare_mask = (1 << 4) | (1 << 12);
+                    if rng.next_f32() < amt * 0.4 {
+                        self.snare_mask |= 1 << 15; // Ghost snare fin de mesure
                     }
-                    if rng.next_f32() < flip_p * 0.8 {
-                        self.hat_mask ^= bit;
-                    }
-                }
-                self.kick_mask |= 1; // Garde le temps 1 musical
-                if amt >= 0.80 {
-                    self.drum_kit = (rng.next_u64() as usize) % DRUM_KITS.len();
+                    self.hat_mask =
+                        GROOVE_HATS_4_4[(rng.next_u64() as usize) % GROOVE_HATS_4_4.len()];
+                } else {
+                    // Petite mutation subtile : garde Kick/Snare, ajoute/retire 1 syncope propre
+                    const SYNC_SLOTS: [u8; 4] = [2, 6, 10, 14];
+                    let pick = SYNC_SLOTS[(rng.next_u64() as usize) % SYNC_SLOTS.len()];
+                    self.kick_mask ^= 1u16 << pick;
+                    self.kick_mask |= 1; // Temps 1 toujours ancré
+                    self.snare_mask = (1 << 4) | (1 << 12);
+                    self.hat_mask =
+                        GROOVE_HATS_4_4[(rng.next_u64() as usize) % GROOVE_HATS_4_4.len()];
                 }
                 self.sync_sequencer_and_engines();
-                for p in 0..4 {
+
+                // Niveaux batterie toujours dans des sweet-spots punchy
+                let bounds = [(0.75, 1.0), (0.75, 1.0), (0.45, 0.85), (0.55, 0.95)];
+                for (p, &(lo, hi)) in bounds.iter().enumerate() {
                     let cur = self.bank.pages[3].slots[p].value;
-                    let nv = rng.jitter(cur, amt * 0.6);
+                    let nv = jitter_in(&mut rng, cur, lo, hi, 0.28);
                     self.dispatch_command(ControlCommand::SetNodeParam {
                         node: NodeId(3),
                         param: p as u32,
@@ -1052,16 +1094,40 @@ impl LeVigilantApp {
                     });
                 }
             }
-            1 | 2 | 4 => {
-                if node_idx == 1 && amt >= 0.78 {
-                    self.lead_engine = (rng.next_u64() as usize) % LEAD_ENGINES.len();
-                    self.sync_sequencer_and_engines();
-                }
-                for p in 0..4 {
-                    let cur = self.bank.pages[node_idx].slots[p].value;
-                    let nv = rng.jitter(cur, amt);
+            1 => {
+                // LEAD / BASS : garde le volume et le filtre dans des zones toujours riches et audibles
+                let bounds = [(0.15, 0.88), (0.30, 0.84), (0.32, 0.82), (0.76, 0.98)];
+                for (p, &(lo, hi)) in bounds.iter().enumerate() {
+                    let cur = self.bank.pages[1].slots[p].value;
+                    let nv = jitter_in(&mut rng, cur, lo, hi, 0.35);
                     self.dispatch_command(ControlCommand::SetNodeParam {
-                        node: NodeId(node_idx as u32),
+                        node: NodeId(1),
+                        param: p as u32,
+                        value: nv,
+                    });
+                }
+            }
+            2 => {
+                // CHORDS : velouté, jamais trop fort ni coupé
+                let bounds = [(0.30, 0.76), (0.35, 0.78), (0.32, 0.76), (0.28, 0.78)];
+                for (p, &(lo, hi)) in bounds.iter().enumerate() {
+                    let cur = self.bank.pages[2].slots[p].value;
+                    let nv = jitter_in(&mut rng, cur, lo, hi, 0.32);
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(2),
+                        param: p as u32,
+                        value: nv,
+                    });
+                }
+            }
+            4 => {
+                // FX SPACE : cutoff TOUJOURS ouvert (0.68..0.95), résonance propre, delay/reverb maîtrisés !
+                let bounds = [(0.68, 0.95), (0.12, 0.46), (0.10, 0.56), (0.16, 0.62)];
+                for (p, &(lo, hi)) in bounds.iter().enumerate() {
+                    let cur = self.bank.pages[4].slots[p].value;
+                    let nv = jitter_in(&mut rng, cur, lo, hi, 0.30);
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(4),
                         param: p as u32,
                         value: nv,
                     });

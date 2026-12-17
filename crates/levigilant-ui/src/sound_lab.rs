@@ -90,10 +90,4 @@ impl MutateRng {
     pub fn next_f32(&mut self) -> f32 {
         ((self.next_u64() >> 40) as f32) / 16_777_216.0
     }
-
-    /// Perturb `val` by `±amount * 0.65`, clamped to `[0.05, 0.98]`.
-    pub fn jitter(&mut self, val: f32, amount: f32) -> f32 {
-        let delta = (self.next_f32() * 2.0 - 1.0) * amount * 0.65;
-        (val + delta).clamp(0.05, 0.98)
-    }
 }
