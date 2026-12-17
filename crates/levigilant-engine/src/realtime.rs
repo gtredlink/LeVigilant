@@ -41,6 +41,11 @@ pub enum AudioCommand {
     SetProbeNode(Option<NodeId>),
     /// Met à jour ou ajoute un câble DAG en direct (gain == 0.0 coupe le câble).
     SetCable(PatchCable),
+    /// Mute ou unmute un nœud individuel sur le thread audio (zéro allocation).
+    SetNodeMuted {
+        node: NodeId,
+        muted: bool,
+    },
     /// Active/désactive l'envoi des blocs stéréo vers le ring buffer d'enregistrement WAV.
     SetRecording(bool),
 }
@@ -95,6 +100,7 @@ struct NodeSlot {
     pending_swap: Option<Box<WasmNode>>,
     crossfade_pos: usize,
     swap_count: u64,
+    muted: bool,
     params: [f32; MAX_PARAMS],
     has_param: [bool; MAX_PARAMS],
 }
@@ -107,6 +113,7 @@ impl NodeSlot {
             pending_swap: None,
             crossfade_pos: 0,
             swap_count: 0,
+            muted: false,
             params: [0.0; MAX_PARAMS],
             has_param: [false; MAX_PARAMS],
         }
@@ -352,6 +359,110 @@ impl RealtimeCore {
         core
     }
 
+    /// Retourne la table de câblage DAG par défaut (partagée avec l'UI pour visualisation/édition).
+    pub fn default_cables() -> Vec<PatchCable> {
+        vec![
+            PatchCable {
+                from_node: 0,
+                from_ch: 0,
+                to_node: 1,
+                to_ch: 0,
+                gain: 1.0,
+            },
+            PatchCable {
+                from_node: 0,
+                from_ch: 1,
+                to_node: 1,
+                to_ch: 1,
+                gain: 1.0,
+            },
+            PatchCable {
+                from_node: 0,
+                from_ch: 2,
+                to_node: 1,
+                to_ch: 2,
+                gain: 1.0,
+            },
+            PatchCable {
+                from_node: 0,
+                from_ch: 1,
+                to_node: 2,
+                to_ch: 0,
+                gain: 1.0,
+            },
+            PatchCable {
+                from_node: 0,
+                from_ch: 3,
+                to_node: 2,
+                to_ch: 1,
+                gain: 1.0,
+            },
+            PatchCable {
+                from_node: 0,
+                from_ch: 3,
+                to_node: 3,
+                to_ch: 0,
+                gain: 1.0,
+            },
+            PatchCable {
+                from_node: 0,
+                from_ch: 2,
+                to_node: 3,
+                to_ch: 1,
+                gain: 1.0,
+            },
+            PatchCable {
+                from_node: 1,
+                from_ch: 0,
+                to_node: 4,
+                to_ch: 0,
+                gain: 0.52,
+            },
+            PatchCable {
+                from_node: 1,
+                from_ch: 0,
+                to_node: 4,
+                to_ch: 1,
+                gain: 0.52,
+            },
+            PatchCable {
+                from_node: 2,
+                from_ch: 0,
+                to_node: 4,
+                to_ch: 0,
+                gain: 0.55,
+            },
+            PatchCable {
+                from_node: 2,
+                from_ch: 1,
+                to_node: 4,
+                to_ch: 1,
+                gain: 0.55,
+            },
+            PatchCable {
+                from_node: 3,
+                from_ch: 0,
+                to_node: 4,
+                to_ch: 0,
+                gain: 0.78,
+            },
+            PatchCable {
+                from_node: 3,
+                from_ch: 1,
+                to_node: 4,
+                to_ch: 1,
+                gain: 0.78,
+            },
+            PatchCable {
+                from_node: 0,
+                from_ch: 2,
+                to_node: 4,
+                to_ch: 2,
+                gain: 1.0,
+            },
+        ]
+    }
+
     pub fn set_sample_rate(&mut self, sr: f32) {
         if sr > 1000.0 {
             self.sample_rate = sr;
@@ -429,6 +540,12 @@ impl RealtimeCore {
                 }
                 AudioCommand::SetCable(cable) => {
                     self.upsert_cable(cable);
+                }
+                AudioCommand::SetNodeMuted { node, muted } => {
+                    let idx = node.0 as usize;
+                    if idx < MAX_NODES {
+                        self.nodes[idx].muted = muted;
+                    }
                 }
                 AudioCommand::SetRecording(rec) => {
                     self.recording = rec;
@@ -516,7 +633,11 @@ impl RealtimeCore {
             let slot = &mut self.nodes[node_idx];
             let inputs = &self.node_inputs[node_idx];
 
-            if let Some(active) = slot.active.as_mut() {
+            if slot.muted {
+                for ch in 0..MAX_CHANNELS {
+                    self.node_outputs[node_idx][ch][..n].fill(0.0);
+                }
+            } else if let Some(active) = slot.active.as_mut() {
                 active.process_channels(
                     inputs,
                     &mut self.scratch_new,

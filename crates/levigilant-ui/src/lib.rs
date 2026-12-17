@@ -24,8 +24,8 @@ use levigilant_control::{
     ControlBank, ControlCommand, LiveSnapshot, NodeSnapshot, ParamSnapshot, SurfaceFeedback,
 };
 use levigilant_engine::{
-    AudioCommand, HotReloadCoordinator, NodeId, ReloadEvent, StereoRecBlock, TelemetryBlock,
-    WasmNode, WavRecorder, drain_trash,
+    AudioCommand, HotReloadCoordinator, NodeId, PatchCable, RealtimeCore, ReloadEvent,
+    StereoRecBlock, TelemetryBlock, WasmNode, WavRecorder, drain_trash,
 };
 use levigilant_kernel::{KernelState, SemanticAction};
 use rtrb::{Consumer, Producer};
@@ -46,6 +46,7 @@ const LUFS_HISTORY: usize = 140;
 enum TelemetryTab {
     Audio, // Scope + Spectrum 32 bandes
     Logic, // Gate Matrix + Loudness Curve
+    Patch, // Câbles DAG interactifs + Éditeur/Visualiseur code WASM
 }
 
 pub struct CockpitInit {
@@ -86,6 +87,10 @@ pub struct LeVigilantApp {
     probe_node: Option<NodeId>,
     telem_tab: TelemetryTab,
     show_logs: bool,
+    node_muted: [bool; 8],
+    cables: Vec<PatchCable>,
+    code_buffer: String,
+    code_loaded_for: usize,
 
     scope_buf: VecDeque<f32>,
     gate_history: VecDeque<[f32; 4]>,
@@ -161,6 +166,10 @@ impl LeVigilantApp {
             probe_node: None,
             telem_tab: TelemetryTab::Audio,
             show_logs: false,
+            node_muted: [false; 8],
+            cables: RealtimeCore::default_cables(),
+            code_buffer: String::new(),
+            code_loaded_for: usize::MAX,
             scope_buf,
             gate_history,
             lufs_history,
@@ -259,7 +268,46 @@ impl LeVigilantApp {
                 }
             }
             ControlCommand::SetCable(cable) => {
+                let mut found = false;
+                for c in &mut self.cables {
+                    if c.from_node == cable.from_node
+                        && c.from_ch == cable.from_ch
+                        && c.to_node == cable.to_node
+                        && c.to_ch == cable.to_ch
+                    {
+                        c.gain = cable.gain;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    self.cables.push(cable);
+                }
                 let _ = self.cmd_tx.push(AudioCommand::SetCable(cable));
+            }
+            ControlCommand::SetNodeMuted { node, muted } => {
+                let idx = node.0 as usize;
+                if idx < self.node_muted.len() {
+                    self.node_muted[idx] = muted;
+                }
+                let _ = self.cmd_tx.push(AudioCommand::SetNodeMuted { node, muted });
+            }
+            ControlCommand::SetNodeLabels {
+                node,
+                title,
+                param_labels,
+            } => {
+                let idx = node.0 as usize;
+                if idx < self.bank.pages.len() {
+                    if let Some(t) = title {
+                        self.bank.pages[idx].title = t;
+                    }
+                    if let Some(labels) = param_labels {
+                        for (i, lbl) in labels.into_iter().enumerate() {
+                            self.bank.pages[idx].slots[i].label = lbl;
+                        }
+                    }
+                }
             }
             ControlCommand::ToggleRecording => {
                 if let Some(rec) = self.active_recorder.take() {
@@ -288,6 +336,32 @@ impl LeVigilantApp {
             }
             ControlCommand::SelectPage(idx) => {
                 self.bank.select_page(idx);
+            }
+        }
+    }
+
+    fn reload_code_buffer(&mut self, page_idx: usize) {
+        if let Some(spec) = self.coordinator.specs().get(page_idx) {
+            let path = std::path::PathBuf::from("modules")
+                .join(&spec.package_name)
+                .join("src/lib.rs");
+            self.code_buffer = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| format!("// Impossible de lire {} : {e}", path.display()));
+            self.code_loaded_for = page_idx;
+        }
+    }
+
+    fn save_code_and_rebuild(&mut self, page_idx: usize) {
+        if let Some(spec) = self.coordinator.specs().get(page_idx).cloned() {
+            let path = std::path::PathBuf::from("modules")
+                .join(&spec.package_name)
+                .join("src/lib.rs");
+            match std::fs::write(&path, &self.code_buffer) {
+                Ok(()) => {
+                    self.push_log(format!("[EDIT] Sauvegardé : {}", path.display()));
+                    self.trigger_cargo_rebuild(Some(spec.node));
+                }
+                Err(e) => self.push_log(format!("[ERR SAVE] {e}")),
             }
         }
     }
@@ -839,6 +913,18 @@ impl eframe::App for LeVigilantApp {
                         {
                             self.telem_tab = TelemetryTab::Logic;
                         }
+                        if ui
+                            .selectable_label(
+                                self.telem_tab == TelemetryTab::Patch,
+                                RichText::new("PATCH // CABLES & CODE")
+                                    .monospace()
+                                    .size(11.0),
+                            )
+                            .clicked()
+                        {
+                            self.telem_tab = TelemetryTab::Patch;
+                            self.reload_code_buffer(self.bank.active_page);
+                        }
                     });
                     ui.add_space(6.0);
 
@@ -868,6 +954,116 @@ impl eframe::App for LeVigilantApp {
                             draw_gate_matrix(ui, left_w, &self.gate_history);
                             ui.add_space(8.0);
                             draw_loudness_curve(ui, left_w, &self.lufs_history);
+                        }
+                        TelemetryTab::Patch => {
+                            if self.code_loaded_for != self.bank.active_page {
+                                self.reload_code_buffer(self.bank.active_page);
+                            }
+                            let mut cable_updates = Vec::new();
+                            egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(7, 11, 15))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("ACTIVE DAG CABLES (AUDIO / CV / GATE)")
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(NEON_CYAN),
+                                    );
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("cables_scroll")
+                                        .max_height(96.0)
+                                        .show(ui, |ui| {
+                                            for c in &self.cables {
+                                                let mut g = c.gain;
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "N{}:ch{}  ──►  N{}:ch{}",
+                                                            c.from_node,
+                                                            c.from_ch,
+                                                            c.to_node,
+                                                            c.to_ch
+                                                        ))
+                                                        .monospace()
+                                                        .size(10.5),
+                                                    );
+                                                    if ui
+                                                        .add(
+                                                            egui::Slider::new(&mut g, 0.0..=1.5)
+                                                                .fixed_decimals(2),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        let mut updated = *c;
+                                                        updated.gain = g;
+                                                        cable_updates.push(updated);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                });
+                            for c in cable_updates {
+                                self.dispatch_command(ControlCommand::SetCable(c));
+                            }
+
+                            ui.add_space(6.0);
+
+                            let active_p = self.bank.active_page;
+                            let pkg_label = self
+                                .coordinator
+                                .specs()
+                                .get(active_p)
+                                .map(|s| format!("modules/{}/src/lib.rs", s.package_name))
+                                .unwrap_or_default();
+
+                            let mut do_save = false;
+                            let mut do_reload_disk = false;
+                            egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(7, 11, 15))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(pkg_label)
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(NEON_MINT),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.building,
+                                                        egui::Button::new("💾 Save & Hot-Reload"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    do_save = true;
+                                                }
+                                                if ui.small_button("↻ Disk").clicked() {
+                                                    do_reload_disk = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("code_scroll")
+                                        .max_height(132.0)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::multiline(&mut self.code_buffer)
+                                                    .font(egui::TextStyle::Monospace)
+                                                    .desired_width(f32::INFINITY)
+                                                    .code_editor(),
+                                            );
+                                        });
+                                });
+                            if do_save {
+                                self.save_code_and_rebuild(active_p);
+                            }
+                            if do_reload_disk {
+                                self.reload_code_buffer(active_p);
+                            }
                         }
                     }
 
@@ -1010,6 +1206,7 @@ impl eframe::App for LeVigilantApp {
                 .collect();
 
             let mut page_req = None;
+            let mut mute_req: Option<(NodeId, bool)> = None;
             let node_colors = [
                 NEON_CYAN,
                 NEON_MINT,
@@ -1022,9 +1219,14 @@ impl eframe::App for LeVigilantApp {
                 for (i, (node_id, _pkg, _)) in specs_snapshot.iter().enumerate() {
                     let idx = node_id.0 as usize;
                     let selected = self.bank.active_page == i;
+                    let is_muted = self.node_muted[idx];
                     let peak = self.last_telem.node_peaks[idx];
                     let gen_num = self.last_telem.node_generations[idx];
-                    let accent = node_colors[i % node_colors.len()];
+                    let accent = if is_muted {
+                        ALERT_RED
+                    } else {
+                        node_colors[i % node_colors.len()]
+                    };
                     let title = &self.bank.pages[i].title;
 
                     egui::Frame::group(ui.style())
@@ -1038,7 +1240,7 @@ impl eframe::App for LeVigilantApp {
                             if selected { accent } else { BORDER_SUBTLE },
                         ))
                         .show(ui, |ui| {
-                            ui.set_min_width(142.0);
+                            ui.set_min_width(146.0);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     if ui
@@ -1047,7 +1249,7 @@ impl eframe::App for LeVigilantApp {
                                             RichText::new(title)
                                                 .monospace()
                                                 .strong()
-                                                .size(11.5)
+                                                .size(11.0)
                                                 .color(accent),
                                         )
                                         .clicked()
@@ -1057,10 +1259,26 @@ impl eframe::App for LeVigilantApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
+                                            let m_txt = RichText::new("M")
+                                                .monospace()
+                                                .strong()
+                                                .size(10.0)
+                                                .color(if is_muted {
+                                                    ALERT_RED
+                                                } else {
+                                                    TEXT_MUTED
+                                                });
+                                            if ui
+                                                .selectable_label(is_muted, m_txt)
+                                                .on_hover_text("Mute / Unmute node")
+                                                .clicked()
+                                            {
+                                                mute_req = Some((*node_id, !is_muted));
+                                            }
                                             ui.label(
                                                 RichText::new(format!("#{gen_num}"))
                                                     .monospace()
-                                                    .size(10.0)
+                                                    .size(9.5)
                                                     .color(TEXT_MUTED),
                                             );
                                         },
@@ -1090,6 +1308,9 @@ impl eframe::App for LeVigilantApp {
             });
             if let Some(p) = page_req {
                 self.dispatch_command(ControlCommand::SelectPage(p));
+            }
+            if let Some((node, muted)) = mute_req {
+                self.dispatch_command(ControlCommand::SetNodeMuted { node, muted });
             }
 
             ui.add_space(10.0);

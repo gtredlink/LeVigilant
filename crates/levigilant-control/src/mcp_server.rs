@@ -318,12 +318,14 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "module_write_and_reload",
-            "description": "Write new no_std Rust DSP source into modules/<package>/src/lib.rs, compile to WASM release, and hot-reload it live. If compilation fails, audio keeps playing untouched and compiler errors are returned.",
+            "description": "Write new no_std Rust DSP source into modules/<package>/src/lib.rs, optionally update the node title & 4 encoder labels in the UI/FM-1, compile to WASM release, and hot-reload it live.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "package": { "type": "string" },
-                    "rust_source": { "type": "string" }
+                    "rust_source": { "type": "string" },
+                    "title": { "type": "string" },
+                    "param_labels": { "type": "array", "items": { "type": "string" }, "minItems": 4, "maxItems": 4 }
                 },
                 "required": ["package", "rust_source"]
             }
@@ -520,6 +522,19 @@ fn execute_tool(
             let target_file = PathBuf::from("modules").join(pkg).join("src/lib.rs");
             if let Err(e) = std::fs::write(&target_file, source) {
                 return tool_err(format!("Failed to write '{}': {e}", target_file.display()));
+            }
+            let title = args.get("title").and_then(Value::as_str).map(String::from);
+            let param_labels = args
+                .get("param_labels")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 4)
+                .map(|a| core::array::from_fn(|i| a[i].as_str().unwrap_or("PARAM").to_string()));
+            if title.is_some() || param_labels.is_some() {
+                let _ = cmd_tx.send(ControlCommand::SetNodeLabels {
+                    node,
+                    title,
+                    param_labels,
+                });
             }
             compile_and_reload(pkg, node, cmd_tx)
         }

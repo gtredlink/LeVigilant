@@ -40,6 +40,15 @@ pub enum ControlCommand {
     RollNewSeed,
     SetAbMorph(f32),
     SetCable(PatchCable),
+    SetNodeMuted {
+        node: NodeId,
+        muted: bool,
+    },
+    SetNodeLabels {
+        node: NodeId,
+        title: Option<String>,
+        param_labels: Option<[String; 4]>,
+    },
     ToggleRecording,
     SelectPage(usize),
 }
