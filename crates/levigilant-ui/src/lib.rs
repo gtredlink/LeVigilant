@@ -141,6 +141,9 @@ pub struct LeVigilantApp {
     drone_enabled: bool,
     drone_level: f32,
     drone_mode: usize,
+    // Rack FX étendu : [Drive, Chorus, Crush, Pump] + Stutter live
+    fx_rack: [f32; 4],
+    stutter_held: f32,
     // MIDI USB / Virtual (FM-1 ready) + Clavier Live + Enregistrement mélodique quantifié
     midi_rx: mpsc::Receiver<MidiEvent>,
     midi_tx_clone: mpsc::Sender<MidiEvent>,
@@ -265,6 +268,8 @@ impl LeVigilantApp {
             drone_enabled: false,
             drone_level: 0.42,
             drone_mode: 1,
+            fx_rack: [0.0; 4],
+            stutter_held: 0.0,
             midi_rx,
             midi_tx_clone: midi_tx,
             _midi_conn: midi_conn,
@@ -516,6 +521,17 @@ impl LeVigilantApp {
             param: 10,
             value: self.drone_mode as f32 / 3.0,
         });
+    }
+
+    fn sync_fx_rack(&mut self) {
+        let rack = self.fx_rack;
+        for (i, v) in rack.into_iter().enumerate() {
+            self.dispatch_command(ControlCommand::SetNodeParam {
+                node: NodeId(4),
+                param: 11 + i as u32,
+                value: v.clamp(0.0, 1.0),
+            });
+        }
     }
 
     fn refresh_pattern_line(&mut self) {
@@ -941,6 +957,7 @@ impl LeVigilantApp {
             drone_level: self.drone_level,
             drone_mode: self.drone_mode,
             arp_mode: self.arp_mode,
+            fx_rack: self.fx_rack,
         }
     }
 
@@ -956,7 +973,9 @@ impl LeVigilantApp {
         self.drone_level = snap.drone_level;
         self.drone_mode = snap.drone_mode.min(DRONE_MODES.len() - 1);
         self.arp_mode = snap.arp_mode.min(ARP_MODES.len() - 1);
+        self.fx_rack = snap.fx_rack;
         self.sync_sequencer_and_engines();
+        self.sync_fx_rack();
 
         self.dispatch_command(ControlCommand::SetBpm(snap.bpm));
         self.dispatch_command(ControlCommand::SetAutoArrange(snap.auto_arrange));
@@ -3411,6 +3430,111 @@ impl eframe::App for LeVigilantApp {
                         self.push_undo();
                         let amt = self.mutate_amount;
                         self.mutate_single_track(idx, amt);
+                    }
+
+                    ui.add_space(10.0);
+                    // RACK FX CRÉATIF & PERFORM FX (Drive, Chorus, Crush, Pump, Stutter 1/8 & 1/16)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("FX RACK // PERFORM")
+                                .monospace()
+                                .strong()
+                                .size(10.5)
+                                .color(NEON_CYAN),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let s16 = ui.add(
+                                egui::Button::new(
+                                    RichText::new("⚡ 1/16")
+                                        .monospace()
+                                        .strong()
+                                        .size(9.5)
+                                        .color(if self.stutter_held > 0.7 {
+                                            Color32::BLACK
+                                        } else {
+                                            NEON_MAGENTA
+                                        }),
+                                )
+                                .fill(if self.stutter_held > 0.7 {
+                                    NEON_MAGENTA
+                                } else {
+                                    Color32::from_rgb(20, 26, 36)
+                                })
+                                .small(),
+                            );
+                            let s8 = ui.add(
+                                egui::Button::new(
+                                    RichText::new("⚡ STUT 1/8")
+                                        .monospace()
+                                        .strong()
+                                        .size(9.5)
+                                        .color(if self.stutter_held > 0.25 && self.stutter_held <= 0.7 {
+                                            Color32::BLACK
+                                        } else {
+                                            AMBER_GOLD
+                                        }),
+                                )
+                                .fill(if self.stutter_held > 0.25 && self.stutter_held <= 0.7 {
+                                    AMBER_GOLD
+                                } else {
+                                    Color32::from_rgb(20, 26, 36)
+                                })
+                                .small(),
+                            );
+                            let want_stut = if s16.is_pointer_button_down_on() {
+                                0.9
+                            } else if s8.is_pointer_button_down_on() {
+                                0.5
+                            } else {
+                                0.0
+                            };
+                            if (want_stut - self.stutter_held).abs() > 0.01 {
+                                self.stutter_held = want_stut;
+                                self.dispatch_command(ControlCommand::SetNodeParam {
+                                    node: NodeId(4),
+                                    param: 15,
+                                    value: want_stut,
+                                });
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let mut fx_dirty = false;
+                    let fx_names = ["DRIVE ", "CHORUS", "CRUSH ", "PUMP  "];
+                    egui::Grid::new("fx_rack_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            for (i, lbl) in fx_names.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(*lbl)
+                                            .monospace()
+                                            .size(9.5)
+                                            .color(if self.fx_rack[i] > 0.02 {
+                                                NEON_MINT
+                                            } else {
+                                                TEXT_MUTED
+                                            }),
+                                    );
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(((right_w - 130.0) / 2.0).max(58.0), 15.0),
+                                            egui::Slider::new(&mut self.fx_rack[i], 0.0..=1.0)
+                                                .show_value(false),
+                                        )
+                                        .changed()
+                                    {
+                                        fx_dirty = true;
+                                    }
+                                });
+                                if i % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    if fx_dirty {
+                        self.sync_fx_rack();
                     }
 
                     ui.add_space(10.0);

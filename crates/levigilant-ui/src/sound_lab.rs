@@ -35,6 +35,9 @@ pub struct SceneSnapshot {
     /// Arpeggiator algorithm (0=OFF, 1..=8)
     #[serde(default)]
     pub arp_mode: usize,
+    /// Extended FX Rack: [Drive, Chorus, Crush, Pump]
+    #[serde(default)]
+    pub fx_rack: [f32; 4],
 }
 
 fn default_drone_level() -> f32 {
