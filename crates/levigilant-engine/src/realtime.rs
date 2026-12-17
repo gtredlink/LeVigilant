@@ -186,7 +186,8 @@ pub struct RealtimeCore {
     bpm: f32,
     sample_pos: u64,
     last_beat_idx: u64,
-    safety: SafetyStage,
+    safety_l: SafetyStage,
+    safety_r: SafetyStage,
 
     // Buffers pré-alloués pour l'évaluation du graphe (jamais d'allocation sur le thread RT)
     node_inputs: [[[f32; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
@@ -212,7 +213,7 @@ impl RealtimeCore {
             nodes,
             cables: [None; MAX_CABLES],
             cable_count: 0,
-            output_node: 2, // Par défaut : sortie sur Node 2 (svf-filter)
+            output_node: 3, // Par défaut : sortie stéréo sur Node 3 (dub-space)
             probe_node: None,
             crossfade_samples: crossfade_samples.max(1),
             quantized_swap: false,
@@ -221,7 +222,8 @@ impl RealtimeCore {
             bpm: 124.0,
             sample_pos: 0,
             last_beat_idx: 0,
-            safety: SafetyStage::new(),
+            safety_l: SafetyStage::new(),
+            safety_r: SafetyStage::new(),
             node_inputs: [[[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
             node_outputs: [[[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
             scratch_new: [[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS],
@@ -229,8 +231,8 @@ impl RealtimeCore {
             node_peaks: [0.0; MAX_NODES],
         };
 
-        // Patch DAG Phase 2 par défaut :
-        // Node 0 (clock-logic) -> Node 1 (fm-voice) -> Node 2 (svf-filter) -> OUT
+        // Patch DAG Stéréo 4 nœuds par défaut :
+        // N0 (clock-logic) -> N1 (fm-voice) + N2 (perc-synth) -> N3 (dub-space) -> MASTER L/R
         core.add_cable(PatchCable {
             from_node: 0,
             from_ch: 0,
@@ -252,9 +254,10 @@ impl RealtimeCore {
             to_ch: 2,
             gain: 1.0,
         });
+        // N0 ch3 (Percussion Bus) & ch2 (Accent) -> N2 (perc-synth)
         core.add_cable(PatchCable {
-            from_node: 1,
-            from_ch: 0,
+            from_node: 0,
+            from_ch: 3,
             to_node: 2,
             to_ch: 0,
             gain: 1.0,
@@ -264,6 +267,43 @@ impl RealtimeCore {
             from_ch: 2,
             to_node: 2,
             to_ch: 1,
+            gain: 1.0,
+        });
+        // Somme N1 (fm-voice) + N2 (perc-synth) -> N3 (dub-space L/R)
+        core.add_cable(PatchCable {
+            from_node: 1,
+            from_ch: 0,
+            to_node: 3,
+            to_ch: 0,
+            gain: 0.65,
+        });
+        core.add_cable(PatchCable {
+            from_node: 1,
+            from_ch: 0,
+            to_node: 3,
+            to_ch: 1,
+            gain: 0.65,
+        });
+        core.add_cable(PatchCable {
+            from_node: 2,
+            from_ch: 0,
+            to_node: 3,
+            to_ch: 0,
+            gain: 0.85,
+        });
+        core.add_cable(PatchCable {
+            from_node: 2,
+            from_ch: 1,
+            to_node: 3,
+            to_ch: 1,
+            gain: 0.85,
+        });
+        // Accent CV N0 ch2 -> N3 (dub-space) ch2 (modulation cutoff)
+        core.add_cable(PatchCable {
+            from_node: 0,
+            from_ch: 2,
+            to_node: 3,
+            to_ch: 2,
             gain: 1.0,
         });
 
@@ -350,12 +390,12 @@ impl RealtimeCore {
         }
     }
 
-    /// Évalue le graphe DAG en ordre topologique (0..MAX_NODES) et applique la protection
-    /// DC-Blocker + Limiter -1 dBFS sur la sortie maître.
-    pub fn render_block(&mut self, out_mono: &mut [f32]) {
+    /// Évalue le graphe DAG en ordre topologique (0..MAX_NODES) et applique la double protection
+    /// DC-Blocker + Soft Limiter (-1 dBFS) sur les canaux Stéréo L/R.
+    pub fn render_stereo_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
         self.drain_commands();
 
-        let n = out_mono.len().min(DEFAULT_BLOCK_SIZE);
+        let n = out_l.len().min(out_r.len()).min(DEFAULT_BLOCK_SIZE);
         let samples_per_beat = (self.sample_rate * 60.0 / self.bpm.clamp(20.0, 300.0)).max(1.0);
         let beat_f = self.sample_pos as f32 / samples_per_beat;
         let beat_idx = beat_f as u64;
@@ -372,9 +412,10 @@ impl RealtimeCore {
         }
 
         if !self.playing {
-            out_mono[..n].fill(0.0);
+            out_l[..n].fill(0.0);
+            out_r[..n].fill(0.0);
             self.node_peaks.fill(0.0);
-            self.push_telemetry(&out_mono[..n], false, beat_phase);
+            self.push_telemetry(&out_l[..n], false, beat_phase);
             return;
         }
 
@@ -446,7 +487,6 @@ impl RealtimeCore {
                 }
             }
 
-            // Crête par nœud (ch0) pour télémétrie câbles/cartes
             let mut n_peak = 0.0f32;
             for &s in &self.node_outputs[node_idx][0][..n] {
                 n_peak = n_peak.max(s.abs());
@@ -454,43 +494,59 @@ impl RealtimeCore {
             self.node_peaks[node_idx] = n_peak;
         }
 
-        // Protection finale DC-Blocker + Soft Limiter (-1 dBFS) sur la sortie maître
+        // Protection finale Stéréo DC-Blocker + Soft Limiter (-1 dBFS)
         let mut limiter_hit = false;
-        let master_src = &self.node_outputs[self.output_node][0];
-        for (dst, &raw) in out_mono.iter_mut().zip(master_src.iter()).take(n) {
-            let (safe, limited) = self.safety.process(raw);
-            *dst = safe;
-            limiter_hit |= limited;
+        let master_l = &self.node_outputs[self.output_node][0];
+        let master_r = &self.node_outputs[self.output_node][1];
+        for i in 0..n {
+            let (sl, hit_l) = self.safety_l.process(master_l[i]);
+            let (sr, hit_r) = self.safety_r.process(master_r[i]);
+            out_l[i] = sl;
+            out_r[i] = sr;
+            limiter_hit |= hit_l || hit_r;
         }
 
-        // Signal envoyé à l'oscilloscope : nœud sondé (`Probe`) ou sortie maître
         let mut scope_slice = [0.0f32; DEFAULT_BLOCK_SIZE];
         if let Some(p_idx) = self.probe_node {
             scope_slice[..n].copy_from_slice(&self.node_outputs[p_idx][0][..n]);
         } else {
-            scope_slice[..n].copy_from_slice(&out_mono[..n]);
+            for (dst, (&l, &r)) in scope_slice
+                .iter_mut()
+                .zip(out_l.iter().zip(out_r.iter()))
+                .take(n)
+            {
+                *dst = 0.5 * (l + r);
+            }
         }
 
         self.sample_pos += n as u64;
         self.push_telemetry(&scope_slice[..n], limiter_hit, beat_phase);
     }
 
-    /// Remplit un buffer audio entrelacé (ex. stéréo `cpal`) en découpant par blocs fixes.
+    /// Remplit un buffer audio entrelacé Stéréo/Multi-canaux (`cpal`) en découpant par blocs fixes.
     pub fn render_interleaved(&mut self, data: &mut [f32], channels: usize) {
         let ch = channels.max(1);
         let total_frames = data.len() / ch;
         let mut frame_offset = 0;
-        let mut mono_block = [0.0f32; DEFAULT_BLOCK_SIZE];
+        let mut blk_l = [0.0f32; DEFAULT_BLOCK_SIZE];
+        let mut blk_r = [0.0f32; DEFAULT_BLOCK_SIZE];
 
         while frame_offset < total_frames {
             let chunk = (total_frames - frame_offset).min(DEFAULT_BLOCK_SIZE);
-            self.render_block(&mut mono_block[..chunk]);
+            self.render_stereo_block(&mut blk_l[..chunk], &mut blk_r[..chunk]);
 
-            for (i, &sample) in mono_block.iter().enumerate().take(chunk) {
-                let s = sample.clamp(-1.0, 1.0);
+            for (i, (&sl, &sr)) in blk_l.iter().zip(blk_r.iter()).enumerate().take(chunk) {
+                let l = sl.clamp(-1.0, 1.0);
+                let r = sr.clamp(-1.0, 1.0);
                 let base = (frame_offset + i) * ch;
-                for c in 0..ch {
-                    data[base + c] = s;
+                if ch == 1 {
+                    data[base] = 0.5 * (l + r);
+                } else {
+                    data[base] = l;
+                    data[base + 1] = r;
+                    for c in 2..ch {
+                        data[base + c] = 0.0;
+                    }
                 }
             }
             frame_offset += chunk;

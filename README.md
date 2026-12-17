@@ -25,14 +25,14 @@ sudo apt install -y libasound2-dev pkg-config libwayland-dev libxkbcommon-dev
 
 1. **Compiler tous les modules WASM** :
    ```bash
-   cargo build -p osc-sine -p clock-logic -p fm-voice -p svf-filter --target wasm32-unknown-unknown --release
+   cargo build -p osc-sine -p clock-logic -p fm-voice -p svf-filter -p perc-synth -p dub-space --target wasm32-unknown-unknown --release
    ```
 2. **Lancer LeVigilant** :
    ```bash
    cargo run -p levigilant
    ```
-   Le graphe démarre automatiquement avec la chaîne :
-   `N0 clock-logic` *(Gate / Pitch CV / Accent / XOR)* → `N1 fm-voice` *(FM 2 opérateurs)* → `N2 svf-filter` *(LP/BP/HP + drive)* → `OUT`.
+   Le graphe stéréo démarre automatiquement avec la chaîne à 4 nœuds :
+   `N0 clock-logic` *(Turing Machine mutable + 5 gammes + Seed)* → `N1 fm-voice` + `N2 perc-synth` *(Kick FM + Glitch stéréo)* → `N3 dub-space` *(SVF stéréo + Delay Ping-Pong BPM)* → `MASTER L/R LIM`.
 3. **Tester le Hot-Reload par nœud** :
    - Modifie par exemple `modules/fm-voice/src/lib.rs` ou `modules/clock-logic/src/lib.rs`.
    - Clique sur **Rebuild** sur la carte du nœud dans le cockpit (ou compile depuis un terminal) : le watcher détecte le `.wasm` modifié et fait un swap sans clic (crossfade 256 samples) sans couper les autres nœuds !

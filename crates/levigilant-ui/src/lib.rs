@@ -269,20 +269,36 @@ impl LeVigilantApp {
             self.dispatch_command(ControlCommand::ApplySemantic(SemanticAction::BoostEnergy));
         } else if q.contains("reset") {
             self.dispatch_command(ControlCommand::ApplySemantic(SemanticAction::Reset));
+        } else if q.contains("seed") || q.contains("random") || q.contains("new") {
+            self.roll_new_seed();
         } else if q.contains("acid") {
             self.dispatch_command(ControlCommand::SetNodeParam {
-                node: NodeId(2),
+                node: NodeId(3),
                 param: 1,
                 value: 0.82,
             });
             self.dispatch_command(ControlCommand::SetNodeParam {
-                node: NodeId(2),
-                param: 2,
-                value: 0.72,
+                node: NodeId(3),
+                param: 3,
+                value: 0.68,
             });
-            self.bank.pages[2].slots[1].value = 0.82;
-            self.bank.pages[2].slots[2].value = 0.72;
-            self.push_log("[INTENT] Filtre SVF réglé en mode ACID (RESO 82%, DRIVE 72%)");
+            self.bank.pages[3].slots[1].value = 0.82;
+            self.bank.pages[3].slots[3].value = 0.68;
+            self.push_log("[INTENT] DUB-SPACE réglé en mode ACID (RESO 82%, FEEDBK 68%)");
+        } else if q.contains("dub") || q.contains("space") {
+            self.dispatch_command(ControlCommand::SetNodeParam {
+                node: NodeId(3),
+                param: 2,
+                value: 0.68,
+            });
+            self.dispatch_command(ControlCommand::SetNodeParam {
+                node: NodeId(3),
+                param: 3,
+                value: 0.76,
+            });
+            self.bank.pages[3].slots[2].value = 0.68;
+            self.bank.pages[3].slots[3].value = 0.76;
+            self.push_log("[INTENT] DUB-SPACE ouvert (DLY MIX 68%, FEEDBK 76%)");
         } else if q.contains("fast") || q.contains("vite") {
             let next = (self.kernel.bpm + 10.0).min(240.0);
             self.dispatch_command(ControlCommand::SetBpm(next));
@@ -299,6 +315,23 @@ impl LeVigilantApp {
                 "[INTENT] Mots-clés locaux : build, break, darker, sparser, energy, acid, faster, slower, quant, revert, reset (MCP IA en Phase 3)",
             );
         }
+    }
+
+    fn roll_new_seed(&mut self) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1337, |d| d.subsec_nanos());
+        let seed_norm = ((nanos % 997) as f32) / 997.0;
+        self.bank.pages[0].slots[3].value = seed_norm;
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 3,
+            value: seed_norm,
+        });
+        self.push_log(format!(
+            "[SEED] Nouveau motif génératif généré (seed={:.3})",
+            seed_norm
+        ));
     }
 
     fn trigger_cargo_rebuild(&mut self, target_node: Option<NodeId>) {
@@ -491,6 +524,17 @@ impl eframe::App for LeVigilantApp {
                     {
                         self.trigger_cargo_rebuild(None);
                     }
+                    if ui
+                        .button(
+                            RichText::new("🎲 NEW SEED")
+                                .monospace()
+                                .strong()
+                                .color(NEON_MAGENTA),
+                        )
+                        .clicked()
+                    {
+                        self.roll_new_seed();
+                    }
                     let q_label = if self.quantized_swap {
                         RichText::new("QUANT: BEAT").monospace().color(NEON_MINT)
                     } else {
@@ -563,7 +607,7 @@ impl eframe::App for LeVigilantApp {
             let mut probe_req: Option<Option<NodeId>> = None;
 
             ui.horizontal(|ui| {
-                let node_colors = [NEON_CYAN, NEON_MINT, AMBER_GOLD];
+                let node_colors = [NEON_CYAN, NEON_MINT, NEON_MAGENTA, AMBER_GOLD];
                 for (i, (node_id, pkg_name, can_rev)) in specs_snapshot.iter().enumerate() {
                     let idx = node_id.0 as usize;
                     let gen_num = self.last_telem.node_generations[idx];
@@ -584,7 +628,7 @@ impl eframe::App for LeVigilantApp {
                             if selected { accent } else { BORDER_SUBTLE },
                         ))
                         .show(ui, |ui| {
-                            ui.set_min_width(248.0);
+                            ui.set_min_width(205.0);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     if ui
@@ -607,9 +651,9 @@ impl eframe::App for LeVigilantApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             let gen_txt = if pending {
-                                                format!("ARMED -> #{}", gen_num + 1)
+                                                format!("ARM->#{}", gen_num + 1)
                                             } else {
-                                                format!("gen #{gen_num}")
+                                                format!("#{gen_num}")
                                             };
                                             ui.label(
                                                 RichText::new(gen_txt)
@@ -627,7 +671,7 @@ impl eframe::App for LeVigilantApp {
 
                                 // Mini barre VU inline du nœud
                                 let (vu_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(240.0, 4.0),
+                                    Vec2::new(198.0, 4.0),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().rect_filled(
@@ -902,8 +946,8 @@ pub fn run_cockpit(init: CockpitInit) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_title("LeVigilant — Cyber-Modular WASM Cockpit")
-            .with_inner_size([980.0, 650.0]),
+            .with_title("LeVigilant — Cyber-Modular Stereo WASM Cockpit")
+            .with_inner_size([1060.0, 670.0]),
         ..Default::default()
     };
 

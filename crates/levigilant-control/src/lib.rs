@@ -135,9 +135,9 @@ impl ControlBank {
             title: "N0 CLOCK-LOGIC".to_string(),
             slots: [
                 EncoderSlot::node_param("DENSITY", NodeId(0), 0, 0.65),
-                EncoderSlot::node_param("PATTERN", NodeId(0), 1, 0.35),
-                EncoderSlot::node_param("GATE LEN", NodeId(0), 2, 0.45),
-                EncoderSlot::node_param("MELODY", NodeId(0), 3, 0.50),
+                EncoderSlot::node_param("MUTATE", NodeId(0), 1, 0.18),
+                EncoderSlot::node_param("SCALE", NodeId(0), 2, 0.25),
+                EncoderSlot::node_param("SEED", NodeId(0), 3, 0.37),
                 m0[0].clone(),
                 m0[1].clone(),
                 m0[2].clone(),
@@ -159,13 +159,27 @@ impl ControlBank {
             ],
         };
 
-        let p_svf = ParameterPage {
-            title: "N2 SVF-FILTER".to_string(),
+        let p_perc = ParameterPage {
+            title: "N2 PERC-SYNTH".to_string(),
             slots: [
-                EncoderSlot::node_param("CUTOFF", NodeId(2), 0, 0.65),
-                EncoderSlot::node_param("RESO", NodeId(2), 1, 0.30),
-                EncoderSlot::node_param("DRIVE", NodeId(2), 2, 0.20),
-                EncoderSlot::node_param("MOD AMT", NodeId(2), 3, 0.50),
+                EncoderSlot::node_param("KICK LVL", NodeId(2), 0, 0.72),
+                EncoderSlot::node_param("KICK DEC", NodeId(2), 1, 0.45),
+                EncoderSlot::node_param("GLITCH", NodeId(2), 2, 0.42),
+                EncoderSlot::node_param("PUNCH", NodeId(2), 3, 0.55),
+                m0[0].clone(),
+                m0[1].clone(),
+                m0[2].clone(),
+                m0[3].clone(),
+            ],
+        };
+
+        let p_dub = ParameterPage {
+            title: "N3 DUB-SPACE".to_string(),
+            slots: [
+                EncoderSlot::node_param("CUTOFF", NodeId(3), 0, 0.68),
+                EncoderSlot::node_param("RESO", NodeId(3), 1, 0.32),
+                EncoderSlot::node_param("DLY MIX", NodeId(3), 2, 0.36),
+                EncoderSlot::node_param("FEEDBK", NodeId(3), 3, 0.48),
                 m0[0].clone(),
                 m0[1].clone(),
                 m0[2].clone(),
@@ -174,21 +188,24 @@ impl ControlBank {
         };
 
         let mut bank = Self {
-            pages: vec![p_clock, p_fm, p_svf],
+            pages: vec![p_clock, p_fm, p_perc, p_dub],
             active_page: 0,
             snap_a: None,
             snap_b: None,
             ab_morph: 0.0,
         };
-        // Snapshot A par défaut = état initial propre ; Snapshot B = état plus intense
+        // Snapshot A = état initial équilibré ; Snapshot B = état plus intense/dub/mutant
         bank.store_snapshot_a();
         let mut snap_b_vals = bank.capture_snapshot().values;
         snap_b_vals[0][0] = 0.88; // clock density
-        snap_b_vals[0][1] = 0.72; // clock pattern
+        snap_b_vals[0][1] = 0.55; // clock mutate
         snap_b_vals[1][0] = 0.62; // fm ratio
         snap_b_vals[1][1] = 0.82; // fm index
-        snap_b_vals[2][0] = 0.85; // svf cutoff
-        snap_b_vals[2][1] = 0.68; // svf reso
+        snap_b_vals[2][0] = 0.88; // kick lvl
+        snap_b_vals[2][2] = 0.75; // glitch lvl
+        snap_b_vals[3][0] = 0.86; // dub cutoff
+        snap_b_vals[3][2] = 0.62; // delay mix
+        snap_b_vals[3][3] = 0.72; // feedback
         for page_vals in &mut snap_b_vals {
             page_vals[4] = 0.85; // ENERGY
             page_vals[5] = 0.80; // DENSITY
@@ -329,7 +346,7 @@ mod tests {
     #[test]
     fn multi_page_bank_maps_nodes_and_syncs_macros() {
         let mut bank = ControlBank::default_phase2();
-        assert_eq!(bank.pages.len(), 3);
+        assert_eq!(bank.pages.len(), 4);
         assert_eq!(bank.current().title, "N0 CLOCK-LOGIC");
 
         match bank.current().slots[0].command_for_value(1.5) {
@@ -353,8 +370,8 @@ mod tests {
     fn ab_morph_interpolates_snapshots_and_emits_commands() {
         let mut bank = ControlBank::default_phase2();
         let cmds_mid = bank.apply_ab_morph(0.5);
-        // 3 pages * 4 node params + 4 global macros = 16 commands
-        assert_eq!(cmds_mid.len(), 16);
+        // 4 pages * 4 node params + 4 global macros = 20 commands
+        assert_eq!(cmds_mid.len(), 20);
         // Energy should be midpoint between 0.50 (A) and 0.85 (B) = 0.675
         assert!((bank.pages[0].slots[4].value - 0.675).abs() < 0.01);
     }
@@ -362,7 +379,7 @@ mod tests {
     #[test]
     fn surface_feedback_mirrors_active_page_and_gates() {
         let mut bank = ControlBank::default_phase2();
-        bank.select_page(2);
+        bank.select_page(3);
         let kernel = KernelState {
             bpm: 132.0,
             playing: true,
@@ -370,9 +387,9 @@ mod tests {
         };
 
         let fb = SurfaceFeedback::from_bank(&bank, &kernel, 0.72, [1.0, 0.5, 0.8, 0.0]);
-        assert_eq!(fb.page_index, 2);
-        assert_eq!(fb.page_count, 3);
-        assert_eq!(fb.page_title, "N2 SVF-FILTER");
+        assert_eq!(fb.page_index, 3);
+        assert_eq!(fb.page_count, 4);
+        assert_eq!(fb.page_title, "N3 DUB-SPACE");
         assert_eq!(fb.labels[0], "CUTOFF");
         assert_eq!(fb.labels[4], "ENERGY");
         assert!((fb.bpm - 132.0).abs() < f32::EPSILON);

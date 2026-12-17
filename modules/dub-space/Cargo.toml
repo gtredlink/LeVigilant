@@ -1,0 +1,12 @@
+[package]
+name = "dub-space"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stereo SVF Filter + BPM-synced Ping-Pong Dub Delay WASM module for LeVigilant."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+levigilant-abi.workspace = true

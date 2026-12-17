@@ -15,9 +15,9 @@ fn default_dag_specs() -> Vec<NodeWatchSpec> {
 
     let mut p_clock = [0.0; MAX_PARAMS];
     p_clock[0] = 0.65; // DENSITY
-    p_clock[1] = 0.35; // PATTERN
-    p_clock[2] = 0.45; // GATE LEN
-    p_clock[3] = 0.50; // MELODY
+    p_clock[1] = 0.18; // MUTATE
+    p_clock[2] = 0.25; // SCALE (Phrygian/Dark)
+    p_clock[3] = 0.37; // SEED
     p_clock[4] = 0.50; // MACRO ENERGY
     p_clock[5] = 0.50; // MACRO DENSITY
     p_clock[6] = 0.25; // MACRO TENSION
@@ -31,14 +31,23 @@ fn default_dag_specs() -> Vec<NodeWatchSpec> {
     p_fm[5] = 0.50;
     p_fm[6] = 0.25;
 
-    let mut p_svf = [0.0; MAX_PARAMS];
-    p_svf[0] = 0.65; // CUTOFF
-    p_svf[1] = 0.30; // RESO
-    p_svf[2] = 0.20; // DRIVE
-    p_svf[3] = 0.50; // MOD AMT
-    p_svf[4] = 0.50;
-    p_svf[5] = 0.50;
-    p_svf[6] = 0.25;
+    let mut p_perc = [0.0; MAX_PARAMS];
+    p_perc[0] = 0.72; // KICK LVL
+    p_perc[1] = 0.45; // KICK DECAY
+    p_perc[2] = 0.42; // GLITCH / HAT
+    p_perc[3] = 0.55; // PUNCH
+    p_perc[4] = 0.50;
+    p_perc[5] = 0.50;
+    p_perc[6] = 0.25;
+
+    let mut p_dub = [0.0; MAX_PARAMS];
+    p_dub[0] = 0.68; // CUTOFF
+    p_dub[1] = 0.32; // RESO
+    p_dub[2] = 0.36; // DELAY MIX
+    p_dub[3] = 0.48; // FEEDBACK
+    p_dub[4] = 0.50;
+    p_dub[5] = 0.50;
+    p_dub[6] = 0.25;
 
     vec![
         NodeWatchSpec {
@@ -55,9 +64,15 @@ fn default_dag_specs() -> Vec<NodeWatchSpec> {
         },
         NodeWatchSpec {
             node: NodeId(2),
-            package_name: "svf-filter".to_string(),
-            wasm_path: base.join("svf_filter.wasm"),
-            initial_params: p_svf,
+            package_name: "perc-synth".to_string(),
+            wasm_path: base.join("perc_synth.wasm"),
+            initial_params: p_perc,
+        },
+        NodeWatchSpec {
+            node: NodeId(3),
+            package_name: "dub-space".to_string(),
+            wasm_path: base.join("dub_space.wasm"),
+            initial_params: p_dub,
         },
     ]
 }

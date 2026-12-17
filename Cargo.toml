@@ -11,6 +11,8 @@ members = [
     "modules/clock-logic",
     "modules/fm-voice",
     "modules/svf-filter",
+    "modules/perc-synth",
+    "modules/dub-space",
 ]
 
 [workspace.package]

@@ -1,0 +1,12 @@
+[package]
+name = "perc-synth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Generative FM Kick + Metallic XOR Hi-Hat/Glitch stereo percussion WASM module."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+levigilant-abi.workspace = true
