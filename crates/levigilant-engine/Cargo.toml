@@ -5,5 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "Real-time audio graph engine and hot-reloadable WASM module host for LeVigilant."
 
+[features]
+default = ["audio"]
+audio = ["dep:cpal"]
+
 [dependencies]
 levigilant-abi.workspace = true
+anyhow.workspace = true
+cpal = { workspace = true, optional = true }
+notify.workspace = true
+rtrb.workspace = true
+wasmtime.workspace = true

@@ -40,3 +40,19 @@ impl Default for KernelState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_defaults_are_valid() {
+        let k = KernelState::default();
+        assert!((k.bpm - 124.0).abs() < f32::EPSILON);
+        assert!(!k.playing);
+        assert!((0.0..=1.0).contains(&k.macros.energy));
+        assert!((0.0..=1.0).contains(&k.macros.density));
+        assert!((0.0..=1.0).contains(&k.macros.tension));
+        assert!((0.0..=1.0).contains(&k.macros.morph));
+    }
+}

@@ -5,8 +5,15 @@ edition.workspace = true
 license.workspace = true
 description = "LeVigilant main binary: real-time generative WASM modular audio environment."
 
+[features]
+default = ["audio"]
+audio = ["levigilant-engine/audio"]
+
 [dependencies]
+levigilant-abi.workspace = true
 levigilant-control.workspace = true
-levigilant-engine.workspace = true
+levigilant-engine = { workspace = true, default-features = false }
 levigilant-kernel.workspace = true
 levigilant-ui.workspace = true
+anyhow.workspace = true
+rtrb.workspace = true

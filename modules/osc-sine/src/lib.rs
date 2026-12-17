@@ -48,7 +48,11 @@ pub extern "C" fn lv_abi_version() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn lv_init(sample_rate: f32, _block_size: u32) {
     unsafe {
-        STATE.sample_rate = if sample_rate > 1000.0 { sample_rate } else { 48_000.0 };
+        STATE.sample_rate = if sample_rate > 1000.0 {
+            sample_rate
+        } else {
+            48_000.0
+        };
         STATE.phase = 0.0;
     }
 }

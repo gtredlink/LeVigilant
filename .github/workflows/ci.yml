@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: Build, WASM, Tests & Clippy (Ubuntu)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio & windowing dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config libwayland-dev libxkbcommon-dev
+
+      - name: Install Rust toolchain & wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Build WASM modules (release)
+        run: cargo build -p osc-sine --target wasm32-unknown-unknown --release
+
+      - name: Run workspace unit & hot-reload integration tests
+        run: cargo test --workspace --exclude osc-sine
+
+      - name: Run Clippy (host workspace)
+        run: cargo clippy --workspace --exclude osc-sine --all-targets -- -D warnings
+
+      - name: Check offline/no-audio feature build
+        run: cargo check -p levigilant --no-default-features
