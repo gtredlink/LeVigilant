@@ -150,6 +150,7 @@ pub struct LeVigilantApp {
     scene_chain_bars: u64, // 0=OFF, 4, 8, 16 (Follow Actions Ableton-style)
     last_handled_bar: u64,
     last_sample_step: u8,
+    last_riff_archetype: usize,
     auto_drop_enabled: bool,
     breakdown_cycle: Option<(u64, SceneSnapshot)>,
     dj_filter: f32,
@@ -286,6 +287,7 @@ impl LeVigilantApp {
             scene_chain_bars: 0,
             last_handled_bar: 0,
             last_sample_step: 255,
+            last_riff_archetype: 99,
             auto_drop_enabled: false,
             breakdown_cycle: None,
             dj_filter: 0.0,
@@ -1383,48 +1385,139 @@ impl LeVigilantApp {
         let mut rng = MutateRng::from_clock(self.last_telem.bar_index + 42);
         let step_count = if self.meter_7_8 { 14 } else { 16 };
 
-        // Efface l'ancienne mélodie puis génère un vrai nouveau riff musical sur 1.5 octave !
+        // Choisit un archétype mélodique différent du précédent (8 styles musicaux variés !)
+        let mut archetype = (rng.next_u64() as usize) % 8;
+        if archetype == self.last_riff_archetype {
+            archetype = (archetype + 1) % 8;
+        }
+        self.last_riff_archetype = archetype;
+
         self.clear_user_melody();
-        let contour = (rng.next_u64() as usize) % 4;
-        let density = (0.42 + self.kernel.macros.density * 0.40).clamp(0.35, 0.85);
+        // Transposition octaviale aléatoire subtile (+0 ou +12 sur les styles mélodiques)
+        let oct_shift: u8 = if self.style_mode != 0 && rng.next_f32() < 0.30 {
+            12
+        } else {
+            0
+        };
+        let motif_root = (rng.next_u64() as usize) % 3; // Départ sur tonique, 2e ou 3e degré
+
+        // Génère les 16 (ou 14) pas selon l'archétype choisi
+        const ARCH_NAMES: [&str; 8] = [
+            "Call & Response",
+            "Club Syncopation",
+            "Broken Chord Arp",
+            "3-Step Polymetric",
+            "Melancholic Descent",
+            "Fifth/Octave Bounce",
+            "Pentatonic Hook",
+            "Acid Offbeat Line",
+        ];
 
         for s in 0..step_count {
-            let fire = s == 0 || (s % 4 == 0 && rng.next_f32() < 0.78) || rng.next_f32() < density;
-            if !fire {
-                continue;
-            }
-            let deg = match contour {
-                // 0: Arpège ascendant/descendant expressif
-                0 => ((s * 2 + (rng.next_u64() as usize % 3)) % 10).min(11),
-                // 1: Ligne syncopée grave + sauts aigus
-                1 => {
-                    if s % 4 == 0 {
-                        0
-                    } else if rng.next_f32() < 0.35 {
-                        7 + (rng.next_u64() as usize % 5)
+            let deg_opt: Option<usize> = match archetype {
+                // 0: Question / Réponse (motif 0..7, réponse qui résout 8..15)
+                0 => {
+                    const MASK: [i8; 16] = [0, -1, 2, -1, 4, -1, 3, 2, 0, -1, 4, -1, 7, -1, 5, 4];
+                    let d = MASK[s];
+                    if d >= 0 {
+                        Some(((d as usize) + motif_root) % 12)
                     } else {
-                        (rng.next_u64() as usize) % 6
+                        None
                     }
                 }
-                // 2: Motif hypnotique 3-4 notes
-                2 => {
-                    let motif = [0usize, 2, 4, 7];
-                    motif[(s + (rng.next_u64() as usize % 2)) % motif.len()]
+                // 1: Basse / Lead Syncopée Club / UKG (appuis 0, 3, 6, 8, 11, 14)
+                1 => {
+                    if matches!(s, 0 | 3 | 6 | 8 | 11 | 14) {
+                        const DEGS: [usize; 6] = [0, 4, 2, 0, 7, 5];
+                        let pick = DEGS[(s + (rng.next_u64() as usize % 2)) % DEGS.len()];
+                        Some(pick)
+                    } else {
+                        None
+                    }
                 }
-                // 3: Mélodie libre pondérée sur la gamme
-                _ => (rng.next_u64() as usize) % 12,
+                // 2: Arpège Brisé (tierces & quintes)
+                2 => {
+                    if s % 2 == 0 || rng.next_f32() < 0.35 {
+                        const ARP: [usize; 8] = [0, 2, 4, 7, 9, 7, 4, 2];
+                        Some((ARP[(s + motif_root) % 8]) % 12)
+                    } else {
+                        None
+                    }
+                }
+                // 3: Ostinato Polymétrique 3-pas sur 16 (arme secrète Techno / Minimal !)
+                3 => {
+                    let p3 = [motif_root, (motif_root + 2) % 12, (motif_root + 4) % 12];
+                    if s % 3 == 0 || s % 4 == 0 {
+                        Some(p3[s % 3])
+                    } else {
+                        None
+                    }
+                }
+                // 4: Descente Cinématique / Mélancolique
+                4 => {
+                    const DESC: [i8; 16] = [7, -1, -1, 6, 5, -1, 4, -1, 3, -1, 2, -1, 4, -1, 0, -1];
+                    let d = DESC[s];
+                    if d >= 0 {
+                        Some(((d as usize) + (motif_root % 2)) % 12)
+                    } else {
+                        None
+                    }
+                }
+                // 5: Sauts de Quinte & Octave (Synthwave / Electro)
+                5 => {
+                    if s % 2 == 0 {
+                        const BOUNCE: [usize; 8] = [0, 7, 4, 7, 2, 9, 5, 7];
+                        Some(BOUNCE[(s / 2) % 8])
+                    } else {
+                        None
+                    }
+                }
+                // 6: Hook Pentatonique accrocheur (respirant & chantant)
+                6 => {
+                    const PENTA: [usize; 5] = [0, 2, 3, 4, 6];
+                    if matches!(s, 0 | 2 | 5 | 8 | 10 | 12 | 14) {
+                        let idx = (rng.next_u64() as usize) % PENTA.len();
+                        let oct = if s >= 10 && rng.next_f32() < 0.45 {
+                            7
+                        } else {
+                            0
+                        };
+                        Some((PENTA[idx] + oct).min(11))
+                    } else {
+                        None
+                    }
+                }
+                // 7: Ligne Acid 303 à contretemps & sauts d'octave
+                _ => {
+                    if s == 0 || matches!(s, 2 | 3 | 6 | 7 | 10 | 11 | 14 | 15) {
+                        let deg = if s % 4 == 0 {
+                            0
+                        } else if s % 4 == 3 {
+                            7 + (rng.next_u64() as usize % 3)
+                        } else {
+                            [0, 1, 2, 4, 5][(rng.next_u64() as usize) % 5]
+                        };
+                        Some(deg.min(11))
+                    } else {
+                        None
+                    }
+                }
             };
-            let midi = scale[deg];
-            self.user_melody_ui[s] = midi;
-            let packed = (s * 128 + midi as usize) as f32 / 2048.0;
-            self.dispatch_command(ControlCommand::SetNodeParam {
-                node: NodeId(0),
-                param: 14,
-                value: packed.clamp(0.001, 0.998),
-            });
+
+            if let Some(deg) = deg_opt {
+                let midi = (scale[deg] + oct_shift).clamp(24, 96);
+                self.user_melody_ui[s] = midi;
+                let packed = (s * 128 + midi as usize) as f32 / 2048.0;
+                self.dispatch_command(ControlCommand::SetNodeParam {
+                    node: NodeId(0),
+                    param: 14,
+                    value: packed.clamp(0.001, 0.998),
+                });
+            }
         }
         self.push_log(format!(
-            "[NEW RIFF] Generated fresh {step_count}-step melody (contour #{contour})"
+            "[NEW RIFF] {} ({step_count} steps)",
+            ARCH_NAMES[archetype]
         ));
     }
 
