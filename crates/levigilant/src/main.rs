@@ -1,8 +1,9 @@
 use std::path::PathBuf;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, RwLock, atomic::AtomicBool, mpsc};
 
 use anyhow::Result;
 use levigilant_abi::MAX_PARAMS;
+use levigilant_control::{ControlCommand, DEFAULT_MCP_ADDR, LiveSnapshot, spawn_mcp_server};
 use levigilant_engine::{
     AudioCommand, EngineConfig, HotReloadCoordinator, NodeId, NodeWatchSpec, RealtimeCore,
     TelemetryBlock, WasmNode, engine_banner, spawn_multi_wasm_watcher,
@@ -132,11 +133,39 @@ fn main() -> Result<()> {
     let (watcher_rx, _watcher_handle) = spawn_multi_wasm_watcher(specs.clone(), stop_flag.clone())?;
     let coordinator = HotReloadCoordinator::new(specs, sample_rate, cfg.block_size)?;
 
+    // Serveur MCP Streamable HTTP live (Phase 3)
+    let mcp_snapshot = Arc::new(RwLock::new(LiveSnapshot::default()));
+    let (mcp_cmd_tx, mcp_cmd_rx) = mpsc::channel::<ControlCommand>();
+    let mcp_addr_cfg =
+        std::env::var("LEVIGILANT_MCP_ADDR").unwrap_or_else(|_| DEFAULT_MCP_ADDR.to_string());
+    let (mcp_addr, mcp_requests) = match spawn_mcp_server(
+        &mcp_addr_cfg,
+        mcp_snapshot.clone(),
+        mcp_cmd_tx,
+        stop_flag.clone(),
+    ) {
+        Ok(h) => {
+            println!("LeVigilant MCP Server listening on http://{}/mcp", h.addr);
+            (h.addr, h.request_count)
+        }
+        Err(e) => {
+            eprintln!("[WARN] MCP server non démarré ({mcp_addr_cfg}) : {e}");
+            (
+                "OFF".to_string(),
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            )
+        }
+    };
+
     let init = CockpitInit {
         cmd_tx,
         trash_rx,
         telem_rx,
         watcher_rx,
+        mcp_cmd_rx,
+        mcp_snapshot,
+        mcp_addr,
+        mcp_requests,
         coordinator,
         audio_status,
         stop_flag,

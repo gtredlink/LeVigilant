@@ -4,8 +4,14 @@
 //!   alignée sur les surfaces physiques type M-VAVE FM-1.
 //! - `ControlSurface` : trait à implémenter pour MIDI CC ou un futur firmware FM-1 sans toucher au moteur.
 
+pub mod mcp_server;
+
 use levigilant_engine::NodeId;
 use levigilant_kernel::{KernelState, SemanticAction};
+
+pub use mcp_server::{
+    DEFAULT_MCP_ADDR, LiveSnapshot, McpServerHandle, NodeSnapshot, ParamSnapshot, spawn_mcp_server,
+};
 
 /// Commandes unifiées pouvant provenir de l'UI, d'un agent MCP ou d'un contrôleur physique.
 #[derive(Clone, Debug)]
@@ -31,6 +37,8 @@ pub enum ControlCommand {
     SetAutoArrange(bool),
     SetProbeNode(Option<NodeId>),
     ApplySemantic(SemanticAction),
+    RollNewSeed,
+    SetAbMorph(f32),
     SelectPage(usize),
 }
 

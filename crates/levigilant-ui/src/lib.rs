@@ -12,8 +12,8 @@ mod widgets;
 use std::collections::VecDeque;
 use std::process::Command;
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+    Arc, RwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 use std::thread;
@@ -21,7 +21,9 @@ use std::thread;
 use eframe::egui;
 use egui::{Color32, Rect, RichText, Vec2};
 use levigilant_abi::ABI_VERSION;
-use levigilant_control::{ControlBank, ControlCommand, SurfaceFeedback};
+use levigilant_control::{
+    ControlBank, ControlCommand, LiveSnapshot, NodeSnapshot, ParamSnapshot, SurfaceFeedback,
+};
 use levigilant_engine::{
     AudioCommand, HotReloadCoordinator, NodeId, ReloadEvent, TelemetryBlock, WasmNode, drain_trash,
 };
@@ -51,6 +53,10 @@ pub struct CockpitInit {
     pub trash_rx: Consumer<Box<WasmNode>>,
     pub telem_rx: Consumer<TelemetryBlock>,
     pub watcher_rx: mpsc::Receiver<NodeId>,
+    pub mcp_cmd_rx: mpsc::Receiver<ControlCommand>,
+    pub mcp_snapshot: Arc<RwLock<LiveSnapshot>>,
+    pub mcp_addr: String,
+    pub mcp_requests: Arc<AtomicU64>,
     pub coordinator: HotReloadCoordinator,
     pub audio_status: String,
     pub stop_flag: Arc<AtomicBool>,
@@ -61,6 +67,10 @@ pub struct LeVigilantApp {
     trash_rx: Consumer<Box<WasmNode>>,
     telem_rx: Consumer<TelemetryBlock>,
     watcher_rx: mpsc::Receiver<NodeId>,
+    mcp_cmd_rx: mpsc::Receiver<ControlCommand>,
+    mcp_snapshot: Arc<RwLock<LiveSnapshot>>,
+    mcp_addr: String,
+    mcp_requests: Arc<AtomicU64>,
     coordinator: HotReloadCoordinator,
     stop_flag: Arc<AtomicBool>,
 
@@ -90,6 +100,7 @@ impl LeVigilantApp {
     pub fn new(mut init: CockpitInit) -> Self {
         let mut logs = VecDeque::with_capacity(64);
         logs.push_back(format!("Audio : {}", init.audio_status));
+        logs.push_back(format!("MCP Live : http://{}/mcp", init.mcp_addr));
 
         for ev in init.coordinator.load_all(&mut init.cmd_tx) {
             match ev {
@@ -129,6 +140,10 @@ impl LeVigilantApp {
             trash_rx: init.trash_rx,
             telem_rx: init.telem_rx,
             watcher_rx: init.watcher_rx,
+            mcp_cmd_rx: init.mcp_cmd_rx,
+            mcp_snapshot: init.mcp_snapshot,
+            mcp_addr: init.mcp_addr,
+            mcp_requests: init.mcp_requests,
             coordinator: init.coordinator,
             stop_flag: init.stop_flag,
             kernel,
@@ -183,6 +198,11 @@ impl LeVigilantApp {
                 let _ = self.cmd_tx.push(AudioCommand::SetMacro { index, value });
             }
             ControlCommand::SetNodeParam { node, param, value } => {
+                let p_idx = node.0 as usize;
+                let s_idx = param as usize;
+                if p_idx < self.bank.pages.len() && s_idx < 4 {
+                    self.bank.pages[p_idx].slots[s_idx].value = value.clamp(0.0, 1.0);
+                }
                 self.coordinator.set_cached_param(node, param, value);
                 let _ = self.cmd_tx.push(AudioCommand::SetNodeParam {
                     node,
@@ -221,6 +241,14 @@ impl LeVigilantApp {
                     action.label(),
                     self.kernel.active_section
                 ));
+            }
+            ControlCommand::RollNewSeed => {
+                self.roll_new_seed();
+            }
+            ControlCommand::SetAbMorph(t) => {
+                for sub_cmd in self.bank.apply_ab_morph(t) {
+                    self.dispatch_command(sub_cmd);
+                }
             }
             ControlCommand::SelectPage(idx) => {
                 self.bank.select_page(idx);
@@ -449,6 +477,87 @@ impl LeVigilantApp {
             self.reload_node(node_id);
         }
 
+        // Drainer les commandes arrivant des agents IA via MCP (même bus unifié)
+        let mut mcp_cmds = Vec::new();
+        while let Ok(cmd) = self.mcp_cmd_rx.try_recv() {
+            mcp_cmds.push(cmd);
+        }
+        for cmd in mcp_cmds {
+            self.push_log(format!("[MCP] {:?}", cmd));
+            self.dispatch_command(cmd);
+        }
+
+        // Publier le LiveSnapshot pour les lectures MCP (`graph_inspect` / `telemetry_read`)
+        if let Ok(mut snap) = self.mcp_snapshot.try_write() {
+            let peak_db = if self.last_telem.peak > 1e-6 {
+                20.0 * self.last_telem.peak.log10()
+            } else {
+                -96.0
+            };
+            let rms_db = if self.last_telem.rms > 1e-6 {
+                20.0 * self.last_telem.rms.log10()
+            } else {
+                -96.0
+            };
+            let mut spec8 = [0.0f32; 8];
+            for (i, out) in spec8.iter_mut().enumerate() {
+                *out = 0.25
+                    * (self.spec_bands[i * 4]
+                        + self.spec_bands[i * 4 + 1]
+                        + self.spec_bands[i * 4 + 2]
+                        + self.spec_bands[i * 4 + 3]);
+            }
+            let nodes = self
+                .coordinator
+                .specs()
+                .iter()
+                .enumerate()
+                .map(|(i, spec)| {
+                    let idx = spec.node.0 as usize;
+                    let page = &self.bank.pages[i];
+                    NodeSnapshot {
+                        id: spec.node.0,
+                        title: page.title.clone(),
+                        package: spec.package_name.clone(),
+                        generation: self.last_telem.node_generations[idx],
+                        peak: self.last_telem.node_peaks[idx],
+                        params: (0..4)
+                            .map(|p| ParamSnapshot {
+                                index: p as u32,
+                                label: page.slots[p].label.clone(),
+                                value: page.slots[p].value,
+                            })
+                            .collect(),
+                    }
+                })
+                .collect();
+
+            *snap = LiveSnapshot {
+                playing: self.kernel.playing,
+                bpm: self.kernel.bpm,
+                auto_arrange: self.kernel.auto_arrange,
+                quantized_swap: self.quantized_swap,
+                active_section: self.kernel.active_section.clone(),
+                bar_index: self.last_telem.bar_index,
+                step_16: self.last_telem.step_16,
+                macros: [
+                    self.kernel.macros.energy,
+                    self.kernel.macros.density,
+                    self.kernel.macros.tension,
+                    self.kernel.macros.morph,
+                ],
+                ab_morph: self.bank.ab_morph,
+                peak: self.last_telem.peak,
+                rms: self.last_telem.rms,
+                peak_db,
+                rms_db,
+                limiter_active: self.last_telem.limiter_active,
+                gate_lanes: self.last_telem.gate_lanes,
+                spectrum_8: spec8,
+                nodes,
+            };
+        }
+
         if let Some(rx) = self.build_rx.as_ref()
             && let Ok((target_node, msg)) = rx.try_recv()
         {
@@ -568,6 +677,18 @@ impl eframe::App for LeVigilantApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let reqs = self.mcp_requests.load(Ordering::Relaxed);
+                    let mcp_txt = format!("MCP {} ({reqs})", self.mcp_addr);
+                    ui.label(
+                        RichText::new(mcp_txt)
+                            .monospace()
+                            .size(10.5)
+                            .color(if reqs > 0 { NEON_CYAN } else { TEXT_MUTED }),
+                    )
+                    .on_hover_text(format!(
+                        "Serveur MCP actif sur http://{}/mcp",
+                        self.mcp_addr
+                    ));
                     if ui.selectable_label(self.show_logs, "LOGS").clicked() {
                         self.show_logs = !self.show_logs;
                     }

@@ -8,3 +8,5 @@ description = "Unified control bus, MCP server for AI agents, and ControlSurface
 [dependencies]
 levigilant-engine.workspace = true
 levigilant-kernel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
