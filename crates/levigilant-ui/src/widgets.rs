@@ -330,7 +330,7 @@ pub fn draw_phosphor_scope(ui: &mut egui::Ui, view: ScopeView<'_>) {
     );
 }
 
-/// Dessine la matrice de gates / CV 4 pistes défilante (façon analyseur logique Sentinel 2).
+/// Dessine la matrice de gates / CV 4 pistes défilante (style analyseur logique).
 pub fn draw_gate_matrix(ui: &mut egui::Ui, width: f32, gate_history: &VecDeque<[f32; 4]>) {
     let desired = Vec2::new(width, 138.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
@@ -519,7 +519,7 @@ pub fn draw_spectrum_32(ui: &mut egui::Ui, width: f32, bands: &[f32; 32], peaks:
     );
 }
 
-/// Dessine la courbe glissante Loudness / RMS (dBFS) façon Sentinel 2.
+/// Dessine la courbe glissante Loudness / RMS (dBFS).
 pub fn draw_loudness_curve(ui: &mut egui::Ui, width: f32, lufs_history: &VecDeque<f32>) {
     let desired = Vec2::new(width, 138.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());

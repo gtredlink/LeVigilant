@@ -1,54 +1,72 @@
 # LeVigilant
 
-Environnement de création musicale génératif, modulaire et temps réel en **Rust**, avec modules DSP **WebAssembly (WASM)** rechargeables à chaud (*hot-reload*) et architecture **Agent-Native (MCP)**.
+A real-time, generative modular audio engine and live performance instrument written in **Rust**, featuring **hot-reloadable WebAssembly (WASM) DSP modules**, GPU-accelerated telemetry (`wgpu`), and a built-in **Model Context Protocol (MCP)** server for AI-assisted live patching and module authoring.
 
-Inspiré par l'approche modulaire/télémétrique de *Sentinel 2*, pensé dès l'origine pour :
-- un moteur audio temps réel strict (`no_alloc`, `no_lock`, `no_drop` sur le thread audio),
-- un graphe DAG multi-nœuds (Audio / CV / Gate) où chaque module WASM se recharge indépendamment sans clic,
-- un contrôle unifié (UI GPU `wgpu`, futur serveur MCP, et à terme surface matérielle **M-VAVE FM-1**).
+## Key Features
+
+- **Strict Real-Time Safety**: Zero heap allocations, zero locks, zero I/O, and zero WASM instance drops on the audio thread (`cpal` + lock-free `rtrb` ring buffers).
+- **Click-Free WASM Hot-Reload**: Recompile and swap individual `#![no_std]` WASM DSP modules on the fly with a 256-sample crossfade (immediate or beat-quantized), plus 5-generation instant `Revert` history per node.
+- **5-Node Stereo DAG Patchbay (ABI v2)**: Unified 4-channel planar `f32` Audio / CV / Gate routing with dual native DC-Blocker + Soft Limiter (-1 dBFS) output protection.
+- **Included `#![no_std]` WASM Modules** (`< 6 KB` each):
+  - `clock-logic`: Euclidean rhythm + swing + Turing-machine mutable sequencer synchronized to chord progressions (`Cm9 → Fm9 → Abmaj7 → Gm7`).
+  - `fm-voice`: Multi-voice synth (Acid Saw / Harmonic FM Pluck / Deep Sub-Fold) with dedicated resonant low-pass filter & envelope.
+  - `chord-pad`: 4-voice polyphonic detuned stereo pad with slow filter LFO and kick-triggered sidechain ducking.
+  - `perc-synth`: Stereo FM Sub-Kick, Snare/Clap, and metallic XOR Hi-Hat/Glitch generator.
+  - `dub-space`: Stereo SVF filter, 180 Hz high-pass send (keeping kick & sub dry/tight), BPM-synced Ping-Pong Dub Delay, and 4-line Hadamard FDN Stereo Reverb.
+- **Agent-Native MCP Server**: Built-in Streamable HTTP MCP server (`http://127.0.0.1:7878/mcp`) exposing 8 live tools for inspecting the graph, reading real-time spectral telemetry, tweaking parameters, rewiring cables, and writing/compiling/hot-reloading WASM modules without audio dropouts.
+- **Hardware-Ready Control Bus**: Unified `ControlCommand` and 8-slot page architecture ready for MIDI controllers and a future **M-VAVE FM-1** bidirectional control surface.
+- **Direct Stereo WAV Recording**: RT-safe lock-free `● REC` capture to `recordings/`.
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — Architecture globale, modèle de threads et flux temps réel.
-- [AGENTS.md](AGENTS.md) — Standards Rust 2024/2026, invariants RT-safety et guide pour agents IA.
-- [docs/WASM_MODULE_SPEC.md](docs/WASM_MODULE_SPEC.md) — Contrat ABI v2 (4 canaux planaires) et modules de référence.
-- [docs/MCP_SERVER.md](docs/MCP_SERVER.md) — Serveur MCP live (`http://127.0.0.1:7878/mcp`) pour pilotage & authoring WASM par agents IA.
-- [docs/CONTROL_AND_FM1.md](docs/CONTROL_AND_FM1.md) — Bus `ControlCommand`, pages 8-slots et option **M-VAVE FM-1**.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Threading model, RT-safety invariants, and signal flow.
+- [AGENTS.md](AGENTS.md) — Engineering guidelines, Rust 2024 standards, and verification loops for AI agents.
+- [docs/WASM_MODULE_SPEC.md](docs/WASM_MODULE_SPEC.md) — `levigilant-abi` v2 planar C-ABI specification and module authoring guide.
+- [docs/MCP_SERVER.md](docs/MCP_SERVER.md) — Live MCP server setup, tool reference, and `curl` examples.
+- [docs/CONTROL_AND_FM1.md](docs/CONTROL_AND_FM1.md) — Unified `ControlCommand` bus, 8-slot page model, and future M-VAVE FM-1 integration.
 
-## Prérequis système (Linux / Ubuntu)
+## System Prerequisites (Linux / Ubuntu)
 
 ```bash
 rustup target add wasm32-unknown-unknown
 sudo apt install -y libasound2-dev pkg-config libwayland-dev libxkbcommon-dev
 ```
 
-## Démarrage rapide (Phase 2 — Graphe DAG Génératif)
+## Quick Start
 
-1. **Compiler tous les modules WASM** :
+1. **Build all WASM DSP modules**:
    ```bash
-   cargo build -p osc-sine -p clock-logic -p fm-voice -p svf-filter -p perc-synth -p dub-space --target wasm32-unknown-unknown --release
+   cargo build -p osc-sine -p clock-logic -p fm-voice -p svf-filter -p perc-synth -p dub-space -p chord-pad --target wasm32-unknown-unknown --release
    ```
-2. **Lancer LeVigilant** :
+2. **Run LeVigilant**:
    ```bash
    cargo run -p levigilant
    ```
-   Le graphe stéréo démarre automatiquement avec la chaîne à 4 nœuds :
-   `N0 clock-logic` *(Turing Machine mutable + 5 gammes + Seed)* → `N1 fm-voice` + `N2 perc-synth` *(Kick FM + Glitch stéréo)* → `N3 dub-space` *(SVF stéréo + Delay Ping-Pong BPM)* → `MASTER L/R LIM`.
-3. **Tester le Hot-Reload par nœud** :
-   - Modifie par exemple `modules/fm-voice/src/lib.rs` ou `modules/clock-logic/src/lib.rs`.
-   - Clique sur **Rebuild** sur la carte du nœud dans le cockpit (ou compile depuis un terminal) : le watcher détecte le `.wasm` modifié et fait un swap sans clic (crossfade 256 samples) sans couper les autres nœuds !
+   The audio engine starts the 5-node stereo DAG (`N0 CLOCK → N1 VOICE + N2 CHORD + N3 DRUMS → N4 SPACE → MASTER L/R LIM`) and opens the MCP server on `http://127.0.0.1:7878/mcp`.
+3. **Test Live Hot-Reload**:
+   - Edit any module under `modules/<name>/src/lib.rs`.
+   - Click **⚡ Rebuild & Swap** in the node inspector (or run `cargo build -p <name> --target wasm32-unknown-unknown --release` from a terminal).
+   - The file watcher compiles/instantiates the updated module off-thread and crossfades it live without clicking.
 
-## Tests hors-ligne (CI / Agents)
+## Offline Tests & Quality Checks
 
 ```bash
-cargo test --workspace --exclude osc-sine --exclude clock-logic --exclude fm-voice --exclude svf-filter
+# Run all unit tests + 5-node stereo DAG hot-reload & MCP roundtrip tests
+cargo test --workspace --exclude osc-sine --exclude clock-logic --exclude fm-voice --exclude svf-filter --exclude perc-synth --exclude dub-space --exclude chord-pad
+
+# Strict lint & formatting
+cargo fmt --all -- --check
+cargo clippy --workspace --exclude osc-sine --exclude clock-logic --exclude fm-voice --exclude svf-filter --exclude perc-synth --exclude dub-space --exclude chord-pad --all-targets -- -D warnings
 ```
 
-## Feuille de route
+## Roadmap
 
-- [x] **Phase 0** : Workspace Cargo, contrat ABI `no_std`, squelette des crates et premier module WASM (`osc-sine`).
-- [x] **Phase 1** : Moteur audio `cpal` + `wasmtime` + hot-reload sans clic (`rtrb` + crossfade) + cockpit GPU `eframe`/`wgpu`.
-- [x] **Phase 2** : ABI v2 (4 canaux planaires), graphe DAG multi-nœuds (Audio/CV/Gate), `clock-logic` + `fm-voice` + `svf-filter`, matrice de gates temps réel et banque multi-pages 8-slots (prête FM-1).
-- [x] **Phase 2.5** : Protection native DC-Blocker + Soft Limiter (-1 dBFS), historique `Revert` par nœud, swap quantifié au temps (`QUANT: BEAT`), sonde `PROBE`, pads sémantiques (`+ENERGY`/`DARKER`/`SPARSER`/`BUILD`/`BREAK`), morphing A ↔ B, encodeurs rotatifs vectoriels lumineux et barre `INTENT >`.
-- [x] **Phase 3** : Serveur MCP live Streamable HTTP (`http://127.0.0.1:7878/mcp`) avec 7 outils (`graph_inspect`, `telemetry_read`, `param_set`, `transport_control`, `module_build_reload`, `module_write_and_reload`, `module_revert`).
-- [ ] **Phase 4** : Bridge matériel MIDI CC (`midir`) puis protocole bidirectionnel pour firmware **M-VAVE FM-1**.
+- [x] **Phase 0**: Cargo workspace, `#![no_std]` ABI crate, initial module template.
+- [x] **Phase 1**: Real-time `cpal` + `wasmtime` engine, lock-free `rtrb` crossfade hot-reload, `wgpu` oscilloscope cockpit.
+- [x] **Phase 2**: ABI v2 (4-channel planar Audio/CV/Gate), 5-node stereo DAG, harmonized Euclidean sequencer, multi-voice synth, polyphonic chord pad, stereo drums, dub delay + FDN reverb, Kernel Auto-Arranger, 32-band spectrum & loudness telemetry.
+- [x] **Phase 3**: Live Streamable HTTP MCP server (8 tools including live WASM authoring/hot-reload & dynamic cable patching) + RT-safe WAV recorder.
+- [ ] **Phase 4**: Hardware MIDI CC bridge (`midir`) + bidirectional control/display protocol for **M-VAVE FM-1**.
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-or-later`).

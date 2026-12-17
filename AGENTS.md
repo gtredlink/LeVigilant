@@ -1,62 +1,55 @@
-# AGENTS.md — Guide d'ingénierie IA pour LeVigilant
+# AGENTS.md — AI Engineering Guidelines for LeVigilant
 
-Ce fichier définit les règles, invariants et boucles de vérification que tout agent IA (ou développeur) doit respecter sur **LeVigilant**. Inspiré des principes d'ingénierie logicielle assistée par IA (boucles courtes vérifiables, portée minimale, zéro complexité spéculative).
-
----
-
-## 1. Principes de travail (Karpathy-style)
-
-1. **Penser avant de coder, exposer les hypothèses** : avant de toucher au code, identifier les invariants impactés et privilégier la solution la plus simple qui tient la route.
-2. **Diffs chirurgicaux** : ne modifier que ce qui est nécessaire à la tâche en cours ; ne pas refactoriser des fichiers non concernés ni ajouter d'abstractions spéculatives.
-3. **Vérification systématique (boucle serrée)** : ne jamais déclarer une tâche terminée sans avoir compilé et exécuté les tests pertinents (`cargo test`, build WASM, `clippy`).
-4. **Isolation de la complexité** : les modules DSP/séquenceurs vivent dans `modules/<nom>/` en WASM sandboxé. Un agent qui crée un synthé ou un effet n'a **pas** à modifier le host.
+This document defines the architectural invariants, Rust standards, and verification loops that every AI agent or human contributor must follow in **LeVigilant**.
 
 ---
 
-## 2. Invariants d'architecture & Standards Rust 2026 (NON NÉGOCIABLES)
+## 1. Engineering Principles
 
-- **Rust moderne (Edition 2024+, `rustc 1.96+`)** :
-  - Utiliser les dernières versions stables des dépendances (`cpal`, `eframe`/`egui`, `wasmtime`, `rtrb`, `notify`).
-  - Zéro API dépréciée, zéro warning toléré (`cargo clippy -- -D warnings`), formatage strict (`cargo fmt --check`).
-  - Syntaxe Edition 2024 (`#[unsafe(no_mangle)]`, `let` chains si pertinent, éviter les mots-clés réservés comme `gen`).
-- **Sûreté temps réel (RT-Safety)** dans `levigilant-engine/src/realtime.rs` et dans tout `lv_process` WASM :
-  - **Zéro allocation** (`Vec::push`, `Box::new`, `String`, `format!`).
-  - **Zéro verrou** (`Mutex`, `RwLock`, `Condvar`).
-  - **Zéro I/O** (disque, réseau, `println!`).
-  - **Zéro `drop` d'instance WASM** sur le thread audio : toute ancienne instance est renvoyée au thread non-RT via `trash_tx` (`rtrb`).
-- **Contrat ABI (`levigilant-abi`)** :
-  - Toujours `#![no_std]`.
-  - Tout changement cassant d'ABI incrémente `ABI_VERSION`.
-- **Bus de contrôle unifié (`levigilant-control`)** :
-  - UI, futurs agents MCP et futures surfaces matérielles (MIDI / **M-VAVE FM-1**) émettent tous des `ControlCommand` et lisent `SurfaceFeedback`. Ne jamais court-circuiter ce bus pour un contrôleur particulier.
+1. **Think before coding**: Identify affected invariants first and prefer the simplest robust design.
+2. **Surgical diffs**: Touch only what is needed for the task; avoid speculative abstractions or unrelated refactors.
+3. **Tight verification loops**: Never declare a task complete without building WASM targets, running `cargo test`, `cargo clippy -- -D warnings`, and `cargo fmt --check`.
+4. **Isolate DSP complexity**: Audio generators, sequencers, and effects belong in `modules/<name>/` as sandboxed `#![no_std]` WASM crates. Adding or modifying a synth should not require modifying the host engine.
 
 ---
 
-## 3. Commandes de vérification rapide
+## 2. Non-Negotiable Invariants & Rust Standards
+
+- **Modern Rust (Edition 2024, `rustc 1.96+`)**:
+  - Zero deprecated APIs, zero warnings (`cargo clippy --all-targets -- -D warnings`), strict formatting (`cargo fmt --all -- --check`).
+  - Use Edition 2024 idioms (`#[unsafe(no_mangle)]`, `let`-chains, avoid reserved keyword `gen`).
+- **Real-Time Safety (RT-Safety)** in `crates/levigilant-engine/src/realtime.rs` and every WASM `lv_process`:
+  - **Zero heap allocations** (`Box`, `Vec::push`, `String`, `format!`).
+  - **Zero locks** (`Mutex`, `RwLock`, `Condvar`).
+  - **Zero I/O** (disk, network, `println!`).
+  - **Zero WASM instance drops** on the audio thread — always retire old instances through `trash_tx` (`rtrb`).
+- **ABI Contract (`levigilant-abi`)**:
+  - Must remain `#![no_std]`.
+  - Any breaking ABI change must increment `ABI_VERSION`.
+- **Unified Control Bus (`levigilant-control`)**:
+  - UI, MCP agents, and hardware controllers (MIDI / future **M-VAVE FM-1**) must all go through `ControlCommand` and `SurfaceFeedback`. Never bypass the bus for a specific controller.
+
+---
+
+## 3. Fast Verification Commands
 
 ```bash
-# 1. Compiler le(s) module(s) WASM
-cargo build -p osc-sine --target wasm32-unknown-unknown --release
+# 1. Build all WASM modules
+cargo build -p osc-sine -p clock-logic -p fm-voice -p svf-filter -p perc-synth -p dub-space -p chord-pad --target wasm32-unknown-unknown --release
 
-# 2. Exécuter tous les tests unitaires + test d'intégration hot-reload WASM (hors-ligne)
-cargo test --workspace --exclude osc-sine --no-default-features
+# 2. Run all unit + 5-node stereo DAG hot-reload + MCP roundtrip tests
+cargo test --workspace --exclude osc-sine --exclude clock-logic --exclude fm-voice --exclude svf-filter --exclude perc-synth --exclude dub-space --exclude chord-pad
 
-# 3. Vérifier le binaire complet (avec audio si libasound2-dev est installé)
-cargo check --workspace --exclude osc-sine
-
-# 4. Qualité & lint
+# 3. Formatting & strict Clippy
 cargo fmt --all -- --check
-cargo clippy --workspace --exclude osc-sine --no-default-features -- -D warnings
+cargo clippy --workspace --exclude osc-sine --exclude clock-logic --exclude fm-voice --exclude svf-filter --exclude perc-synth --exclude dub-space --exclude chord-pad --all-targets -- -D warnings
 ```
 
 ---
 
-## 4. Checklist pour ajouter un nouveau module WASM
+## 4. Checklist for Adding a New WASM Module
 
-1. Créer `modules/<nom>/` (`crate-type = ["cdylib"]`, `#![no_std]`, dépendance `levigilant-abi`).
-2. Exporter `lv_abi_version`, `lv_init`, `lv_set_param`, `lv_input_ptr`, `lv_output_ptr`, `lv_process` (voir [docs/WASM_MODULE_SPEC.md](docs/WASM_MODULE_SPEC.md)).
-3. Ajouter le crate dans `members` du `Cargo.toml` racine.
-4. Compiler vers `wasm32-unknown-unknown --release` et ajouter un test hors-ligne dans `levigilant-engine` vérifiant :
-   - chargement sans erreur + ABI valide,
-   - absence de `NaN`/`Inf` et amplitude bornée `[-1.0, 1.0]`,
-   - hot-reload sans clic.
+1. Create `modules/<name>/` (`crate-type = ["cdylib"]`, `#![no_std]`, dependency `levigilant-abi`).
+2. Export `lv_abi_version`, `lv_init`, `lv_set_param`, `lv_input_ptr`, `lv_output_ptr`, `lv_process` (see [docs/WASM_MODULE_SPEC.md](docs/WASM_MODULE_SPEC.md)).
+3. Add the crate to root `Cargo.toml` workspace `members` and `.github/workflows/ci.yml`.
+4. Compile to `wasm32-unknown-unknown --release` and verify offline that output is finite (no `NaN`/`Inf`), bounded within `[-1.0, 1.0]`, and hot-reloads cleanly.

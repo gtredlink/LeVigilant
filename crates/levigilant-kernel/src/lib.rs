@@ -1,5 +1,5 @@
 //! Kernel d'orchestration musicale de LeVigilant :
-//! horloge maître, Auto-Arrangeur de sections (façon Sentinel 2), macros globales et actions One-Shot.
+//! horloge maître, Auto-Arrangeur de sections, macros globales et actions One-Shot.
 
 /// Les 4 macros sémantiques globales par défaut.
 #[derive(Copy, Clone, Debug)]

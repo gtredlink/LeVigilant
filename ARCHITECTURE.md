@@ -1,91 +1,71 @@
-# Architecture de LeVigilant
+# LeVigilant Architecture
 
-## 1. Principes directeurs
+## 1. Core Design Principles
 
-1. **Sûreté temps réel absolue (RT-Safety)** : le thread audio ne fait **jamais** d'allocation mémoire (`malloc`/`Box`/`Vec::push`), **jamais** de verrou (`Mutex`/`RwLock`), **jamais** d'I/O, et **jamais** de `drop` d'objets lourds (comme une instance `wasmtime`).
-2. **Isolation par WebAssembly** : tout module DSP/séquenceur custom tourne dans une sandbox WASM avec mémoire linéaire pré-allouée. Un bug dans un module généré par un agent IA ne peut pas faire crasher le host.
-3. **Un seul bus de contrôle** : l'UI, les agents IA (via MCP) et les surfaces matérielles (MIDI / futur M-VAVE FM-1) envoient les mêmes commandes typées (`ControlCommand`) et consomment le même flux de télémétrie.
-4. **Hot-reload sans coupure audio** : la compilation et l'instanciation WASM se font sur un thread de fond ; le remplacement dans le graphe audio s'effectue par échange atomique lock-free + micro-crossfade (5–10 ms).
+1. **Strict Real-Time Safety (RT-Safety)**: The audio thread (`cpal` callback) performs **zero** heap allocations (`Box`, `Vec::push`, `String`), **zero** locks (`Mutex`, `RwLock`), **zero** I/O, and **zero** drops of heavy resources (such as `wasmtime::Store` / `Instance`).
+2. **WebAssembly Sandboxing**: Every custom DSP, sequencer, or effect module runs in a sandboxed WASM linear memory with pre-allocated static buffers. Faulty or AI-generated DSP code cannot crash the host.
+3. **Unified Control Bus**: The GPU UI, AI agents (via MCP), and future physical controllers (MIDI / M-VAVE FM-1) all emit the exact same typed `ControlCommand` enum and consume the same telemetry snapshots.
+4. **Click-Free Hot-Reload**: WASM compilation and instantiation happen strictly off the audio thread; live node replacement uses a lock-free `rtrb` swap + 256-sample crossfade (immediate or beat-quantized), retiring old instances to a dedicated trash queue.
 
 ---
 
-## 2. Vue d'ensemble des threads
+## 2. Threading Model
 
 ```text
-┌───────────────────────────┐     ┌────────────────────────────────┐
-│  Thread UI (eframe/wgpu)  │     │  Thread Control / MCP / MIDI   │
-│  60+ FPS, scopes, rack    │     │  Serveur MCP + ControlSurface  │
-└─────────────┬─────────────┘     └───────────────┬────────────────┘
-              │ ControlCommand                    │ ControlCommand
-              └──────────────────┬────────────────┘
-                                 ▼
-                  ┌─────────────────────────────┐
-                  │  Thread Coordinator/Builder │
-                  │  • Kernel (macros, scènes)  │
-                  │  • Watcher & Build WASM     │
-                  │  • Instanciation wasmtime   │
-                  │  • Garbage-drop anciennes   │
-                  │    instances WASM           │
-                  └──────┬───────────────▲──────┘
-           rtrb (AudioCmd│)              │ rtrb (Telemetry + OldInstances)
-                         ▼               │
-                  ┌─────────────────────────────┐
-                  │   Thread Audio RT (cpal)    │
-                  │  • Graphe DAG (blocs 64/128)│
-                  │  • Audio / CV / Gate (f32)  │
-                  │  • Swap & crossfade WASM    │
-                  └─────────────────────────────┘
+┌──────────────────────────────┐     ┌────────────────────────────────┐
+│   UI Thread (eframe / wgpu)  │     │  MCP Server Thread (HTTP/RPC)  │
+│  60+ FPS, scopes, encoders   │     │  http://127.0.0.1:7878/mcp     │
+└──────────────┬───────────────┘     └───────────────┬────────────────┘
+               │ ControlCommand                      │ ControlCommand
+               └──────────────────┬──────────────────┘
+                                  ▼
+                  ┌───────────────────────────────┐
+                  │  Coordinator & File Watcher   │
+                  │  • Kernel Auto-Arranger       │
+                  │  • notify WASM watcher        │
+                  │  • wasmtime instantiation     │
+                  │  • Revert history (5 gens)    │
+                  │  • Off-RT drop of old nodes   │
+                  └──────┬─────────────────▲──────┘
+            rtrb AudioCmd│                 │ rtrb (Telemetry + TrashQueue)
+                         ▼                 │
+                  ┌────────────────────────┴──────┐     rtrb StereoRecBlock
+                  │    RT Audio Thread (cpal)     │────────────────────────► WAV Writer Thread
+                  │  • 5-node stereo DAG (128f)   │                          (recordings/*.wav)
+                  │  • Audio / CV / Gate (f32)    │
+                  │  • Per-node crossfade swap    │
+                  │  • Dual DC-Block + Limiter    │
+                  └───────────────────────────────┘
 ```
 
 ---
 
-## 3. Contrat ABI (`levigilant-abi`)
+## 3. Workspace Layout
 
-Le crate `levigilant-abi` est `#![no_std]` et partagé entre le host et les modules WASM.
-
-### Signaux unifiés
-Tous les câbles du graphe transportent des blocs de `f32` de taille fixe (`BLOCK_SIZE = 64` ou `128`) :
-- `SignalKind::Audio` : signal audio centré `[-1.0, 1.0]`.
-- `SignalKind::Cv` : tension de contrôle / modulation `[0.0, 1.0]` ou `[-1.0, 1.0]`.
-- `SignalKind::Gate` : horloge / trigger / gate (`> 0.5` = haut, `<= 0.5` = bas).
-
-### Cycle de vie d'un module WASM
-Chaque module exporte un petit ensemble de fonctions C-ABI :
-- `lv_abi_version() -> u32` : vérifie la compatibilité ABI au chargement.
-- `lv_init(sample_rate: f32, block_size: u32)` : initialise l'état interne statique.
-- `lv_set_param(index: u32, value: f32)` : met à jour un paramètre normalisé `[0.0, 1.0]`.
-- `lv_process(block_size: u32, sample_pos: u64, bpm: f32)` : lit ses buffers d'entrée dans sa mémoire linéaire et remplit ses buffers de sortie.
-- `lv_input_ptr() -> *mut f32` / `lv_output_ptr() -> *const f32` : pointeurs statiques vers les buffers d'E/S en mémoire linéaire WASM (zéro allocation).
-
-*(Dans les phases suivantes, `lv_describe()` exposera aussi les métadonnées JSON/binaire : nom, ports, labels de paramètres et télémétrie custom.)*
+| Crate / Path | Responsibility |
+| --- | --- |
+| `crates/levigilant-abi` | `#![no_std]` C-ABI v2 contract shared between host and WASM modules (`4 channels × 128 f32`). |
+| `crates/levigilant-engine` | `WasmNode` (`wasmtime`), `RealtimeCore` (5-node stereo DAG, crossfade, dual safety limiter), `HotReloadCoordinator`, `WavRecorder`, `cpal` output. |
+| `crates/levigilant-kernel` | Musical transport, Kernel Auto-Arranger (`INTRO → FILLING UP → CARRY → BREAK → DROP`), global semantic macros, one-shot actions. |
+| `crates/levigilant-control` | Unified `ControlCommand` bus, 8-slot multi-page `ControlBank` + A/B snapshot morphing, `ControlSurface` trait, and Streamable HTTP MCP server. |
+| `crates/levigilant-ui` | Clean 3-zone `eframe`/`wgpu` cockpit: custom rotary arc encoders, phosphor scope, 32-band Goertzel spectrum, 4-lane gate matrix, loudness curve, 16-step counter. |
+| `crates/levigilant` | Main binary orchestrating audio, watcher, MCP server, and UI. |
+| `modules/*` | Independent `#![no_std]` WASM DSP crates (`clock-logic`, `fm-voice`, `chord-pad`, `perc-synth`, `dub-space`, `svf-filter`, `osc-sine`). |
 
 ---
 
-## 4. Hot-Reload WASM sans clic
+## 4. Click-Free Hot-Reload Lifecycle
 
-1. Un fichier source (ou `.wasm`) change, ou un agent appelle l'outil MCP `module_build_reload`.
-2. Le **Thread Coordinator** compile le module vers `wasm32-unknown-unknown` et crée une nouvelle `wasmtime::Instance` prête à tourner (`lv_init` déjà appelé, paramètres courants restaurés).
-3. Il pousse `AudioCmd::SwapModule { node_id, new_instance }` dans le ring buffer lock-free (`rtrb`).
-4. Le **Thread Audio RT** place `new_instance` en parallèle de `old_instance` pendant `CROSSFADE_SAMPLES` (ex. 256 samples ≈ 5.3 ms à 48 kHz), mixe en égal-puissance / linéaire, puis renvoie `old_instance` dans un ring buffer retour `TrashQueue` pour destruction hors thread audio.
-
----
-
-## 5. Couche Agent-Native (MCP)
-
-Le serveur MCP dans `levigilant-control` exposera à terme les outils suivants :
-- `graph_inspect` : renvoie la topologie JSON du graphe, les nœuds, connexions et valeurs de paramètres.
-- `node_add` / `node_remove` / `node_connect` : modifie le patch en direct.
-- `param_set` / `macro_set` / `scene_morph` : pilote le moteur et le Kernel.
-- `telemetry_read` : fournit un instantané de télémétrie (RMS, peak, LUFS court terme, densité de gates, charge CPU) pour permettre aux agents de réagir au son produit.
-- `module_author_and_reload` : génère ou édite un module dans `modules/`, lance `cargo build --target wasm32-unknown-unknown`, valide l'ABI et déclenche le hot-reload.
+1. A `.wasm` file changes on disk (detected by `notify` with 90 ms debounce) or an agent calls `module_build_reload` / `module_write_and_reload` via MCP.
+2. `HotReloadCoordinator` compiles/instantiates the new `WasmNode` off-thread, validates `lv_abi_version() == 2`, calls `lv_init()`, and restores cached parameters.
+3. The new `Box<WasmNode>` is pushed into the lock-free `rtrb` command queue (`AudioCommand::SwapNode`).
+4. On the RT audio thread (immediately, or on the next beat boundary if `QUANT: BEAT` is enabled), `RealtimeCore` crossfades the old and new instances over `256` samples (~5.3 ms at 48 kHz).
+5. Once the crossfade completes, the old `Box<WasmNode>` is pushed into `trash_tx` and dropped safely on the UI/coordinator thread.
 
 ---
 
-## 6. Préparation Surface Matérielle (M-VAVE FM-1)
+## 5. Output Safety Stage
 
-Dans `levigilant-control`, le trait `ControlSurface` abstrait les contrôleurs physiques :
-- **Entrées** : encodeurs relatifs/absolus (mappés par pages sur les macros Kernel ou le nœud focalisé), boutons de transport/scènes/mute.
-- **Sorties (retour télémétrie)** : titres de page, labels/valeurs des paramètres actifs, VU-mètre / mini-scope compact.
-- **Transports prévus** :
-  1. MIDI CC / Clock standard (`midir`) pour tout contrôleur générique.
-  2. Protocole binaire léger (SysEx ou USB-CDC) pensé pour un futur firmware custom **M-VAVE FM-1** (encodeurs + boutons + écran LCD 240×240).
+Before audio reaches `cpal`, both Left and Right master channels pass through an independent native `SafetyStage`:
+- First-order **DC-Blocker** (~10 Hz high-pass at 48 kHz) to eliminate any DC offset.
+- **Soft Limiter** engaging above `0.78` with a hard ceiling at `0.89` (-1 dBFS) to protect ears and speakers even during live AI-authored DSP experiments.
