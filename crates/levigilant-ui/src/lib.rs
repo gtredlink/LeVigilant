@@ -33,8 +33,9 @@ use levigilant_control::{
     },
 };
 use levigilant_engine::{
-    AudioCommand, HotReloadCoordinator, NodeId, PatchCable, RealtimeCore, ReloadEvent,
-    StereoRecBlock, TelemetryBlock, WasmNode, WavRecorder, drain_trash,
+    AudioCommand, HotReloadCoordinator, MAX_SAMPLE_SLOTS, NodeId, PatchCable, RealtimeCore,
+    ReloadEvent, StereoRecBlock, TelemetryBlock, WasmNode, WavRecorder, decode_wav_file,
+    drain_trash,
 };
 use levigilant_kernel::{KernelState, SemanticAction};
 use rtrb::{Consumer, Producer};
@@ -139,6 +140,10 @@ pub struct LeVigilantApp {
     play_octave: i8,
     held_midi: Option<u8>,
     user_melody_ui: [u8; 16],
+    // Sampler WAV 4 slots (drag & drop .wav natif + volume dans le Mixer)
+    sampler_gain: f32,
+    sampler_names: [String; MAX_SAMPLE_SLOTS],
+    next_sample_slot: usize,
     node_muted: [bool; 8],
     solo_node: Option<usize>,
     // Niveaux de mixage des 3 pistes sonores (N1 Lead/Bass, N2 Chords, N3 Drums)
@@ -257,6 +262,14 @@ impl LeVigilantApp {
             play_octave: 0,
             held_midi: None,
             user_melody_ui: [0; 16],
+            sampler_gain: 0.85,
+            sampler_names: [
+                "S1 (Drop .wav)".to_string(),
+                "S2 (Drop .wav)".to_string(),
+                "S3 (Drop .wav)".to_string(),
+                "S4 (Drop .wav)".to_string(),
+            ],
+            next_sample_slot: 0,
             node_muted: [false; 8],
             solo_node: None,
             track_levels: [0.52, 0.55, 0.78], // N1 Lead, N2 Chords, N3 Drums
@@ -502,6 +515,66 @@ impl LeVigilantApp {
         );
     }
 
+    fn parse_note_token(tok: &str) -> Option<u8> {
+        let t = tok.trim().to_ascii_lowercase();
+        if t.is_empty() || t == "." || t == "~" || t == "-" {
+            return None;
+        }
+        let bytes = t.as_bytes();
+        let base: i32 = match bytes[0] {
+            b'c' => 0,
+            b'd' => 2,
+            b'e' => 4,
+            b'f' => 5,
+            b'g' => 7,
+            b'a' => 9,
+            b'b' => 11,
+            _ => return None,
+        };
+        let mut idx = 1usize;
+        let mut acc = 0i32;
+        if idx < bytes.len() {
+            if bytes[idx] == b'#' || bytes[idx] == b's' {
+                acc = 1;
+                idx += 1;
+            } else if bytes[idx] == b'b' {
+                acc = -1;
+                idx += 1;
+            }
+        }
+        let oct: i32 = t[idx..].parse().unwrap_or(2);
+        let midi = (oct + 1) * 12 + base + acc;
+        Some(midi.clamp(24, 96) as u8)
+    }
+
+    fn load_wav_into_slot(&mut self, slot: usize, path: &std::path::Path) {
+        let s = slot % MAX_SAMPLE_SLOTS;
+        match decode_wav_file(path) {
+            Ok(buf) => {
+                let name = path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("sample")
+                    .chars()
+                    .take(16)
+                    .collect::<String>();
+                self.sampler_names[s] = name.clone();
+                let _ = self.cmd_tx.push(AudioCommand::LoadSample {
+                    slot: s,
+                    buffer: Box::new(buf),
+                });
+                let _ = self.cmd_tx.push(AudioCommand::TriggerSample {
+                    slot: s,
+                    gain: 0.95,
+                });
+                self.push_log(format!("[SAMPLER] Loaded '{name}' into S{}", s + 1));
+            }
+            Err(e) => {
+                self.push_log(format!("[SAMPLER ERR] {}: {e}", path.display()));
+            }
+        }
+    }
+
     fn apply_pattern_line(&mut self) {
         let parse_mask = |s: &str| -> u16 {
             let mut m = 0u16;
@@ -517,7 +590,8 @@ impl LeVigilantApp {
             }
             m
         };
-        for part in self.pattern_line.split('|') {
+        let line = self.pattern_line.clone();
+        for part in line.split('|') {
             let trimmed = part.trim();
             if let Some(rest) = trimmed.strip_prefix("k:") {
                 self.kick_mask = parse_mask(rest);
@@ -525,6 +599,19 @@ impl LeVigilantApp {
                 self.snare_mask = parse_mask(rest);
             } else if let Some(rest) = trimmed.strip_prefix("h:") {
                 self.hat_mask = parse_mask(rest);
+            } else if let Some(rest) = trimmed.strip_prefix("m:") {
+                self.clear_user_melody();
+                for (step, tok) in rest.split_whitespace().take(16).enumerate() {
+                    if let Some(midi) = Self::parse_note_token(tok) {
+                        self.user_melody_ui[step] = midi;
+                        let packed = (step * 128 + midi as usize) as f32 / 2048.0;
+                        self.dispatch_command(ControlCommand::SetNodeParam {
+                            node: NodeId(0),
+                            param: 14,
+                            value: packed.clamp(0.001, 0.998),
+                        });
+                    }
+                }
             }
         }
         self.sync_sequencer_and_engines();
@@ -1245,6 +1332,26 @@ impl eframe::App for LeVigilantApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_runtime();
         ctx.request_repaint();
+
+        // Glisser-déposer natif de fichiers .wav n'importe où sur la fenêtre -> Sampler WAV !
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for path in dropped {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            {
+                let slot = self.next_sample_slot;
+                self.next_sample_slot = (self.next_sample_slot + 1) % MAX_SAMPLE_SLOTS;
+                self.load_wav_into_slot(slot, &path);
+            }
+        }
 
         let _feedback = SurfaceFeedback::from_bank(
             &self.bank,
@@ -2707,6 +2814,161 @@ impl eframe::App for LeVigilantApp {
                                             ui.painter().rect_filled(fill, 2.0, col);
                                         });
                                         ui.add_space(6.0);
+                                    }
+                                    // Tranche 4 : DRONE DE FOND (façon Sillon) dans le Mixer !
+                                    let mut mixer_drone_dirty = false;
+                                    ui.group(|ui| {
+                                        let drone_col = Color32::from_rgb(160, 140, 255);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("DRONE       ")
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(if self.drone_enabled {
+                                                        drone_col
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    }),
+                                            );
+                                            if ui
+                                                .add_sized(
+                                                    Vec2::new(150.0, 20.0),
+                                                    egui::Slider::new(
+                                                        &mut self.drone_level,
+                                                        0.0..=1.0,
+                                                    )
+                                                    .fixed_decimals(2),
+                                                )
+                                                .changed()
+                                            {
+                                                self.drone_enabled = self.drone_level > 0.01;
+                                                mixer_drone_dirty = true;
+                                            }
+                                            if ui
+                                                .selectable_label(
+                                                    self.drone_enabled,
+                                                    RichText::new(if self.drone_enabled {
+                                                        "ON"
+                                                    } else {
+                                                        "MUTE"
+                                                    })
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(if self.drone_enabled {
+                                                        NEON_MINT
+                                                    } else {
+                                                        ALERT_RED
+                                                    }),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.drone_enabled = !self.drone_enabled;
+                                                mixer_drone_dirty = true;
+                                            }
+                                            egui::ComboBox::from_id_salt("mixer_drone_mode")
+                                                .width(88.0)
+                                                .selected_text(
+                                                    RichText::new(DRONE_MODES[self.drone_mode])
+                                                        .monospace()
+                                                        .size(9.5),
+                                                )
+                                                .show_ui(ui, |ui| {
+                                                    for (idx, name) in
+                                                        DRONE_MODES.iter().enumerate()
+                                                    {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut self.drone_mode,
+                                                                idx,
+                                                                *name,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            mixer_drone_dirty = true;
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                        let (vu_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width() - 8.0, 5.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            vu_rect,
+                                            2.0,
+                                            Color32::from_rgb(7, 11, 15),
+                                        );
+                                        let d_lvl = if self.drone_enabled {
+                                            self.drone_level
+                                        } else {
+                                            0.0
+                                        };
+                                        let fill = Rect::from_min_size(
+                                            vu_rect.min,
+                                            Vec2::new(vu_rect.width() * d_lvl.clamp(0.0, 1.0), 5.0),
+                                        );
+                                        ui.painter().rect_filled(fill, 2.0, drone_col);
+                                    });
+                                    if mixer_drone_dirty {
+                                        self.sync_drone();
+                                    }
+
+                                    ui.add_space(6.0);
+                                    // Tranche 5 : SAMPLER WAV (4 slots + Drag & Drop .wav)
+                                    let mut trig_sample: Option<usize> = None;
+                                    ui.group(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("SAMPLER WAV ")
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(AMBER_GOLD),
+                                            );
+                                            if ui
+                                                .add_sized(
+                                                    Vec2::new(120.0, 20.0),
+                                                    egui::Slider::new(
+                                                        &mut self.sampler_gain,
+                                                        0.0..=1.3,
+                                                    )
+                                                    .fixed_decimals(2),
+                                                )
+                                                .changed()
+                                            {
+                                                let _ = self.cmd_tx.push(
+                                                    AudioCommand::SetSamplerGain(self.sampler_gain),
+                                                );
+                                            }
+                                            for s in 0..MAX_SAMPLE_SLOTS {
+                                                if ui
+                                                    .small_button(
+                                                        RichText::new(format!("S{}", s + 1))
+                                                            .monospace()
+                                                            .color(AMBER_GOLD),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{} — Glisse un fichier .wav dans la fenêtre pour charger",
+                                                        self.sampler_names[s]
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    trig_sample = Some(s);
+                                                }
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(
+                                                "Glisse-dépose n'importe quel fichier .wav sur la fenêtre pour charger S1..S4",
+                                            )
+                                            .size(9.5)
+                                            .color(TEXT_MUTED),
+                                        );
+                                    });
+                                    if let Some(s) = trig_sample {
+                                        let _ = self.cmd_tx.push(AudioCommand::TriggerSample {
+                                            slot: s,
+                                            gain: 0.95,
+                                        });
                                     }
                                 });
 

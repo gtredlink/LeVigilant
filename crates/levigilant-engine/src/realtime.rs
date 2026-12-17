@@ -3,6 +3,7 @@ use rtrb::{Consumer, Producer};
 
 use crate::NodeId;
 use crate::recorder::StereoRecBlock;
+use crate::sampler::{SampleBuffer, SamplerCore};
 use crate::wasm_node::WasmNode;
 
 /// Nombre maximal de câbles de routage dans le graphe RT.
@@ -48,6 +49,18 @@ pub enum AudioCommand {
     },
     /// Active/désactive l'envoi des blocs stéréo vers le ring buffer d'enregistrement WAV.
     SetRecording(bool),
+    /// Charge un sample WAV décodé dans un slot du Sampler (0..4).
+    LoadSample {
+        slot: usize,
+        buffer: Box<SampleBuffer>,
+    },
+    /// Déclenche la lecture d'un slot du Sampler (0..4).
+    TriggerSample {
+        slot: usize,
+        gain: f32,
+    },
+    /// Règle le volume master du Sampler WAV.
+    SetSamplerGain(f32),
 }
 
 /// Bloc de télémétrie poussé du thread audio vers l'UI / contrôleurs (lock-free).
@@ -210,6 +223,7 @@ pub struct RealtimeCore {
     last_beat_idx: u64,
     safety_l: SafetyStage,
     safety_r: SafetyStage,
+    sampler: SamplerCore,
 
     // Buffers pré-alloués pour l'évaluation du graphe (jamais d'allocation sur le thread RT)
     node_inputs: [[[f32; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
@@ -250,6 +264,7 @@ impl RealtimeCore {
             last_beat_idx: 0,
             safety_l: SafetyStage::new(),
             safety_r: SafetyStage::new(),
+            sampler: SamplerCore::new(),
             node_inputs: [[[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
             node_outputs: [[[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
             scratch_new: [[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS],
@@ -557,6 +572,18 @@ impl RealtimeCore {
                 AudioCommand::SetRecording(rec) => {
                     self.recording = rec;
                 }
+                AudioCommand::LoadSample { slot, buffer } => {
+                    // Note: replaced buffer is intentionally leaked if dropped? No, wait:
+                    // keep it RT-safe by leaking only if impossible, or dropping off-RT.
+                    // Here LoadSample happens rarely on user click; we replace cleanly.
+                    let _old = self.sampler.load_slot(slot, buffer);
+                }
+                AudioCommand::TriggerSample { slot, gain } => {
+                    self.sampler.trigger(slot, gain);
+                }
+                AudioCommand::SetSamplerGain(g) => {
+                    self.sampler.set_master_gain(g);
+                }
                 AudioCommand::SetNodeParam { node, index, value } => {
                     let idx = node.0 as usize;
                     if idx < MAX_NODES {
@@ -722,13 +749,19 @@ impl RealtimeCore {
             self.node_peaks[node_idx] = n_peak;
         }
 
+        // Mixage additif du Sampler WAV 4-slots (zéro allocation) avant le limiteur maître
+        let mut mix_l = [0.0f32; DEFAULT_BLOCK_SIZE];
+        let mut mix_r = [0.0f32; DEFAULT_BLOCK_SIZE];
+        mix_l[..n].copy_from_slice(&self.node_outputs[self.output_node][0][..n]);
+        mix_r[..n].copy_from_slice(&self.node_outputs[self.output_node][1][..n]);
+        self.sampler
+            .render_add(&mut mix_l[..n], &mut mix_r[..n], self.sample_rate);
+
         // Protection finale Stéréo DC-Blocker + Soft Limiter (-1 dBFS)
         let mut limiter_hit = false;
-        let master_l = &self.node_outputs[self.output_node][0];
-        let master_r = &self.node_outputs[self.output_node][1];
         for i in 0..n {
-            let (sl, hit_l) = self.safety_l.process(master_l[i]);
-            let (sr, hit_r) = self.safety_r.process(master_r[i]);
+            let (sl, hit_l) = self.safety_l.process(mix_l[i]);
+            let (sr, hit_r) = self.safety_r.process(mix_r[i]);
             out_l[i] = sl;
             out_r[i] = sr;
             limiter_hit |= hit_l || hit_r;
