@@ -183,7 +183,11 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
                     // Descending Action Tom
                     st.tom_env = 1.0;
                     st.tom_ph = 0.0;
-                    st.tom_pitch = if st.tom_pitch < 95.0 { 205.0 } else { st.tom_pitch * 0.80 };
+                    st.tom_pitch = if st.tom_pitch < 95.0 {
+                        205.0
+                    } else {
+                        st.tom_pitch * 0.80
+                    };
                 } else {
                     // Tactical 16th Hi-Hat
                     st.hat_env = 1.0;
@@ -202,7 +206,8 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             } else {
                 0.0
             };
-            let kick_s = (fast_sin(st.kick_ph * TAU) * st.kick_env + kick_click * 0.35) * st.kick_lvl;
+            let kick_s =
+                (fast_sin(st.kick_ph * TAU) * st.kick_env + kick_click * 0.35) * st.kick_lvl;
             st.kick_env *= 0.9987;
 
             // 2. 80s Gated-Reverb Snare (corps 195 Hz + burst bruit saturé coupé net par gate !)
@@ -220,10 +225,16 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             } else {
                 0.0
             };
-            let sn_noise = soft_clip(hp_sn * 1.9) * (st.snare_env * 0.65 + sn_gate * 0.42 * st.snare_vel);
+            let sn_noise =
+                soft_clip(hp_sn * 1.9) * (st.snare_env * 0.65 + sn_gate * 0.42 * st.snare_vel);
             let snare_l = (sn_body * 0.55 + sn_noise * 0.78) * st.snare_lvl;
-            let snare_r = (sn_body * 0.55 + (sn_noise * 0.72 - hp_sn * 0.14 * sn_gate)) * st.snare_lvl;
-            st.snare_env *= if st.snare_gate_cnt > 0 { 0.99935 } else { 0.9925 };
+            let snare_r =
+                (sn_body * 0.55 + (sn_noise * 0.72 - hp_sn * 0.14 * sn_gate)) * st.snare_lvl;
+            st.snare_env *= if st.snare_gate_cnt > 0 {
+                0.99935
+            } else {
+                0.9925
+            };
 
             // 3. Tactical Radar Hi-Hats (stéréo métallique)
             let n2 = next_noise(st);
@@ -245,8 +256,12 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             st.crash_env *= 0.99972;
 
             let drive = 1.15 + st.punch * 0.55 + st.energy * 0.20;
-            let out_l = soft_clip((kick_s + snare_l + hat_s * 1.10 + tom_s * 1.15 + crash_s) * drive * 0.72);
-            let out_r = soft_clip((kick_s + snare_r + hat_s * 0.85 + tom_s * 0.80 - crash_s * 0.95) * drive * 0.72);
+            let out_l = soft_clip(
+                (kick_s + snare_l + hat_s * 1.10 + tom_s * 1.15 + crash_s) * drive * 0.72,
+            );
+            let out_r = soft_clip(
+                (kick_s + snare_r + hat_s * 0.85 + tom_s * 0.80 - crash_s * 0.95) * drive * 0.72,
+            );
 
             OUTPUT_BUF[i] = out_l;
             OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = out_r;

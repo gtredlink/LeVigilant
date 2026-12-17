@@ -19,6 +19,7 @@
 //! - P3 : REVERB (espace FDN stéréo)
 //! - P4..P7 : Macros Kernel (ENERGY ouvre le filtre, MORPH passe LP -> BP -> HP)
 
+use core::f32::consts::{PI, TAU};
 use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE, IO_BUFFER_FLOATS};
 
 #[cfg(target_arch = "wasm32")]
@@ -36,6 +37,15 @@ const REV_LEN_1: usize = 1973;
 const REV_LEN_2: usize = 2381;
 const REV_LEN_3: usize = 2897;
 
+const DRONE_ROOTS_HZ: [f32; 6] = [
+    65.41,  // 0: C2
+    73.42,  // 1: D2
+    82.41,  // 2: E2
+    87.31,  // 3: F2
+    98.00,  // 4: G2
+    110.00, // 5: A2
+];
+
 struct DubState {
     sample_rate: f32,
     lp_l: f32,
@@ -51,6 +61,16 @@ struct DubState {
     send_hp_r: f32,
     rev_idx: [usize; 4],
     rev_damp: [f32; 4],
+
+    // Générateur de Drone de fond stéréo (façon Sillon)
+    drone_ph: [f32; 4],
+    drone_lfo: f32,
+    drone_lp_l: f32,
+    drone_lp_r: f32,
+    drone_level: f32,
+    drone_smooth: f32,
+    drone_root: usize,
+    drone_mode: usize,
 
     cutoff: f32,
     reso: f32,
@@ -73,6 +93,14 @@ static mut STATE: DubState = DubState {
     send_hp_r: 0.0,
     rev_idx: [0; 4],
     rev_damp: [0.0; 4],
+    drone_ph: [0.0, 0.19, 0.47, 0.73],
+    drone_lfo: 0.0,
+    drone_lp_l: 0.0,
+    drone_lp_r: 0.0,
+    drone_level: 0.0,
+    drone_smooth: 0.0,
+    drone_root: 0,
+    drone_mode: 1,
     cutoff: 0.72,
     reso: 0.30,
     delay_mix: 0.34,
@@ -90,6 +118,20 @@ static mut REV_3: [f32; REV_LEN_3] = [0.0; REV_LEN_3];
 
 static mut INPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
 static mut OUTPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
+
+#[inline(always)]
+fn fast_sin(mut angle: f32) -> f32 {
+    let k = (angle / TAU) as i32;
+    angle -= (k as f32) * TAU;
+    if angle < 0.0 {
+        angle += TAU;
+    }
+    let x = angle - PI;
+    let ax = if x < 0.0 { -x } else { x };
+    let y = (4.0 / PI) * x - (4.0 / (PI * PI)) * x * ax;
+    let ay = if y < 0.0 { -y } else { y };
+    -(0.225 * (y * ay - y) + y)
+}
 
 #[inline(always)]
 fn soft_clip(x: f32) -> f32 {
@@ -136,6 +178,9 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
             3 => st.reverb_mix = v,
             4 => st.macro_energy = v,
             7 => st.macro_morph = v,
+            8 => st.drone_level = v,
+            9 => st.drone_root = ((v * 5.0 + 0.5) as usize).min(5),
+            10 => st.drone_mode = ((v * 3.0 + 0.5) as usize).min(3),
             _ => {}
         }
     }
@@ -245,8 +290,52 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
             let fb2 = 0.5 * (a + b - c - d) * rev_fb;
             let fb3 = 0.5 * (a - b - c + d) * rev_fb;
 
-            let rev_in_l = (wet_src_l + tap_l * 0.4) * 0.32;
-            let rev_in_r = (wet_src_r + tap_r * 0.4) * 0.32;
+            // 4. Drone de fond organique stéréo (façon Sillon) — lissage doux 200 ms anti-clic
+            st.drone_smooth += (st.drone_level - st.drone_smooth) * 0.00025;
+            let (drone_l, drone_r) = if st.drone_smooth > 1e-4 {
+                let sr = st.sample_rate;
+                let root = DRONE_ROOTS_HZ[st.drone_root];
+                let (r0, r1, r2, r3, cut_hz) = match st.drone_mode {
+                    0 => (root * 0.5, root, root * 1.003, root * 2.0, 420.0), // Warm Sub
+                    1 => (root, root * 1.498, root * 1.503, root * 2.0, 780.0), // Fifth Drone
+                    2 => (root, root * 1.498, root * 2.004, root * 2.245, 1350.0), // Shimmer 9th
+                    _ => (root * 0.5, root * 0.749, root * 1.002, root * 1.498, 320.0), // Dark Sub-5th
+                };
+                let freqs = [r0, r1, r2, r3];
+                let mut dl = 0.0f32;
+                let mut dr = 0.0f32;
+                for v in 0..4 {
+                    st.drone_ph[v] += freqs[v] / sr;
+                    if st.drone_ph[v] >= 1.0 {
+                        st.drone_ph[v] -= 1.0;
+                    }
+                    let p = st.drone_ph[v];
+                    let s = fast_sin(p * TAU) * 0.7
+                        + (if p < 0.5 {
+                            p * 4.0 - 1.0
+                        } else {
+                            3.0 - p * 4.0
+                        }) * 0.3;
+                    let pan = 0.25 + (v as f32) * 0.16;
+                    dl += s * (1.0 - pan);
+                    dr += s * pan;
+                }
+                st.drone_lfo += 0.09 / sr;
+                if st.drone_lfo >= 1.0 {
+                    st.drone_lfo -= 1.0;
+                }
+                let lfo = 0.65 + 0.35 * fast_sin(st.drone_lfo * TAU);
+                let fc = (TAU * (cut_hz * lfo) / sr).clamp(0.008, 0.45);
+                st.drone_lp_l += fc * (dl * 0.26 - st.drone_lp_l);
+                st.drone_lp_r += fc * (dr * 0.26 - st.drone_lp_r);
+                let g = st.drone_smooth * 0.58;
+                (st.drone_lp_l * g, st.drone_lp_r * g)
+            } else {
+                (0.0, 0.0)
+            };
+
+            let rev_in_l = (wet_src_l + tap_l * 0.4 + drone_l * 0.45) * 0.32;
+            let rev_in_r = (wet_src_r + tap_r * 0.4 + drone_r * 0.45) * 0.32;
             REV_0[st.rev_idx[0]] = soft_clip(fb0 + rev_in_l);
             REV_1[st.rev_idx[1]] = soft_clip(fb1 + rev_in_r);
             REV_2[st.rev_idx[2]] = soft_clip(fb2 + rev_in_l);
@@ -260,8 +349,9 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
             let rev_out_l = (d0 + d2) * 0.5;
             let rev_out_r = (d1 + d3) * 0.5;
 
-            OUTPUT_BUF[i] = soft_clip(post_dly_l + rev_out_l * rev_wet);
-            OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = soft_clip(post_dly_r + rev_out_r * rev_wet);
+            OUTPUT_BUF[i] = soft_clip(post_dly_l + rev_out_l * rev_wet + drone_l);
+            OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] =
+                soft_clip(post_dly_r + rev_out_r * rev_wet + drone_r);
         }
     }
 }

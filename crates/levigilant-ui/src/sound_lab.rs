@@ -25,6 +25,17 @@ pub struct SceneSnapshot {
     pub node_params: [[f32; 4]; 5],
     /// 4 global macros (Energy, Density, Tension, Morph)
     pub macros: [f32; 4],
+    /// Optional background stereo drone (Sillon-inspired)
+    #[serde(default)]
+    pub drone_enabled: bool,
+    #[serde(default = "default_drone_level")]
+    pub drone_level: f32,
+    #[serde(default)]
+    pub drone_mode: usize,
+}
+
+fn default_drone_level() -> f32 {
+    0.42
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

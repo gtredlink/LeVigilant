@@ -49,6 +49,7 @@ const GATE_HISTORY: usize = 96;
 const LUFS_HISTORY: usize = 140;
 
 const HUMAN_NAMES: [&str; 5] = ["SEQUENCER", "LEAD / BASS", "CHORDS", "DRUMS", "FX SPACE"];
+const DRONE_MODES: [&str; 4] = ["WARM SUB", "FIFTH", "SHIMMER", "DARK SUB"];
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum MainViewTab {
@@ -119,6 +120,10 @@ pub struct LeVigilantApp {
     user_sounds: Vec<UserSound>,
     lab_name: String,
     lab_category: String,
+    // Drone de fond stéréo optionnel (façon Sillon)
+    drone_enabled: bool,
+    drone_level: f32,
+    drone_mode: usize,
     node_muted: [bool; 8],
     solo_node: Option<usize>,
     // Niveaux de mixage des 3 pistes sonores (N1 Lead/Bass, N2 Chords, N3 Drums)
@@ -219,6 +224,9 @@ impl LeVigilantApp {
             user_sounds: load_user_sounds(),
             lab_name: "My Custom Sound".to_string(),
             lab_category: "USER LAB".to_string(),
+            drone_enabled: false,
+            drone_level: 0.42,
+            drone_mode: 1,
             node_muted: [false; 8],
             solo_node: None,
             track_levels: [0.52, 0.55, 0.78], // N1 Lead, N2 Chords, N3 Drums
@@ -328,7 +336,39 @@ impl LeVigilantApp {
             param: 8,
             value: self.drum_kit as f32 / 3.0,
         });
+        self.sync_drone();
         self.refresh_pattern_line();
+    }
+
+    fn sync_drone(&mut self) {
+        // Synchronise automatiquement la fondamentale du drone avec le style actif :
+        // 0=DnB(C), 1=Techno(C), 2=Rock(E), 3=Dub(C), 4=Dystopic(F), 5=House(D), 6=Metal(C)
+        let root_idx = match self.style_mode {
+            2 => 2, // E
+            4 => 3, // F
+            5 => 1, // D
+            _ => 0, // C
+        };
+        let eff_lvl = if self.drone_enabled {
+            self.drone_level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(4),
+            param: 8,
+            value: eff_lvl,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(4),
+            param: 9,
+            value: root_idx as f32 / 5.0,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(4),
+            param: 10,
+            value: self.drone_mode as f32 / 3.0,
+        });
     }
 
     fn refresh_pattern_line(&mut self) {
@@ -676,6 +716,9 @@ impl LeVigilantApp {
                 self.kernel.macros.tension,
                 self.kernel.macros.morph,
             ],
+            drone_enabled: self.drone_enabled,
+            drone_level: self.drone_level,
+            drone_mode: self.drone_mode,
         }
     }
 
@@ -687,6 +730,9 @@ impl LeVigilantApp {
         self.lead_engine = snap.lead_engine.min(LEAD_ENGINES.len() - 1);
         self.drum_kit = snap.drum_kit.min(DRUM_KITS.len() - 1);
         self.style_mode = snap.style_mode.min(STYLE_NAMES.len() - 1);
+        self.drone_enabled = snap.drone_enabled;
+        self.drone_level = snap.drone_level;
+        self.drone_mode = snap.drone_mode.min(DRONE_MODES.len() - 1);
         self.sync_sequencer_and_engines();
 
         self.dispatch_command(ControlCommand::SetBpm(snap.bpm));
@@ -1260,6 +1306,61 @@ impl eframe::App for LeVigilantApp {
                         None => 0,
                     };
                     apply_idx = Some(next);
+                }
+
+                ui.separator();
+                let mut drone_dirty = false;
+                if ui
+                    .selectable_label(
+                        self.drone_enabled,
+                        RichText::new("DRONE")
+                            .monospace()
+                            .strong()
+                            .size(10.5)
+                            .color(if self.drone_enabled {
+                                Color32::from_rgb(160, 140, 255)
+                            } else {
+                                TEXT_MUTED
+                            }),
+                    )
+                    .on_hover_text(
+                        "Nappe Drone de fond stéréo accordée sur la gamme (façon Sillon)",
+                    )
+                    .clicked()
+                {
+                    self.drone_enabled = !self.drone_enabled;
+                    drone_dirty = true;
+                }
+                if self.drone_enabled {
+                    if ui
+                        .add_sized(
+                            Vec2::new(68.0, 15.0),
+                            egui::Slider::new(&mut self.drone_level, 0.05..=1.0).show_value(false),
+                        )
+                        .changed()
+                    {
+                        drone_dirty = true;
+                    }
+                    egui::ComboBox::from_id_salt("drone_mode_cb")
+                        .width(86.0)
+                        .selected_text(
+                            RichText::new(DRONE_MODES[self.drone_mode])
+                                .monospace()
+                                .size(9.5),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (idx, name) in DRONE_MODES.iter().enumerate() {
+                                if ui
+                                    .selectable_value(&mut self.drone_mode, idx, *name)
+                                    .clicked()
+                                {
+                                    drone_dirty = true;
+                                }
+                            }
+                        });
+                }
+                if drone_dirty {
+                    self.sync_drone();
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
