@@ -4123,7 +4123,8 @@ impl eframe::App for LeVigilantApp {
                             if selected { accent } else { BORDER_SUBTLE },
                         ))
                         .show(ui, |ui| {
-                            ui.set_min_width(148.0);
+                            let card_w = ((avail_w - 170.0) / 5.0).clamp(132.0, 195.0);
+                            ui.set_width(card_w);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     if ui
@@ -4140,31 +4141,22 @@ impl eframe::App for LeVigilantApp {
                                         page_req = Some(i);
                                     }
                                     if (1..=3).contains(&i) {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let m_txt = RichText::new("M")
-                                                    .monospace()
-                                                    .strong()
-                                                    .size(10.0)
-                                                    .color(if is_muted {
-                                                        ALERT_RED
-                                                    } else {
-                                                        TEXT_MUTED
-                                                    });
-                                                if ui
-                                                    .selectable_label(is_muted, m_txt)
-                                                    .on_hover_text("Mute / Unmute")
-                                                    .clicked()
-                                                {
-                                                    mute_req = Some((node_id, !is_muted));
-                                                }
-                                            },
-                                        );
+                                        let m_txt = RichText::new("M")
+                                            .monospace()
+                                            .strong()
+                                            .size(10.0)
+                                            .color(if is_muted { ALERT_RED } else { TEXT_MUTED });
+                                        if ui
+                                            .selectable_label(is_muted, m_txt)
+                                            .on_hover_text("Mute / Unmute")
+                                            .clicked()
+                                        {
+                                            mute_req = Some((node_id, !is_muted));
+                                        }
                                     }
                                 });
                                 let (vu_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(142.0, 3.5),
+                                    Vec2::new((card_w - 6.0).max(90.0), 3.5),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().rect_filled(
