@@ -243,9 +243,17 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
 
         for i in 0..n {
             let pos = (sample_pos + i as u64) as f64;
-            let step_f = pos / samples_per_step;
-            let total_steps = step_f as u64;
-            let phase_in_step = (step_f - total_steps as f64) as f32;
+            let raw_step_f = pos / samples_per_step;
+            // Vrai Swing mathématique (MPC / UKG / 909) : décale les 16e impaires de 0% à +34%
+            let pair_idx = (raw_step_f * 0.5) as u64;
+            let pair_frac = (raw_step_f * 0.5) - (pair_idx as f64);
+            let split = 0.5 + (st.swing as f64) * 0.17; // 0.50 (droit) .. 0.67 (triolet)
+            let (sub_step, phase_in_step) = if pair_frac < split {
+                (0u64, (pair_frac / split) as f32)
+            } else {
+                (1u64, ((pair_frac - split) / (1.0 - split)) as f32)
+            };
+            let total_steps = pair_idx * 2 + sub_step;
             let loop_len = st.loop_len.clamp(8, 16) as u64;
             let s16 = (total_steps % loop_len) as usize;
             let bar = ((total_steps / loop_len) % 4) as usize;

@@ -483,22 +483,22 @@ pub const PRESETS: &[MusicalPreset] = &[
     MusicalPreset {
         category: PresetCategory::DubAndBass,
         name: "Deep Roots Dub",
-        subtitle: "Woody rimshots, subby bass weight & tape ping-pong echoes",
-        bpm: 118.0,
+        subtitle: "Warm Moog sub-bass, dub rimshots, velvet Cm chords & tape ping-pong echo",
+        bpm: 116.0,
         auto_arrange: true,
         mute_drums: false,
         meter_7_8: false,
         style_mode: 3,
-        lead_engine: 1, // Sub Reese
-        drum_kit: 3,    // Dub Perc
+        lead_engine: 6, // MOOG LADDER (warm round analog dub sub!)
+        drum_kit: 3,    // Dub Perc (roots kick + woody rimshot + shaker)
         kick_mask: steps(&[0, 8]),
         snare_mask: steps(&[4, 12]),
         hat_mask: steps(&[2, 6, 10, 14]),
-        mix: [0.74, 0.66, 0.82],
-        macros: [0.56, 0.48, 0.28, 0.40],
-        lead_params: [0.24, 0.32, 0.76, 0.86],
-        chord_params: [0.64, 0.56, 0.48, 0.56],
-        fx_params: [0.72, 0.30, 0.64, 0.66],
+        mix: [0.88, 0.62, 0.84],
+        macros: [0.56, 0.48, 0.20, 0.32],
+        lead_params: [0.35, 0.34, 0.72, 0.90],
+        chord_params: [0.62, 0.64, 0.46, 0.52],
+        fx_params: [0.76, 0.22, 0.62, 0.58],
     },
     MusicalPreset {
         category: PresetCategory::DubAndBass,

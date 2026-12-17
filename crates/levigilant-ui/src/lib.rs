@@ -165,6 +165,7 @@ pub struct LeVigilantApp {
     rec_melody: bool,
     scale_lock: bool,
     play_octave: i8,
+    key_transpose: i8, // Transposition harmonique globale (-5..=+6 demi-tons)
     held_midi: Option<u8>,
     user_melody_ui: [u8; 16],
     // Sampler WAV 4 slots (drag & drop .wav natif + volume dans le Mixer)
@@ -301,6 +302,7 @@ impl LeVigilantApp {
             rec_melody: false,
             scale_lock: true,
             play_octave: 0,
+            key_transpose: 0,
             held_midi: None,
             user_melody_ui: [0; 16],
             sampler_gain: 0.85,
@@ -358,10 +360,79 @@ impl LeVigilantApp {
         if !pool.is_empty() {
             let pick = pool[(rng.next_u64() as usize) % pool.len()];
             self.apply_preset(pick);
-            if rng.next_f32() < 0.65 {
+
+            // 1. Nouvelle tonalité harmonique (transposition coordonnée Chords + Lead + Drone !)
+            let semi = ((rng.next_u64() as usize) % 12) as i8;
+            self.key_transpose = if semi >= 7 { semi - 12 } else { semi };
+            self.dispatch_command(ControlCommand::SetNodeParam {
+                node: NodeId(2),
+                param: 9,
+                value: semi as f32 / 11.0,
+            });
+
+            // 1b. Micro-variation musicale du BPM (±4 BPM) et du Swing (0.05..0.55)
+            let bpm_jitter = (rng.next_f32() * 2.0 - 1.0) * 4.0;
+            let new_bpm = (self.kernel.bpm + bpm_jitter).clamp(68.0, 178.0).round();
+            self.dispatch_command(ControlCommand::SetBpm(new_bpm));
+
+            let swing = 0.06 + rng.next_f32() * 0.48;
+            self.dispatch_command(ControlCommand::SetNodeParam {
+                node: NodeId(0),
+                param: 1,
+                value: swing,
+            });
+
+            // 2. Arpégiateur musical occasionnel (25%) sinon nouveau riff parmi les 8 archétypes
+            if rng.next_f32() < 0.25 {
+                const MUSICAL_ARPS: [usize; 5] = [1, 3, 4, 6, 7];
+                self.arp_mode = MUSICAL_ARPS[(rng.next_u64() as usize) % MUSICAL_ARPS.len()];
+                self.sync_sequencer_and_engines();
+            } else {
+                self.arp_mode = 0;
+                self.sync_sequencer_and_engines();
                 self.roll_new_seed();
             }
+
+            // 3. Nuances créatives sur le Drone de fond (~35%) et le Rack FX (Chorus/Drive/Pump)
+            self.drone_enabled = rng.next_f32() < 0.35;
+            self.drone_level = 0.24 + rng.next_f32() * 0.20;
+            self.drone_mode = (rng.next_u64() as usize) % DRONE_MODES.len();
+            self.sync_drone();
+
+            self.fx_rack[0] = if rng.next_f32() < 0.45 {
+                0.10 + rng.next_f32() * 0.25
+            } else {
+                0.0
+            }; // Tape Drive subtil
+            self.fx_rack[1] = if rng.next_f32() < 0.50 {
+                0.15 + rng.next_f32() * 0.30
+            } else {
+                0.0
+            }; // Stereo Chorus
+            self.fx_rack[2] = 0.0; // Crush OFF par défaut (reste propre)
+            self.fx_rack[3] = if rng.next_f32() < 0.45 {
+                0.18 + rng.next_f32() * 0.32
+            } else {
+                0.0
+            }; // Club Sidechain Pump
+            self.sync_fx_rack();
+
+            // 4. Auto-Mutate doux aléatoire (OFF, 8B ou 16B) pour une évolution vivante
+            self.mutate_amount = 0.22 + rng.next_f32() * 0.22;
+            self.auto_mutate_bars = match (rng.next_u64() as usize) % 3 {
+                0 => 8,
+                1 => 16,
+                _ => 0,
+            };
+
             self.anchor = Some(self.capture_snapshot());
+            self.push_log(format!(
+                "[GEN TRACK] {:.0} BPM · Swing {:.0}% · Arp {} · AutoMut {}B",
+                new_bpm,
+                swing * 100.0,
+                ARP_MODES[self.arp_mode],
+                self.auto_mutate_bars
+            ));
         }
     }
 
@@ -471,7 +542,7 @@ impl LeVigilantApp {
             1 | 6 => (36, [0, 1, 3, 5, 7, 8, 10]), // C Phrygian (Dark Techno / Metal)
             _ => (36, [0, 2, 3, 5, 7, 8, 10]),     // C minor (DnB / Dub)
         };
-        let shift = (self.play_octave as i32) * 12;
+        let shift = (self.play_octave as i32) * 12 + (self.key_transpose as i32);
         let mut out = [36u8; 12];
         for (i, slot) in out.iter_mut().enumerate() {
             let deg = i % 7;
@@ -885,6 +956,32 @@ impl LeVigilantApp {
         self.lead_engine = p.lead_engine;
         self.drum_kit = p.drum_kit;
         self.style_mode = p.style_mode;
+        self.arp_mode = 0;
+        self.key_transpose = 0;
+        self.clear_user_melody();
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(2),
+            param: 9,
+            value: 0.0,
+        });
+        // Chaque preset reçoit un seed et un swing dédiés pour une mélodie & un groove vraiment propres !
+        let preset_seed = ((idx * 37 + 13) % 97) as f32 / 97.0;
+        let preset_swing = match p.category {
+            PresetCategory::BassHouse | PresetCategory::HouseGroove => 0.34,
+            PresetCategory::DubAndBass | PresetCategory::DrumAndBass => 0.24,
+            PresetCategory::Techno | PresetCategory::AcidRave => 0.12,
+            _ => 0.08,
+        };
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 1,
+            value: preset_swing,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 3,
+            value: preset_seed,
+        });
         self.sync_sequencer_and_engines();
 
         self.solo_node = None;
