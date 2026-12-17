@@ -660,7 +660,7 @@ impl eframe::App for LeVigilantApp {
                         .color(NEON_MINT),
                 );
                 ui.label(
-                    RichText::new(format!("v{ABI_VERSION}"))
+                    RichText::new(format!("v{} · ABI{ABI_VERSION}", env!("CARGO_PKG_VERSION")))
                         .monospace()
                         .size(10.5)
                         .color(TEXT_MUTED),

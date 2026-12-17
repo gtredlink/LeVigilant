@@ -187,7 +187,9 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             // 1) Acid Saw + Sub-Square (chaud)
             let saw = (st.car_phase / PI) - 1.0;
             let sub = if st.car_phase < PI { 0.45 } else { -0.45 };
-            let acid_sig = saw * 0.72 + sub * 0.35;
+            let saw2 = ((st.car_phase * 1.008) % TAU) / PI - 1.0;
+            let shimmer = fast_sin(st.car_phase * 2.0) * 0.25;
+            let acid_sig = saw * 0.45 + saw2 * 0.40 + sub * 0.30 + shimmer;
 
             // 2) Pluck FM harmonique cristallin
             let fm_mod = fast_sin(st.mod_phase) * (2.6 * st.flt_env * (0.4 + 0.6 * accent));
