@@ -1,10 +1,10 @@
 #![no_std]
 
-//! Premier module WASM exemple pour LeVigilant : oscillateur sinusoïdal RT-safe.
+//! Module WASM exemple (ABI v2) : oscillateur sinusoïdal RT-safe.
 //! Compile avec : `cargo build -p osc-sine --target wasm32-unknown-unknown --release`
 
 use core::f32::consts::TAU;
-use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE};
+use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE, IO_BUFFER_FLOATS};
 
 #[cfg(target_arch = "wasm32")]
 #[panic_handler]
@@ -26,10 +26,9 @@ static mut STATE: OscState = OscState {
     gain: 0.25,
 };
 
-static mut INPUT_BUF: [f32; DEFAULT_BLOCK_SIZE] = [0.0; DEFAULT_BLOCK_SIZE];
-static mut OUTPUT_BUF: [f32; DEFAULT_BLOCK_SIZE] = [0.0; DEFAULT_BLOCK_SIZE];
+static mut INPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
+static mut OUTPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
 
-/// Approximation polynomiale rapide de sin(x) sur [0, TAU] (sans libm).
 #[inline(always)]
 fn fast_sin(phase_rad: f32) -> f32 {
     let x = phase_rad - core::f32::consts::PI;
@@ -57,8 +56,6 @@ pub extern "C" fn lv_init(sample_rate: f32, _block_size: u32) {
     }
 }
 
-/// Param 0 : fréquence (55 Hz .. 1760 Hz, échelle quadratique)
-/// Param 1 : gain (0.0 .. 1.0)
 #[unsafe(no_mangle)]
 pub extern "C" fn lv_set_param(index: u32, value: f32) {
     let v = value.clamp(0.0, 1.0);

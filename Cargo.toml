@@ -8,6 +8,9 @@ members = [
     "crates/levigilant-ui",
     "crates/levigilant",
     "modules/osc-sine",
+    "modules/clock-logic",
+    "modules/fm-voice",
+    "modules/svf-filter",
 ]
 
 [workspace.package]

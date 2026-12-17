@@ -35,14 +35,14 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Build WASM modules (release)
-        run: cargo build -p osc-sine --target wasm32-unknown-unknown --release
+      - name: Build all WASM modules (release)
+        run: cargo build -p osc-sine -p clock-logic -p fm-voice -p svf-filter --target wasm32-unknown-unknown --release
 
-      - name: Run workspace unit & hot-reload integration tests
-        run: cargo test --workspace --exclude osc-sine
+      - name: Run workspace unit & DAG hot-reload integration tests
+        run: cargo test --workspace --exclude osc-sine --exclude clock-logic --exclude fm-voice --exclude svf-filter
 
       - name: Run Clippy (host workspace)
-        run: cargo clippy --workspace --exclude osc-sine --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude osc-sine --exclude clock-logic --exclude fm-voice --exclude svf-filter --all-targets -- -D warnings
 
       - name: Check offline/no-audio feature build
         run: cargo check -p levigilant --no-default-features

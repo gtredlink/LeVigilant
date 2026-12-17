@@ -415,6 +415,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "clock-logic"
+version = "0.1.0"
+dependencies = [
+ "levigilant-abi",
+]
+
+[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -979,6 +986,13 @@ dependencies = [
  "crc32fast",
  "miniz_oxide 0.9.1",
  "zlib-rs",
+]
+
+[[package]]
+name = "fm-voice"
+version = "0.1.0"
+dependencies = [
+ "levigilant-abi",
 ]
 
 [[package]]
@@ -2926,6 +2940,13 @@ dependencies = [
  "quote",
  "rustversion",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "svf-filter"
+version = "0.1.0"
+dependencies = [
+ "levigilant-abi",
 ]
 
 [[package]]

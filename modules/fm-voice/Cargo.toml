@@ -1,0 +1,12 @@
+[package]
+name = "fm-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "2-operator FM synthesizer WASM module triggered by Gate/Pitch/Accent CV."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+levigilant-abi.workspace = true

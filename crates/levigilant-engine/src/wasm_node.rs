@@ -1,24 +1,21 @@
 use anyhow::{Context, Result, bail};
-use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE, MAX_PARAMS};
+use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE, IO_BUFFER_FLOATS, MAX_CHANNELS, MAX_PARAMS};
 use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
 
-/// Instance WASM pré-compilée et prête pour le thread audio temps réel.
-///
-/// Toutes les validations (ABI, exports, pointeurs mémoire) sont faites à la création
-/// sur le thread de fond, jamais sur le thread audio.
+/// Instance WASM pré-compilée et prête pour le thread audio temps réel (ABI v2 : 4 canaux planaires).
 pub struct WasmNode {
     store: Store<()>,
     _instance: Instance,
     memory: Memory,
     fn_set_param: TypedFunc<(u32, f32), ()>,
     fn_process: TypedFunc<(u32, u64, f32), ()>,
-    _input_ptr: usize,
+    input_ptr: usize,
     output_ptr: usize,
     generation: u64,
 }
 
 impl WasmNode {
-    /// Compile, valide l'ABI et initialise un module WASM hors thread temps réel.
+    /// Compile, valide l'ABI v2 et initialise un module WASM hors thread temps réel.
     pub fn from_bytes(
         engine: &Engine,
         wasm_bytes: &[u8],
@@ -70,11 +67,12 @@ impl WasmNode {
         let output_ptr = fn_output_ptr.call(&mut store, ())? as usize;
 
         let mem_len = memory.data_size(&store);
-        let needed_bytes = DEFAULT_BLOCK_SIZE * core::mem::size_of::<f32>();
+        let needed_bytes = IO_BUFFER_FLOATS * core::mem::size_of::<f32>();
         if output_ptr + needed_bytes > mem_len || input_ptr + needed_bytes > mem_len {
             bail!(
-                "pointeurs E/S hors limites mémoire WASM (mem={} B, in={}, out={})",
+                "pointeurs E/S hors limites mémoire WASM (mem={} B, requis={} B, in={}, out={})",
                 mem_len,
+                needed_bytes,
                 input_ptr,
                 output_ptr
             );
@@ -90,7 +88,7 @@ impl WasmNode {
             memory,
             fn_set_param,
             fn_process,
-            _input_ptr: input_ptr,
+            input_ptr,
             output_ptr,
             generation,
         })
@@ -106,28 +104,61 @@ impl WasmNode {
         let _ = self.fn_set_param.call(&mut self.store, (index, value));
     }
 
-    /// Exécute un bloc DSP et copie la sortie dans `out`. RT-safe (zéro allocation).
+    /// Copie les 4 canaux d'entrée planaires dans la mémoire WASM, appelle `lv_process`,
+    /// et récupère les 4 canaux de sortie planaires. RT-safe (zéro allocation).
     #[inline]
-    pub fn process_block(&mut self, out: &mut [f32], sample_pos: u64, bpm: f32) {
-        let n = out.len().min(DEFAULT_BLOCK_SIZE);
+    pub fn process_channels(
+        &mut self,
+        inputs: &[[f32; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS],
+        outputs: &mut [[f32; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS],
+        block_size: usize,
+        sample_pos: u64,
+        bpm: f32,
+    ) {
+        let n = block_size.min(DEFAULT_BLOCK_SIZE);
+        let total_bytes = IO_BUFFER_FLOATS * 4;
+
+        // 1. Écriture des 4 canaux d'entrée dans la mémoire linéaire WASM
+        {
+            let mem = self.memory.data_mut(&mut self.store);
+            if self.input_ptr + total_bytes <= mem.len() {
+                for (ch, ch_in) in inputs.iter().enumerate() {
+                    let ch_byte_offset = self.input_ptr + ch * DEFAULT_BLOCK_SIZE * 4;
+                    let dst = &mut mem[ch_byte_offset..ch_byte_offset + n * 4];
+                    for (i, &sample) in ch_in.iter().enumerate().take(n) {
+                        dst[i * 4..i * 4 + 4].copy_from_slice(&sample.to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        // 2. Exécution DSP WASM
         if self
             .fn_process
             .call(&mut self.store, (n as u32, sample_pos, bpm))
             .is_err()
         {
-            out[..n].fill(0.0);
+            for ch_out in outputs.iter_mut() {
+                ch_out[..n].fill(0.0);
+            }
             return;
         }
 
-        let data = self.memory.data(&self.store);
-        let byte_len = n * 4;
-        if self.output_ptr + byte_len <= data.len() {
-            let bytes = &data[self.output_ptr..self.output_ptr + byte_len];
-            for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-                out[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        // 3. Lecture des 4 canaux de sortie depuis la mémoire linéaire WASM
+        let mem = self.memory.data(&self.store);
+        if self.output_ptr + total_bytes <= mem.len() {
+            for (ch, ch_out) in outputs.iter_mut().enumerate() {
+                let ch_byte_offset = self.output_ptr + ch * DEFAULT_BLOCK_SIZE * 4;
+                let src = &mem[ch_byte_offset..ch_byte_offset + n * 4];
+                for (i, chunk) in src.chunks_exact(4).enumerate() {
+                    let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    ch_out[i] = if v.is_finite() { v } else { 0.0 };
+                }
             }
         } else {
-            out[..n].fill(0.0);
+            for ch_out in outputs.iter_mut() {
+                ch_out[..n].fill(0.0);
+            }
         }
     }
 }
