@@ -144,6 +144,11 @@ pub struct LeVigilantApp {
     // Rack FX étendu : [Drive, Chorus, Crush, Pump] + Stutter live
     fx_rack: [f32; 4],
     stutter_held: f32,
+    // Moteur Live Percutant : Auto-Mutate (toutes les N mesures) + Auto Breakdown->Build->Drop
+    auto_mutate_bars: u64, // 0=OFF, 4, 8, 16
+    last_handled_bar: u64,
+    auto_drop_enabled: bool,
+    breakdown_cycle: Option<(u64, SceneSnapshot)>,
     // MIDI USB / Virtual (FM-1 ready) + Clavier Live + Enregistrement mélodique quantifié
     midi_rx: mpsc::Receiver<MidiEvent>,
     midi_tx_clone: mpsc::Sender<MidiEvent>,
@@ -270,6 +275,10 @@ impl LeVigilantApp {
             drone_mode: 1,
             fx_rack: [0.0; 4],
             stutter_held: 0.0,
+            auto_mutate_bars: 0,
+            last_handled_bar: 0,
+            auto_drop_enabled: false,
+            breakdown_cycle: None,
             midi_rx,
             midi_tx_clone: midi_tx,
             _midi_conn: midi_conn,
@@ -521,6 +530,127 @@ impl LeVigilantApp {
             param: 10,
             value: self.drone_mode as f32 / 3.0,
         });
+    }
+
+    fn trigger_breakdown_drop(&mut self) {
+        if self.breakdown_cycle.is_some() {
+            return;
+        }
+        let snap = self.capture_snapshot();
+        let start_bar = self.last_telem.bar_index;
+        self.breakdown_cycle = Some((start_bar, snap));
+        // Phase 1 (BREAK) : coupe les drums en douceur, ouvre reverb + chorus, filtre velouté
+        self.dispatch_command(ControlCommand::SetNodeMuted {
+            node: NodeId(3),
+            muted: true,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(4),
+            param: 0,
+            value: 0.42,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(4),
+            param: 3,
+            value: 0.82,
+        });
+        self.fx_rack[1] = (self.fx_rack[1] + 0.45).min(0.85);
+        self.sync_fx_rack();
+        self.push_log("[LIVE ENGINE] ⚡ BREAKDOWN -> BUILD -> DROP launched (4 bars)");
+    }
+
+    fn update_live_automation(&mut self) {
+        if !self.kernel.playing {
+            return;
+        }
+        let cur_bar = self.last_telem.bar_index;
+
+        if let Some((start_bar, ref saved_snap)) = self.breakdown_cycle.clone() {
+            let elapsed_bars = cur_bar.saturating_sub(start_bar);
+            let step = self.last_telem.step_16;
+            match elapsed_bars {
+                0 | 1 => {
+                    let progress = ((elapsed_bars as f32) * 16.0 + step as f32) / 32.0;
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(4),
+                        param: 0,
+                        value: 0.38 + progress * 0.25,
+                    });
+                }
+                2 | 3 => {
+                    let progress = (((elapsed_bars - 2) as f32) * 16.0 + step as f32) / 32.0;
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(4),
+                        param: 0,
+                        value: 0.58 + progress * 0.36,
+                    });
+                    self.dispatch_command(ControlCommand::SetMacro {
+                        index: 2,
+                        value: (0.45 + progress * 0.52).clamp(0.0, 0.98),
+                    });
+                    let stut = if elapsed_bars == 3 && step >= 12 {
+                        0.9
+                    } else if elapsed_bars == 3 && step >= 8 {
+                        0.5
+                    } else {
+                        0.0
+                    };
+                    if (stut - self.stutter_held).abs() > 0.01 {
+                        self.stutter_held = stut;
+                        self.dispatch_command(ControlCommand::SetNodeParam {
+                            node: NodeId(4),
+                            param: 15,
+                            value: stut,
+                        });
+                    }
+                }
+                _ => {
+                    self.breakdown_cycle = None;
+                    self.stutter_held = 0.0;
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(4),
+                        param: 15,
+                        value: 0.0,
+                    });
+                    self.restore_snapshot(saved_snap);
+                    self.dispatch_command(ControlCommand::SetNodeMuted {
+                        node: NodeId(3),
+                        muted: false,
+                    });
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(4),
+                        param: 0,
+                        value: 0.94,
+                    });
+                    self.dispatch_command(ControlCommand::SetMacro {
+                        index: 0,
+                        value: 0.94,
+                    });
+                    self.fx_rack[3] = self.fx_rack[3].max(0.45);
+                    self.sync_fx_rack();
+                    self.push_log("[LIVE ENGINE] 💥 DROP!");
+                }
+            }
+        }
+
+        if cur_bar > self.last_handled_bar {
+            self.last_handled_bar = cur_bar;
+
+            if self.auto_mutate_bars > 0
+                && cur_bar.is_multiple_of(self.auto_mutate_bars)
+                && self.breakdown_cycle.is_none()
+            {
+                self.mutate_all_unlocked();
+            }
+
+            if self.auto_drop_enabled
+                && cur_bar > 0
+                && cur_bar.is_multiple_of(16)
+                && self.breakdown_cycle.is_none()
+            {
+                self.trigger_breakdown_drop();
+            }
+        }
     }
 
     fn sync_fx_rack(&mut self) {
@@ -1479,6 +1609,7 @@ impl Drop for LeVigilantApp {
 impl eframe::App for LeVigilantApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_runtime();
+        self.update_live_automation();
         ctx.request_repaint();
 
         // Glisser-déposer natif de fichiers .wav n'importe où sur la fenêtre -> Sampler WAV !
@@ -3538,6 +3669,89 @@ impl eframe::App for LeVigilantApp {
                     }
 
                     ui.add_space(10.0);
+                    // MOTEUR LIVE PERCUTANT : AUTO-MUTATE + AUTO BREAKDOWN -> DROP
+                    ui.horizontal_wrapped(|ui| {
+                        let break_active = self.breakdown_cycle.is_some();
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if break_active {
+                                        "⚡ BREAKING..."
+                                    } else {
+                                        "⚡ BREAK→DROP"
+                                    })
+                                    .monospace()
+                                    .strong()
+                                    .size(10.0)
+                                    .color(if break_active {
+                                        Color32::BLACK
+                                    } else {
+                                        AMBER_GOLD
+                                    }),
+                                )
+                                .fill(if break_active {
+                                    AMBER_GOLD
+                                } else {
+                                    Color32::from_rgb(28, 22, 14)
+                                })
+                                .small(),
+                            )
+                            .on_hover_text("Lance un cycle Breakdown (2m) -> Build + Stutter (2m) -> DROP !")
+                            .clicked()
+                        {
+                            self.trigger_breakdown_drop();
+                        }
+
+                        if ui
+                            .selectable_label(
+                                self.auto_drop_enabled,
+                                RichText::new("AUTO DROP")
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(if self.auto_drop_enabled {
+                                        NEON_MAGENTA
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .on_hover_text("Déclenche un Breakdown -> Drop automatique toutes les 16 mesures")
+                            .clicked()
+                        {
+                            self.auto_drop_enabled = !self.auto_drop_enabled;
+                        }
+
+                        let auto_lbl = if self.auto_mutate_bars == 0 {
+                            "AUTO-MUT: OFF".to_string()
+                        } else {
+                            let rem = self.auto_mutate_bars
+                                - (self.last_telem.bar_index % self.auto_mutate_bars);
+                            format!("AUTO-MUT: {}B ({rem})", self.auto_mutate_bars)
+                        };
+                        if ui
+                            .selectable_label(
+                                self.auto_mutate_bars > 0,
+                                RichText::new(auto_lbl)
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(if self.auto_mutate_bars > 0 {
+                                        NEON_MINT
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .on_hover_text("Clique pour cycler la minuterie d'Auto-Mutation : OFF -> 4B -> 8B -> 16B")
+                            .clicked()
+                        {
+                            self.auto_mutate_bars = match self.auto_mutate_bars {
+                                0 => 4,
+                                4 => 8,
+                                8 => 16,
+                                _ => 0,
+                            };
+                        }
+                    });
+
+                    ui.add_space(8.0);
                     ui.label(
                         RichText::new("GESTES LIVE")
                             .monospace()
