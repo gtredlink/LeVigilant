@@ -6,7 +6,7 @@ use levigilant_abi::MAX_PARAMS;
 use levigilant_control::{ControlCommand, DEFAULT_MCP_ADDR, LiveSnapshot, spawn_mcp_server};
 use levigilant_engine::{
     AudioCommand, EngineConfig, HotReloadCoordinator, NodeId, NodeWatchSpec, RealtimeCore,
-    TelemetryBlock, WasmNode, engine_banner, spawn_multi_wasm_watcher,
+    StereoRecBlock, TelemetryBlock, WasmNode, engine_banner, spawn_multi_wasm_watcher,
 };
 use levigilant_ui::{CockpitInit, run_cockpit};
 use rtrb::RingBuffer;
@@ -102,8 +102,10 @@ fn main() -> Result<()> {
     let (cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
     let (trash_tx, trash_rx) = RingBuffer::<Box<WasmNode>>::new(64);
     let (telem_tx, telem_rx) = RingBuffer::<TelemetryBlock>::new(64);
+    let (rec_tx, rec_rx) = RingBuffer::<StereoRecBlock>::new(512);
 
-    let rt_core = RealtimeCore::new(cmd_rx, trash_tx, telem_tx, cfg.crossfade_samples);
+    let mut rt_core = RealtimeCore::new(cmd_rx, trash_tx, telem_tx, cfg.crossfade_samples);
+    rt_core.attach_recorder_tx(rec_tx);
 
     #[cfg(feature = "audio")]
     let (_audio_guard, sample_rate, audio_status) = {
@@ -161,6 +163,8 @@ fn main() -> Result<()> {
         cmd_tx,
         trash_rx,
         telem_rx,
+        rec_rx: Some(rec_rx),
+        sample_rate: sample_rate as u32,
         watcher_rx,
         mcp_cmd_rx,
         mcp_snapshot,

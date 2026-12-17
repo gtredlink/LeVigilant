@@ -25,7 +25,8 @@ use levigilant_control::{
     ControlBank, ControlCommand, LiveSnapshot, NodeSnapshot, ParamSnapshot, SurfaceFeedback,
 };
 use levigilant_engine::{
-    AudioCommand, HotReloadCoordinator, NodeId, ReloadEvent, TelemetryBlock, WasmNode, drain_trash,
+    AudioCommand, HotReloadCoordinator, NodeId, ReloadEvent, StereoRecBlock, TelemetryBlock,
+    WasmNode, WavRecorder, drain_trash,
 };
 use levigilant_kernel::{KernelState, SemanticAction};
 use rtrb::{Consumer, Producer};
@@ -52,6 +53,8 @@ pub struct CockpitInit {
     pub cmd_tx: Producer<AudioCommand>,
     pub trash_rx: Consumer<Box<WasmNode>>,
     pub telem_rx: Consumer<TelemetryBlock>,
+    pub rec_rx: Option<Consumer<StereoRecBlock>>,
+    pub sample_rate: u32,
     pub watcher_rx: mpsc::Receiver<NodeId>,
     pub mcp_cmd_rx: mpsc::Receiver<ControlCommand>,
     pub mcp_snapshot: Arc<RwLock<LiveSnapshot>>,
@@ -66,6 +69,9 @@ pub struct LeVigilantApp {
     cmd_tx: Producer<AudioCommand>,
     trash_rx: Consumer<Box<WasmNode>>,
     telem_rx: Consumer<TelemetryBlock>,
+    rec_rx: Option<Consumer<StereoRecBlock>>,
+    active_recorder: Option<WavRecorder>,
+    sample_rate: u32,
     watcher_rx: mpsc::Receiver<NodeId>,
     mcp_cmd_rx: mpsc::Receiver<ControlCommand>,
     mcp_snapshot: Arc<RwLock<LiveSnapshot>>,
@@ -139,6 +145,9 @@ impl LeVigilantApp {
             cmd_tx: init.cmd_tx,
             trash_rx: init.trash_rx,
             telem_rx: init.telem_rx,
+            rec_rx: init.rec_rx,
+            active_recorder: None,
+            sample_rate: init.sample_rate,
             watcher_rx: init.watcher_rx,
             mcp_cmd_rx: init.mcp_cmd_rx,
             mcp_snapshot: init.mcp_snapshot,
@@ -248,6 +257,34 @@ impl LeVigilantApp {
             ControlCommand::SetAbMorph(t) => {
                 for sub_cmd in self.bank.apply_ab_morph(t) {
                     self.dispatch_command(sub_cmd);
+                }
+            }
+            ControlCommand::SetCable(cable) => {
+                let _ = self.cmd_tx.push(AudioCommand::SetCable(cable));
+            }
+            ControlCommand::ToggleRecording => {
+                if let Some(rec) = self.active_recorder.take() {
+                    let _ = self.cmd_tx.push(AudioCommand::SetRecording(false));
+                    let (path, frames) = rec.stop();
+                    let secs = frames as f32 / self.sample_rate.max(1) as f32;
+                    self.push_log(format!("[REC SAVED] {} ({secs:.1}s)", path.display()));
+                } else if let Some(rx) = self.rec_rx.take() {
+                    match WavRecorder::start(
+                        rx,
+                        self.sample_rate,
+                        std::path::Path::new("recordings"),
+                    ) {
+                        Ok(rec) => {
+                            self.push_log(format!("[REC START] {}", rec.path.display()));
+                            self.active_recorder = Some(rec);
+                            let _ = self.cmd_tx.push(AudioCommand::SetRecording(true));
+                        }
+                        Err(e) => self.push_log(format!("[REC ERR] {e:#}")),
+                    }
+                } else {
+                    self.push_log(
+                        "[REC] Un seul enregistrement par session (redémarre pour un nouveau WAV)",
+                    );
                 }
             }
             ControlCommand::SelectPage(idx) => {
@@ -637,6 +674,16 @@ impl eframe::App for LeVigilantApp {
                 };
                 if ui.button(play_text).clicked() {
                     self.dispatch_command(ControlCommand::SetPlaying(!self.kernel.playing));
+                }
+
+                let is_rec = self.active_recorder.is_some();
+                let rec_txt = if is_rec {
+                    RichText::new("● REC").strong().color(ALERT_RED)
+                } else {
+                    RichText::new("● REC").color(TEXT_MUTED)
+                };
+                if ui.selectable_label(is_rec, rec_txt).clicked() {
+                    self.dispatch_command(ControlCommand::ToggleRecording);
                 }
 
                 let mut bpm = self.kernel.bpm;

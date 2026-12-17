@@ -6,7 +6,7 @@
 
 pub mod mcp_server;
 
-use levigilant_engine::NodeId;
+use levigilant_engine::{NodeId, PatchCable};
 use levigilant_kernel::{KernelState, SemanticAction};
 
 pub use mcp_server::{
@@ -39,6 +39,8 @@ pub enum ControlCommand {
     ApplySemantic(SemanticAction),
     RollNewSeed,
     SetAbMorph(f32),
+    SetCable(PatchCable),
+    ToggleRecording,
     SelectPage(usize),
 }
 

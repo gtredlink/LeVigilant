@@ -18,7 +18,7 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-use levigilant_engine::NodeId;
+use levigilant_engine::{NodeId, PatchCable};
 use levigilant_kernel::SemanticAction;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -338,6 +338,21 @@ fn mcp_tools_schema() -> Value {
                 },
                 "required": ["node"]
             }
+        },
+        {
+            "name": "graph_connect",
+            "description": "Dynamically update or create a live DAG patch cable between two nodes (from_node < to_node). Set gain=0.0 to mute a cable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from_node": { "type": "integer", "minimum": 0, "maximum": 4 },
+                    "from_ch": { "type": "integer", "minimum": 0, "maximum": 3 },
+                    "to_node": { "type": "integer", "minimum": 1, "maximum": 4 },
+                    "to_ch": { "type": "integer", "minimum": 0, "maximum": 3 },
+                    "gain": { "type": "number", "minimum": 0.0, "maximum": 2.0 }
+                },
+                "required": ["from_node", "from_ch", "to_node", "to_ch", "gain"]
+            }
         }
     ])
 }
@@ -518,6 +533,43 @@ fn execute_tool(
             });
             tool_ok(format!("Triggered click-free revert on N{node}"))
         }
+        "graph_connect" => {
+            let from_node =
+                args.get("from_node")
+                    .and_then(Value::as_u64)
+                    .ok_or((-32602, "missing 'from_node'".into()))? as usize;
+            let from_ch = args
+                .get("from_ch")
+                .and_then(Value::as_u64)
+                .ok_or((-32602, "missing 'from_ch'".into()))? as usize;
+            let to_node = args
+                .get("to_node")
+                .and_then(Value::as_u64)
+                .ok_or((-32602, "missing 'to_node'".into()))? as usize;
+            let to_ch = args
+                .get("to_ch")
+                .and_then(Value::as_u64)
+                .ok_or((-32602, "missing 'to_ch'".into()))? as usize;
+            let gain = args
+                .get("gain")
+                .and_then(Value::as_f64)
+                .ok_or((-32602, "missing 'gain'".into()))? as f32;
+            if from_node >= to_node {
+                return tool_err("DAG invariant: from_node must be < to_node".to_string());
+            }
+            let cable = PatchCable {
+                from_node,
+                from_ch,
+                to_node,
+                to_ch,
+                gain: gain.clamp(0.0, 2.0),
+            };
+            let _ = cmd_tx.send(ControlCommand::SetCable(cable));
+            tool_ok(format!(
+                "Patched N{from_node}:ch{from_ch} -> N{to_node}:ch{to_ch} (gain={:.2})",
+                cable.gain
+            ))
+        }
         other => Err((-32602, format!("Unknown tool: {other}"))),
     }
 }
@@ -578,7 +630,7 @@ mod tests {
         // 2. tools/list
         let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
         let list_resp = handle_jsonrpc(&list_req, &snap, &tx).unwrap();
-        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 8);
 
         // 3. tools/call -> param_set
         let call_req = json!({

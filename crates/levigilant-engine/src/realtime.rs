@@ -2,6 +2,7 @@ use levigilant_abi::{DEFAULT_BLOCK_SIZE, MAX_CHANNELS, MAX_NODES, MAX_PARAMS};
 use rtrb::{Consumer, Producer};
 
 use crate::NodeId;
+use crate::recorder::StereoRecBlock;
 use crate::wasm_node::WasmNode;
 
 /// Nombre maximal de câbles de routage dans le graphe RT.
@@ -38,6 +39,10 @@ pub enum AudioCommand {
     SetOutputNode(NodeId),
     /// Sélectionne un nœud à sonder sur l'oscilloscope (`None` = sortie maître).
     SetProbeNode(Option<NodeId>),
+    /// Met à jour ou ajoute un câble DAG en direct (gain == 0.0 coupe le câble).
+    SetCable(PatchCable),
+    /// Active/désactive l'envoi des blocs stéréo vers le ring buffer d'enregistrement WAV.
+    SetRecording(bool),
 }
 
 /// Bloc de télémétrie poussé du thread audio vers l'UI / contrôleurs (lock-free).
@@ -176,6 +181,8 @@ pub struct RealtimeCore {
     cmd_rx: Consumer<AudioCommand>,
     trash_tx: Producer<Box<WasmNode>>,
     telem_tx: Producer<TelemetryBlock>,
+    rec_tx: Option<Producer<StereoRecBlock>>,
+    recording: bool,
 
     nodes: [NodeSlot; MAX_NODES],
     cables: [Option<PatchCable>; MAX_CABLES],
@@ -214,6 +221,8 @@ impl RealtimeCore {
             cmd_rx,
             trash_tx,
             telem_tx,
+            rec_tx: None,
+            recording: false,
             nodes,
             cables: [None; MAX_CABLES],
             cable_count: 0,
@@ -349,6 +358,32 @@ impl RealtimeCore {
         }
     }
 
+    pub fn attach_recorder_tx(&mut self, tx: Producer<StereoRecBlock>) {
+        self.rec_tx = Some(tx);
+    }
+
+    pub fn upsert_cable(&mut self, cable: PatchCable) {
+        if cable.from_node >= MAX_NODES
+            || cable.to_node >= MAX_NODES
+            || cable.from_ch >= MAX_CHANNELS
+            || cable.to_ch >= MAX_CHANNELS
+            || cable.from_node >= cable.to_node
+        {
+            return;
+        }
+        for existing in self.cables.iter_mut().take(self.cable_count).flatten() {
+            if existing.from_node == cable.from_node
+                && existing.from_ch == cable.from_ch
+                && existing.to_node == cable.to_node
+                && existing.to_ch == cable.to_ch
+            {
+                existing.gain = cable.gain.clamp(0.0, 2.0);
+                return;
+            }
+        }
+        self.add_cable(cable);
+    }
+
     pub fn add_cable(&mut self, cable: PatchCable) {
         if self.cable_count < MAX_CABLES
             && cable.from_node < MAX_NODES
@@ -391,6 +426,12 @@ impl RealtimeCore {
                         let i = id.0 as usize;
                         (i < MAX_NODES).then_some(i)
                     });
+                }
+                AudioCommand::SetCable(cable) => {
+                    self.upsert_cable(cable);
+                }
+                AudioCommand::SetRecording(rec) => {
+                    self.recording = rec;
                 }
                 AudioCommand::SetNodeParam { node, index, value } => {
                     let idx = node.0 as usize;
@@ -539,6 +580,20 @@ impl RealtimeCore {
             out_l[i] = sl;
             out_r[i] = sr;
             limiter_hit |= hit_l || hit_r;
+        }
+
+        // Envoi lock-free vers le thread d'enregistrement WAV si REC actif
+        if self.recording
+            && let Some(rec_tx) = self.rec_tx.as_mut()
+        {
+            let mut blk = StereoRecBlock {
+                left: [0.0; DEFAULT_BLOCK_SIZE],
+                right: [0.0; DEFAULT_BLOCK_SIZE],
+                len: n,
+            };
+            blk.left[..n].copy_from_slice(&out_l[..n]);
+            blk.right[..n].copy_from_slice(&out_r[..n]);
+            let _ = rec_tx.push(blk);
         }
 
         let mut scope_slice = [0.0f32; DEFAULT_BLOCK_SIZE];

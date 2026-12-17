@@ -7,6 +7,7 @@
 
 pub mod hot_reload;
 pub mod realtime;
+pub mod recorder;
 pub mod wasm_node;
 
 #[cfg(feature = "audio")]
@@ -18,6 +19,7 @@ pub use hot_reload::{
     HotReloadCoordinator, NodeWatchSpec, ReloadEvent, drain_trash, spawn_multi_wasm_watcher,
 };
 pub use realtime::{AudioCommand, PatchCable, RealtimeCore, TelemetryBlock};
+pub use recorder::{StereoRecBlock, WavRecorder};
 pub use wasm_node::WasmNode;
 
 /// Identifiant unique d'un nœud dans le graphe audio.
