@@ -4514,8 +4514,8 @@ pub fn run_cockpit(init: CockpitInit) -> eframe::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title("LeVigilant")
-            .with_inner_size([1200.0, 740.0])
-            .with_min_inner_size([1080.0, 660.0])
+            .with_inner_size([1260.0, 880.0])
+            .with_min_inner_size([1080.0, 720.0])
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };
