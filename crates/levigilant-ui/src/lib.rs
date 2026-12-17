@@ -128,9 +128,10 @@ pub struct LeVigilantApp {
     style_mode: usize,
     arp_mode: usize,
     pattern_line: String,
-    // Mutation % par piste + Lock + Scènes A-H + Undo + Sound Lab persistant
+    // Mutation élastique bornée par Anchor (façon Sillon) + Barre TARGET multi-pistes
     mutate_amount: f32,
-    track_locked: [bool; 5],
+    target_tracks: [bool; 5],
+    anchor: Option<SceneSnapshot>,
     scenes: [Option<SceneSnapshot>; 8],
     active_scene: usize,
     undo_stack: Vec<SceneSnapshot>,
@@ -263,7 +264,8 @@ impl LeVigilantApp {
             pattern_line: "k: x.........x..... | s: ....x.......x... | h: xxxxxxxxxxxxxxxx"
                 .to_string(),
             mutate_amount: 0.35,
-            track_locked: [false; 5],
+            target_tracks: [true; 5],
+            anchor: None,
             scenes: core::array::from_fn(|_| None),
             active_scene: 0,
             undo_stack: Vec::new(),
@@ -640,7 +642,7 @@ impl LeVigilantApp {
                 && cur_bar.is_multiple_of(self.auto_mutate_bars)
                 && self.breakdown_cycle.is_none()
             {
-                self.mutate_all_unlocked();
+                self.mutate_targeted();
             }
 
             if self.auto_drop_enabled
@@ -840,6 +842,7 @@ impl LeVigilantApp {
             });
         }
         self.push_log(format!("[PRESET] {} / {}", p.category.label(), p.name));
+        self.anchor = Some(self.capture_snapshot());
     }
 
     fn dispatch_command(&mut self, cmd: ControlCommand) {
@@ -1152,26 +1155,28 @@ impl LeVigilantApp {
 
     fn mutate_single_track(&mut self, node_idx: usize, amount: f32) {
         let amt = amount.clamp(0.05, 1.0);
+        let anchor = self
+            .anchor
+            .clone()
+            .unwrap_or_else(|| self.capture_snapshot());
         let mut rng = MutateRng::from_clock(node_idx as u64 + 17 + self.last_telem.bar_index);
-        let jitter_in = |rng: &mut MutateRng, cur: f32, lo: f32, hi: f32, scale: f32| -> f32 {
-            let delta = (rng.next_f32() * 2.0 - 1.0) * amt * scale;
-            (cur + delta).clamp(lo, hi)
+        // Respiration élastique AUTOUR DE L'ANCHOR (façon Sillon : zéro dérive même après 20 mutations !)
+        let elastic = |rng: &mut MutateRng, base: f32, lo: f32, hi: f32, span: f32| -> f32 {
+            let delta = (rng.next_f32() * 2.0 - 1.0) * amt * span;
+            (base + delta).clamp(lo, hi)
         };
 
         match node_idx {
             0 => {
-                // SEQUENCER / RIFF : mutation mélodique progressive DANS la gamme active !
-                if amt >= 0.60 || self.user_melody_ui.iter().all(|&m| m < 24) {
+                if amt >= 0.72 || self.user_melody_ui.iter().all(|&m| m < 24) {
                     self.roll_new_seed();
                     return;
                 }
                 let scale = self.scale_notes_12();
                 let step_count = if self.meter_7_8 { 14 } else { 16 };
-                // Ne modifie que 2 à 5 pas choisis musicalement (jamais le chaos)
-                let edits = ((amt * 7.0) as usize).clamp(2, 5);
+                let edits = ((amt * 5.0) as usize).clamp(1, 4);
                 for _ in 0..edits {
                     let s = (rng.next_u64() as usize) % step_count;
-                    // Privilégie les degrés forts (0, 2, 4, 7) pour rester très musical
                     const STRONG_DEGS: [usize; 8] = [0, 0, 2, 3, 4, 5, 7, 9];
                     let deg = STRONG_DEGS[(rng.next_u64() as usize) % STRONG_DEGS.len()];
                     let midi = scale[deg];
@@ -1185,57 +1190,44 @@ impl LeVigilantApp {
                 }
             }
             3 => {
-                // DRUMS : garde TOUJOURS le groove sacré (Kick sur 1, Snare sur 4 & 12)
-                // et choisit / varie des syncopes réellement dansantes !
-                const GROOVE_KICKS_4_4: [u16; 6] = [
-                    (1 << 0) | (1 << 4) | (1 << 8) | (1 << 12), // 4/4 House/Techno
-                    (1 << 0) | (1 << 10),                       // Two-Step DnB
-                    (1 << 0) | (1 << 6) | (1 << 10),            // Electro / Break
-                    (1 << 0) | (1 << 4) | (1 << 8) | (1 << 12) | (1 << 14), // Driving 4/4 + pickup
-                    (1 << 0) | (1 << 3) | (1 << 8) | (1 << 10), // UK Garage / Bass House
-                    (1 << 0) | (1 << 7) | (1 << 10),            // Neuro DnB
-                ];
-                const GROOVE_HATS_4_4: [u16; 5] = [
-                    (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14), // Offbeat classic
-                    0x5555,                                      // 8th notes
-                    0xFFFF,                                      // 16th shuffle
-                    (1 << 2) | (1 << 5) | (1 << 6) | (1 << 10) | (1 << 14) | (1 << 15), // Groovy house
-                    (1 << 0) | (1 << 2) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 14), // Syncopated
-                ];
+                // DRUMS (Sillon Anchor-Bounded) : repart TOUJOURS des masques de l'Anchor !
+                let mut k = anchor.kick_mask;
+                let mut s = anchor.snare_mask;
+                let mut h = anchor.hat_mask;
 
                 if self.meter_7_8 {
-                    self.kick_mask = (1 << 0) | (1 << 6) | (1 << 10);
                     if rng.next_f32() < amt {
-                        self.kick_mask |= 1 << 2;
+                        k ^= 1 << 2;
                     }
-                    self.snare_mask = (1 << 4) | (1 << 12);
-                    self.hat_mask = 0x1555;
-                } else if amt >= 0.45 {
-                    self.kick_mask =
-                        GROOVE_KICKS_4_4[(rng.next_u64() as usize) % GROOVE_KICKS_4_4.len()];
-                    self.snare_mask = (1 << 4) | (1 << 12);
-                    if rng.next_f32() < amt * 0.4 {
-                        self.snare_mask |= 1 << 15; // Ghost snare fin de mesure
-                    }
-                    self.hat_mask =
-                        GROOVE_HATS_4_4[(rng.next_u64() as usize) % GROOVE_HATS_4_4.len()];
+                    k |= 1;
                 } else {
-                    // Petite mutation subtile : garde Kick/Snare, ajoute/retire 1 syncope propre
-                    const SYNC_SLOTS: [u8; 4] = [2, 6, 10, 14];
-                    let pick = SYNC_SLOTS[(rng.next_u64() as usize) % SYNC_SLOTS.len()];
-                    self.kick_mask ^= 1u16 << pick;
-                    self.kick_mask |= 1; // Temps 1 toujours ancré
-                    self.snare_mask = (1 << 4) | (1 << 12);
-                    self.hat_mask =
-                        GROOVE_HATS_4_4[(rng.next_u64() as usize) % GROOVE_HATS_4_4.len()];
+                    const KICK_SYNC: [u8; 4] = [2, 6, 10, 14];
+                    let k_pick = KICK_SYNC[(rng.next_u64() as usize) % KICK_SYNC.len()];
+                    if rng.next_f32() < amt * 0.85 {
+                        k ^= 1u16 << k_pick;
+                    }
+                    k |= 1;
+                    if amt >= 0.50 && rng.next_f32() < 0.5 {
+                        s ^= 1 << 15;
+                    }
+                    const HAT_GROOVES: [u16; 4] = [
+                        (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14),
+                        0x5555,
+                        0xFFFF,
+                        (1 << 2) | (1 << 5) | (1 << 6) | (1 << 10) | (1 << 14) | (1 << 15),
+                    ];
+                    if rng.next_f32() < amt {
+                        h = HAT_GROOVES[(rng.next_u64() as usize) % HAT_GROOVES.len()];
+                    }
                 }
+                self.kick_mask = k;
+                self.snare_mask = s;
+                self.hat_mask = h;
                 self.sync_sequencer_and_engines();
 
-                // Niveaux batterie toujours dans des sweet-spots punchy
                 let bounds = [(0.75, 1.0), (0.75, 1.0), (0.45, 0.85), (0.55, 0.95)];
                 for (p, &(lo, hi)) in bounds.iter().enumerate() {
-                    let cur = self.bank.pages[3].slots[p].value;
-                    let nv = jitter_in(&mut rng, cur, lo, hi, 0.28);
+                    let nv = elastic(&mut rng, anchor.node_params[3][p], lo, hi, 0.25);
                     self.dispatch_command(ControlCommand::SetNodeParam {
                         node: NodeId(3),
                         param: p as u32,
@@ -1244,11 +1236,9 @@ impl LeVigilantApp {
                 }
             }
             1 => {
-                // LEAD / BASS : garde le volume et le filtre dans des zones toujours riches et audibles
-                let bounds = [(0.15, 0.88), (0.30, 0.84), (0.32, 0.82), (0.76, 0.98)];
+                let bounds = [(0.15, 0.88), (0.30, 0.84), (0.32, 0.82), (0.78, 0.98)];
                 for (p, &(lo, hi)) in bounds.iter().enumerate() {
-                    let cur = self.bank.pages[1].slots[p].value;
-                    let nv = jitter_in(&mut rng, cur, lo, hi, 0.35);
+                    let nv = elastic(&mut rng, anchor.node_params[1][p], lo, hi, 0.32);
                     self.dispatch_command(ControlCommand::SetNodeParam {
                         node: NodeId(1),
                         param: p as u32,
@@ -1257,11 +1247,9 @@ impl LeVigilantApp {
                 }
             }
             2 => {
-                // CHORDS : velouté, jamais trop fort ni coupé
                 let bounds = [(0.30, 0.76), (0.35, 0.78), (0.32, 0.76), (0.28, 0.78)];
                 for (p, &(lo, hi)) in bounds.iter().enumerate() {
-                    let cur = self.bank.pages[2].slots[p].value;
-                    let nv = jitter_in(&mut rng, cur, lo, hi, 0.32);
+                    let nv = elastic(&mut rng, anchor.node_params[2][p], lo, hi, 0.30);
                     self.dispatch_command(ControlCommand::SetNodeParam {
                         node: NodeId(2),
                         param: p as u32,
@@ -1270,11 +1258,9 @@ impl LeVigilantApp {
                 }
             }
             4 => {
-                // FX SPACE : cutoff TOUJOURS ouvert (0.68..0.95), résonance propre, delay/reverb maîtrisés !
-                let bounds = [(0.68, 0.95), (0.12, 0.46), (0.10, 0.56), (0.16, 0.62)];
+                let bounds = [(0.70, 0.95), (0.12, 0.44), (0.10, 0.54), (0.16, 0.58)];
                 for (p, &(lo, hi)) in bounds.iter().enumerate() {
-                    let cur = self.bank.pages[4].slots[p].value;
-                    let nv = jitter_in(&mut rng, cur, lo, hi, 0.30);
+                    let nv = elastic(&mut rng, anchor.node_params[4][p], lo, hi, 0.28);
                     self.dispatch_command(ControlCommand::SetNodeParam {
                         node: NodeId(4),
                         param: p as u32,
@@ -1291,11 +1277,14 @@ impl LeVigilantApp {
         ));
     }
 
-    fn mutate_all_unlocked(&mut self) {
+    fn mutate_targeted(&mut self) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.capture_snapshot());
+        }
         self.push_undo();
         let amt = self.mutate_amount;
         for n in 0..5 {
-            if !self.track_locked[n] {
+            if self.target_tracks[n] {
                 self.mutate_single_track(n, amt);
             }
         }
@@ -3481,87 +3470,118 @@ impl eframe::App for LeVigilantApp {
                     }
 
                     ui.add_space(10.0);
-                    // MUTATE % PAR PISTE + LOCK + UNDO
+                    // BARRE TARGET MULTI-PISTES + ELASTIC ANCHOR MUTATE (façon Sillon + Elektron)
+                    let all_selected = self.target_tracks.iter().all(|&t| t);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("MUTATE {:.0}%", self.mutate_amount * 100.0))
+                            RichText::new("TARGET")
                                 .monospace()
                                 .strong()
-                                .size(10.5)
+                                .size(9.5)
+                                .color(TEXT_MUTED),
+                        );
+                        if ui
+                            .selectable_label(
+                                all_selected,
+                                RichText::new("ALL")
+                                    .monospace()
+                                    .strong()
+                                    .size(9.5)
+                                    .color(if all_selected { NEON_CYAN } else { TEXT_MUTED }),
+                            )
+                            .on_hover_text("Cibler toutes les pistes")
+                            .clicked()
+                        {
+                            self.target_tracks = [true; 5];
+                        }
+                        let short_tracks = ["SEQ", "LEAD", "CHRD", "DRUM", "FX"];
+                        for (idx, lbl) in short_tracks.iter().enumerate() {
+                            let active = self.target_tracks[idx];
+                            if ui
+                                .selectable_label(
+                                    active && !all_selected,
+                                    RichText::new(*lbl)
+                                        .monospace()
+                                        .strong()
+                                        .size(9.5)
+                                        .color(if active { NEON_MINT } else { TEXT_MUTED }),
+                                )
+                                .on_hover_text("Clic : isoler cette piste ou multi-sélectionner")
+                                .clicked()
+                            {
+                                if all_selected {
+                                    self.target_tracks = [false; 5];
+                                    self.target_tracks[idx] = true;
+                                } else {
+                                    self.target_tracks[idx] = !self.target_tracks[idx];
+                                    if !self.target_tracks.iter().any(|&t| t) {
+                                        self.target_tracks = [true; 5];
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("MUT {:.0}%", self.mutate_amount * 100.0))
+                                .monospace()
+                                .strong()
+                                .size(10.0)
                                 .color(NEON_MAGENTA),
                         );
                         ui.add_sized(
-                            Vec2::new((right_w - 210.0).max(70.0), 16.0),
+                            Vec2::new((right_w - 260.0).max(54.0), 16.0),
                             egui::Slider::new(&mut self.mutate_amount, 0.05..=1.0)
                                 .show_value(false),
                         );
                         if ui
                             .small_button(
-                                RichText::new("🎲 ALL")
+                                RichText::new("🎲 MUTATE")
                                     .monospace()
                                     .strong()
                                     .color(NEON_MAGENTA),
                             )
-                            .on_hover_text("Muter toutes les pistes non verrouillées")
+                            .on_hover_text("Mutation élastique autour de l'Anchor sur les pistes TARGET")
                             .clicked()
                         {
-                            self.mutate_all_unlocked();
+                            self.mutate_targeted();
+                        }
+                        if ui
+                            .small_button(RichText::new("⚓SET").monospace().size(9.5).color(AMBER_GOLD))
+                            .on_hover_text("Sauvegarder l'état actuel comme Anchor (point de repère)")
+                            .clicked()
+                        {
+                            self.anchor = Some(self.capture_snapshot());
+                            self.push_log("[ANCHOR] Saved current groove as Anchor");
+                        }
+                        if ui
+                            .add_enabled(
+                                self.anchor.is_some(),
+                                egui::Button::new(
+                                    RichText::new("⚓RST").monospace().size(9.5).color(NEON_CYAN),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text("Revenir instantanément à l'Anchor sauvegardé")
+                            .clicked()
+                            && let Some(anc) = self.anchor.clone()
+                        {
+                            self.push_undo();
+                            self.restore_snapshot(&anc);
+                            self.push_log("[ANCHOR] Restored Anchor groove");
                         }
                         if ui
                             .add_enabled(
                                 !self.undo_stack.is_empty(),
                                 egui::Button::new(RichText::new("↩").monospace()).small(),
                             )
-                            .on_hover_text("Annuler la dernière mutation / scène")
+                            .on_hover_text("Annuler")
                             .clicked()
                         {
                             self.undo_last();
                         }
                     });
-                    ui.add_space(3.0);
-                    let mut mutate_one: Option<usize> = None;
-                    let short_tracks = ["SEQ", "LEAD", "CHRD", "DRUM", "FX"];
-                    ui.horizontal(|ui| {
-                        for (idx, lbl) in short_tracks.iter().enumerate() {
-                            let locked = self.track_locked[idx];
-                            ui.group(|ui| {
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !locked,
-                                            egui::Button::new(
-                                                RichText::new(format!("🎲{lbl}"))
-                                                    .monospace()
-                                                    .size(9.5),
-                                            )
-                                            .small(),
-                                        )
-                                        .on_hover_text(format!("Muter uniquement {lbl}"))
-                                        .clicked()
-                                    {
-                                        mutate_one = Some(idx);
-                                    }
-                                    if ui
-                                        .selectable_label(
-                                            locked,
-                                            RichText::new(if locked { "🔒" } else { "·" })
-                                                .size(9.5)
-                                                .color(if locked { AMBER_GOLD } else { TEXT_MUTED }),
-                                        )
-                                        .on_hover_text("Verrouiller/Déverrouiller cette piste")
-                                        .clicked()
-                                    {
-                                        self.track_locked[idx] = !self.track_locked[idx];
-                                    }
-                                });
-                            });
-                        }
-                    });
-                    if let Some(idx) = mutate_one {
-                        self.push_undo();
-                        let amt = self.mutate_amount;
-                        self.mutate_single_track(idx, amt);
-                    }
 
                     ui.add_space(10.0);
                     // RACK FX CRÉATIF & PERFORM FX (Drive, Chorus, Crush, Pump, Stutter 1/8 & 1/16)
