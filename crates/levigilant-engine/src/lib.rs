@@ -21,7 +21,9 @@ pub use hot_reload::{
 };
 pub use realtime::{AudioCommand, PatchCable, RealtimeCore, TelemetryBlock};
 pub use recorder::{StereoRecBlock, WavRecorder};
-pub use sampler::{MAX_SAMPLE_SLOTS, SampleBuffer, SamplerCore, decode_wav_file};
+pub use sampler::{
+    MAX_SAMPLE_SLOTS, SampleBuffer, SamplerCore, build_builtin_sample_pack, decode_wav_file,
+};
 pub use wasm_node::WasmNode;
 
 /// Identifiant unique d'un nœud dans le graphe audio.

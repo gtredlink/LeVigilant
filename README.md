@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/levigilant_icon.png" alt="LeVigilant Logo" width="140" />
+</p>
+
 # LeVigilant
 
 A real-time, generative modular audio engine and live performance instrument written in **Rust**, featuring **hot-reloadable WebAssembly (WASM) DSP modules**, GPU-accelerated telemetry (`wgpu`), and a built-in **Model Context Protocol (MCP)** server for AI-assisted live patching and module authoring.

@@ -61,6 +61,10 @@ pub enum AudioCommand {
     },
     /// Règle le volume master du Sampler WAV.
     SetSamplerGain(f32),
+    /// Filtre DJ bipolaire (-1.0 = HPF, 0.0 = bypass, +1.0 = LPF) façon DJM/RMX-1000.
+    SetDjFilter(f32),
+    /// Active/désactive l'effet Vinyl Brake / Tape Stop sur le master.
+    SetTapeStop(bool),
 }
 
 /// Bloc de télémétrie poussé du thread audio vers l'UI / contrôleurs (lock-free).
@@ -198,6 +202,97 @@ impl SafetyStage {
     }
 }
 
+const TAPE_BUF_LEN: usize = 32_768;
+const TAPE_BUF_MASK: usize = TAPE_BUF_LEN - 1;
+
+/// Effet master DJM/RMX-1000 : Filtre bipolaire HPF/LPF + Vinyl Tape Stop (zéro allocation).
+struct MasterPerformFx {
+    dj_filter: f32,
+    dj_smooth: f32,
+    lp_l: f32,
+    lp_r: f32,
+    hp_l: f32,
+    hp_r: f32,
+    tape_stop: bool,
+    tape_speed: f32,
+    tape_buf_l: [f32; TAPE_BUF_LEN],
+    tape_buf_r: [f32; TAPE_BUF_LEN],
+    tape_wpos: usize,
+    tape_rpos: f64,
+}
+
+impl MasterPerformFx {
+    fn new() -> Self {
+        Self {
+            dj_filter: 0.0,
+            dj_smooth: 0.0,
+            lp_l: 0.0,
+            lp_r: 0.0,
+            hp_l: 0.0,
+            hp_r: 0.0,
+            tape_stop: false,
+            tape_speed: 1.0,
+            tape_buf_l: [0.0; TAPE_BUF_LEN],
+            tape_buf_r: [0.0; TAPE_BUF_LEN],
+            tape_wpos: 0,
+            tape_rpos: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn process(&mut self, in_l: f32, in_r: f32, sample_rate: f32) -> (f32, f32) {
+        self.dj_smooth += (self.dj_filter - self.dj_smooth) * 0.002;
+        let mut l = in_l;
+        let mut r = in_r;
+
+        // 1. DJ Filter bipolaire : < 0 = High-Pass Sweep, > 0 = Low-Pass Sweep
+        if self.dj_smooth > 0.015 {
+            let amt = self.dj_smooth.clamp(0.0, 1.0);
+            let cut_hz = 16_000.0 * (1.0 - amt * 0.96).powi(3) + 90.0;
+            let fc = (core::f32::consts::TAU * cut_hz / sample_rate).clamp(0.008, 0.85);
+            self.lp_l += fc * (l - self.lp_l);
+            self.lp_r += fc * (r - self.lp_r);
+            l = self.lp_l;
+            r = self.lp_r;
+        } else if self.dj_smooth < -0.015 {
+            let amt = (-self.dj_smooth).clamp(0.0, 1.0);
+            let cut_hz = 40.0 + amt * amt * 5200.0;
+            let fc = (core::f32::consts::TAU * cut_hz / sample_rate).clamp(0.004, 0.72);
+            self.hp_l += fc * (l - self.hp_l);
+            self.hp_r += fc * (r - self.hp_r);
+            l -= self.hp_l;
+            r -= self.hp_r;
+        } else {
+            self.lp_l = l;
+            self.lp_r = r;
+        }
+
+        // 2. Vinyl Brake / Tape Stop (ralentit la lecture jusqu'à 0 en ~450 ms)
+        self.tape_buf_l[self.tape_wpos] = l;
+        self.tape_buf_r[self.tape_wpos] = r;
+        if self.tape_stop {
+            if self.tape_speed > 0.999 {
+                self.tape_rpos = self.tape_wpos as f64;
+            }
+            self.tape_speed = (self.tape_speed - 0.000048).max(0.0);
+            let idx0 = (self.tape_rpos as usize) & TAPE_BUF_MASK;
+            let idx1 = (idx0 + 1) & TAPE_BUF_MASK;
+            let frac = (self.tape_rpos - (self.tape_rpos as usize) as f64) as f32;
+            let fade = (self.tape_speed * 6.0).min(1.0);
+            l = (self.tape_buf_l[idx0] + (self.tape_buf_l[idx1] - self.tape_buf_l[idx0]) * frac)
+                * fade;
+            r = (self.tape_buf_r[idx0] + (self.tape_buf_r[idx1] - self.tape_buf_r[idx0]) * frac)
+                * fade;
+            self.tape_rpos += self.tape_speed as f64;
+        } else {
+            self.tape_speed = 1.0;
+        }
+        self.tape_wpos = (self.tape_wpos + 1) & TAPE_BUF_MASK;
+
+        (l, r)
+    }
+}
+
 /// Cœur temps réel DAG multi-nœuds (zéro allocation, zéro verrou, zéro drop WASM).
 pub struct RealtimeCore {
     cmd_rx: Consumer<AudioCommand>,
@@ -224,6 +319,7 @@ pub struct RealtimeCore {
     safety_l: SafetyStage,
     safety_r: SafetyStage,
     sampler: SamplerCore,
+    master_fx: Box<MasterPerformFx>,
 
     // Buffers pré-alloués pour l'évaluation du graphe (jamais d'allocation sur le thread RT)
     node_inputs: [[[f32; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
@@ -265,6 +361,7 @@ impl RealtimeCore {
             safety_l: SafetyStage::new(),
             safety_r: SafetyStage::new(),
             sampler: SamplerCore::new(),
+            master_fx: Box::new(MasterPerformFx::new()),
             node_inputs: [[[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
             node_outputs: [[[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
             scratch_new: [[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS],
@@ -584,6 +681,12 @@ impl RealtimeCore {
                 AudioCommand::SetSamplerGain(g) => {
                     self.sampler.set_master_gain(g);
                 }
+                AudioCommand::SetDjFilter(v) => {
+                    self.master_fx.dj_filter = v.clamp(-1.0, 1.0);
+                }
+                AudioCommand::SetTapeStop(on) => {
+                    self.master_fx.tape_stop = on;
+                }
                 AudioCommand::SetNodeParam { node, index, value } => {
                     let idx = node.0 as usize;
                     if idx < MAX_NODES {
@@ -757,11 +860,12 @@ impl RealtimeCore {
         self.sampler
             .render_add(&mut mix_l[..n], &mut mix_r[..n], self.sample_rate);
 
-        // Protection finale Stéréo DC-Blocker + Soft Limiter (-1 dBFS)
+        // Master Perform FX (DJ Filter bipolaire + Vinyl Tape Stop) + Soft Limiter (-1 dBFS)
         let mut limiter_hit = false;
         for i in 0..n {
-            let (sl, hit_l) = self.safety_l.process(mix_l[i]);
-            let (sr, hit_r) = self.safety_r.process(mix_r[i]);
+            let (fl, fr) = self.master_fx.process(mix_l[i], mix_r[i], self.sample_rate);
+            let (sl, hit_l) = self.safety_l.process(fl);
+            let (sr, hit_r) = self.safety_r.process(fr);
             out_l[i] = sl;
             out_r[i] = sr;
             limiter_hit |= hit_l || hit_r;

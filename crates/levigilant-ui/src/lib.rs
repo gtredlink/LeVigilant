@@ -34,8 +34,8 @@ use levigilant_control::{
 };
 use levigilant_engine::{
     AudioCommand, HotReloadCoordinator, MAX_SAMPLE_SLOTS, NodeId, PatchCable, RealtimeCore,
-    ReloadEvent, StereoRecBlock, TelemetryBlock, WasmNode, WavRecorder, decode_wav_file,
-    drain_trash,
+    ReloadEvent, StereoRecBlock, TelemetryBlock, WasmNode, WavRecorder, build_builtin_sample_pack,
+    decode_wav_file, drain_trash,
 };
 use levigilant_kernel::{KernelState, SemanticAction};
 use rtrb::{Consumer, Producer};
@@ -145,11 +145,16 @@ pub struct LeVigilantApp {
     // Rack FX étendu : [Drive, Chorus, Crush, Pump] + Stutter live
     fx_rack: [f32; 4],
     stutter_held: f32,
-    // Moteur Live Percutant : Auto-Mutate (toutes les N mesures) + Auto Breakdown->Build->Drop
+    // Moteur Live Percutant : Auto-Mutate + Auto Breakdown->Drop + Scene Follow Actions + DJ Filter / Tape Stop
     auto_mutate_bars: u64, // 0=OFF, 4, 8, 16
+    scene_chain_bars: u64, // 0=OFF, 4, 8, 16 (Follow Actions Ableton-style)
     last_handled_bar: u64,
+    last_sample_step: u8,
     auto_drop_enabled: bool,
     breakdown_cycle: Option<(u64, SceneSnapshot)>,
+    dj_filter: f32,
+    tape_stop_held: bool,
+    sample_masks: [u16; MAX_SAMPLE_SLOTS],
     // MIDI USB / Virtual (FM-1 ready) + Clavier Live + Enregistrement mélodique quantifié
     midi_rx: mpsc::Receiver<MidiEvent>,
     midi_tx_clone: mpsc::Sender<MidiEvent>,
@@ -230,7 +235,7 @@ impl LeVigilantApp {
         let midi_ports = list_midi_inputs();
         logs.push_back(format!("MIDI : {midi_status}"));
 
-        Self {
+        let mut app = Self {
             cmd_tx: init.cmd_tx,
             trash_rx: init.trash_rx,
             telem_rx: init.telem_rx,
@@ -278,9 +283,14 @@ impl LeVigilantApp {
             fx_rack: [0.0; 4],
             stutter_held: 0.0,
             auto_mutate_bars: 0,
+            scene_chain_bars: 0,
             last_handled_bar: 0,
+            last_sample_step: 255,
             auto_drop_enabled: false,
             breakdown_cycle: None,
+            dj_filter: 0.0,
+            tape_stop_held: false,
+            sample_masks: [0; MAX_SAMPLE_SLOTS],
             midi_rx,
             midi_tx_clone: midi_tx,
             _midi_conn: midi_conn,
@@ -316,6 +326,40 @@ impl LeVigilantApp {
             logs,
             build_rx: None,
             building: false,
+        };
+        // Charge le pack de 4 samples studio par défaut et génère un morceau frais à chaque ouverture !
+        app.load_builtin_sample_pack();
+        app.generate_fresh_track();
+        app
+    }
+
+    fn load_builtin_sample_pack(&mut self) {
+        let pack = build_builtin_sample_pack(self.sample_rate);
+        for (slot, (name, buf)) in pack.into_iter().enumerate() {
+            self.sampler_names[slot] = name.to_string();
+            let _ = self.cmd_tx.push(AudioCommand::LoadSample {
+                slot,
+                buffer: Box::new(buf),
+            });
+        }
+        self.push_log("[SAMPLER] Loaded built-in 4-slot studio pack (S1..S4)");
+    }
+
+    fn generate_fresh_track(&mut self) {
+        let mut rng = MutateRng::from_clock(self.last_telem.bar_index + 777);
+        let pool: Vec<usize> = PRESETS
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !matches!(p.category, PresetCategory::MetalCore))
+            .map(|(i, _)| i)
+            .collect();
+        if !pool.is_empty() {
+            let pick = pool[(rng.next_u64() as usize) % pool.len()];
+            self.apply_preset(pick);
+            if rng.next_f32() < 0.65 {
+                self.roll_new_seed();
+            }
+            self.anchor = Some(self.capture_snapshot());
         }
     }
 
@@ -635,8 +679,51 @@ impl LeVigilantApp {
             }
         }
 
+        // 0. Séquenceur de Samples WAV (S1..S4) synchronisé sur chaque nouveau pas !
+        let cur_step = self.last_telem.step_16;
+        if cur_step != self.last_sample_step {
+            self.last_sample_step = cur_step;
+            let bit = 1u16 << (cur_step & 15);
+            for s in 0..MAX_SAMPLE_SLOTS {
+                if (self.sample_masks[s] & bit) != 0 {
+                    let _ = self.cmd_tx.push(AudioCommand::TriggerSample {
+                        slot: s,
+                        gain: 0.90,
+                    });
+                }
+            }
+        }
+
         if cur_bar > self.last_handled_bar {
             self.last_handled_bar = cur_bar;
+
+            // Follow Actions Ableton-style sur les Scènes A-H
+            if self.scene_chain_bars > 0
+                && cur_bar.is_multiple_of(self.scene_chain_bars)
+                && self.breakdown_cycle.is_none()
+            {
+                let saved: Vec<usize> = self
+                    .scenes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| s.as_ref().map(|_| i))
+                    .collect();
+                if saved.len() >= 2 {
+                    let pos = saved
+                        .iter()
+                        .position(|&i| i == self.active_scene)
+                        .unwrap_or(0);
+                    let next_idx = saved[(pos + 1) % saved.len()];
+                    if let Some(snap) = self.scenes[next_idx].clone() {
+                        self.active_scene = next_idx;
+                        self.restore_snapshot(&snap);
+                        self.push_log(format!(
+                            "[FOLLOW] Auto-switched to Scene {}",
+                            (b'A' + next_idx as u8) as char
+                        ));
+                    }
+                }
+            }
 
             if self.auto_mutate_bars > 0
                 && cur_bar.is_multiple_of(self.auto_mutate_bars)
@@ -1743,6 +1830,20 @@ impl eframe::App for LeVigilantApp {
                         .clicked()
                     {
                         self.roll_new_seed();
+                    }
+                    if ui
+                        .button(
+                            RichText::new("✨ GEN TRACK")
+                                .monospace()
+                                .strong()
+                                .color(NEON_CYAN),
+                        )
+                        .on_hover_text(
+                            "Générer un nouveau morceau complet frais (preset + riff + anchor)",
+                        )
+                        .clicked()
+                    {
+                        self.generate_fresh_track();
                     }
                 });
             });
@@ -3242,7 +3343,7 @@ impl eframe::App for LeVigilantApp {
                                                             .color(AMBER_GOLD),
                                                     )
                                                     .on_hover_text(format!(
-                                                        "{} — Glisse un fichier .wav dans la fenêtre pour charger",
+                                                        "{} — Clic = audition · Glisse un .wav sur la fenêtre pour remplacer",
                                                         self.sampler_names[s]
                                                     ))
                                                     .clicked()
@@ -3250,14 +3351,63 @@ impl eframe::App for LeVigilantApp {
                                                     trig_sample = Some(s);
                                                 }
                                             }
+                                            if ui
+                                                .small_button(
+                                                    RichText::new("PACK")
+                                                        .monospace()
+                                                        .size(9.5)
+                                                        .color(NEON_CYAN),
+                                                )
+                                                .on_hover_text("Recharger le pack 4 samples intégrés")
+                                                .clicked()
+                                            {
+                                                self.load_builtin_sample_pack();
+                                            }
                                         });
-                                        ui.label(
-                                            RichText::new(
-                                                "Glisse-dépose n'importe quel fichier .wav sur la fenêtre pour charger S1..S4",
-                                            )
-                                            .size(9.5)
-                                            .color(TEXT_MUTED),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("SEQ S1-S4")
+                                                    .monospace()
+                                                    .size(9.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            for s in 0..MAX_SAMPLE_SLOTS {
+                                                let active = self.sample_masks[s] != 0;
+                                                let lbl = format!(
+                                                    "S{}:{}",
+                                                    s + 1,
+                                                    if active { "ON" } else { "--" }
+                                                );
+                                                if ui
+                                                    .selectable_label(
+                                                        active,
+                                                        RichText::new(lbl)
+                                                            .monospace()
+                                                            .size(9.0)
+                                                            .color(if active {
+                                                                NEON_MINT
+                                                            } else {
+                                                                TEXT_MUTED
+                                                            }),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Activer/désactiver ce sample en boucle sur la mesure",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.sample_masks[s] = if active {
+                                                        0
+                                                    } else {
+                                                        match s {
+                                                            0 => 1 << 0,
+                                                            1 => (1 << 4) | (1 << 12),
+                                                            2 => (1 << 2) | (1 << 10),
+                                                            _ => 1 << 0,
+                                                        }
+                                                    };
+                                                }
+                                            }
+                                        });
                                     });
                                     if let Some(s) = trig_sample {
                                         let _ = self.cmd_tx.push(AudioCommand::TriggerSample {
@@ -3416,6 +3566,33 @@ impl eframe::App for LeVigilantApp {
                                     "[SCENE] Saved slot {}",
                                     (b'A' + self.active_scene as u8) as char
                                 ));
+                            }
+                            let chain_lbl = if self.scene_chain_bars == 0 {
+                                "CHAIN: OFF".to_string()
+                            } else {
+                                format!("CHAIN: {}B", self.scene_chain_bars)
+                            };
+                            if ui
+                                .selectable_label(
+                                    self.scene_chain_bars > 0,
+                                    RichText::new(chain_lbl)
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(if self.scene_chain_bars > 0 {
+                                            AMBER_GOLD
+                                        } else {
+                                            TEXT_MUTED
+                                        }),
+                                )
+                                .on_hover_text("Follow Actions : enchaîne automatiquement les scènes sauvegardées")
+                                .clicked()
+                            {
+                                self.scene_chain_bars = match self.scene_chain_bars {
+                                    0 => 4,
+                                    4 => 8,
+                                    8 => 16,
+                                    _ => 0,
+                                };
                             }
                         });
                     });
@@ -3687,6 +3864,65 @@ impl eframe::App for LeVigilantApp {
                     if fx_dirty {
                         self.sync_fx_rack();
                     }
+
+                    ui.add_space(5.0);
+                    // DJ FILTER bipolaire (HPF <-> LPF) + VINYL TAPE STOP (façon RMX-1000)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("DJ FLT")
+                                .monospace()
+                                .strong()
+                                .size(9.5)
+                                .color(if self.dj_filter.abs() > 0.02 {
+                                    AMBER_GOLD
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                        );
+                        if ui
+                            .add_sized(
+                                Vec2::new((right_w - 195.0).max(80.0), 15.0),
+                                egui::Slider::new(&mut self.dj_filter, -1.0..=1.0)
+                                    .show_value(false),
+                            )
+                            .on_hover_text("Gauche = High-Pass Sweep · Centre = Clean · Droite = Low-Pass Sweep")
+                            .changed()
+                        {
+                            let _ = self
+                                .cmd_tx
+                                .push(AudioCommand::SetDjFilter(self.dj_filter));
+                        }
+                        if self.dj_filter.abs() > 0.02
+                            && ui.small_button("0").on_hover_text("Reset DJ Filter").clicked()
+                        {
+                            self.dj_filter = 0.0;
+                            let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(0.0));
+                        }
+                        let ts_btn = ui.add(
+                            egui::Button::new(
+                                RichText::new("⏸ TAPE STOP")
+                                    .monospace()
+                                    .strong()
+                                    .size(9.5)
+                                    .color(if self.tape_stop_held {
+                                        Color32::BLACK
+                                    } else {
+                                        ALERT_RED
+                                    }),
+                            )
+                            .fill(if self.tape_stop_held {
+                                ALERT_RED
+                            } else {
+                                Color32::from_rgb(28, 16, 20)
+                            })
+                            .small(),
+                        );
+                        let want_ts = ts_btn.is_pointer_button_down_on();
+                        if want_ts != self.tape_stop_held {
+                            self.tape_stop_held = want_ts;
+                            let _ = self.cmd_tx.push(AudioCommand::SetTapeStop(want_ts));
+                        }
+                    });
 
                     ui.add_space(10.0);
                     // MOTEUR LIVE PERCUTANT : AUTO-MUTATE + AUTO BREAKDOWN -> DROP
@@ -4069,11 +4305,20 @@ impl eframe::App for LeVigilantApp {
 
 /// Lance la fenêtre cockpit `eframe` sur backend GPU `wgpu`.
 pub fn run_cockpit(init: CockpitInit) -> eframe::Result<()> {
+    let icon_rgba = include_bytes!("../../../assets/icon_64.rgba").to_vec();
+    let icon = egui::IconData {
+        rgba: icon_rgba,
+        width: 64,
+        height: 64,
+    };
+
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title("LeVigilant")
-            .with_inner_size([1040.0, 650.0]),
+            .with_inner_size([1200.0, 740.0])
+            .with_min_inner_size([1080.0, 660.0])
+            .with_icon(Arc::new(icon)),
         ..Default::default()
     };
 

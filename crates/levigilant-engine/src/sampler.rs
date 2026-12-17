@@ -209,6 +209,122 @@ impl SamplerCore {
     }
 }
 
+/// Generates a ready-to-play 4-slot stereo sample pack (Sub Impact, Club Clap, Chord Stab, Riser Crash).
+pub fn build_builtin_sample_pack(
+    sample_rate: u32,
+) -> [(&'static str, SampleBuffer); MAX_SAMPLE_SLOTS] {
+    let sr = sample_rate.max(8_000) as f32;
+    let tau = core::f32::consts::TAU;
+
+    // S1: 808 Sub Drop Impact (0.45 s)
+    let n1 = (sr * 0.45) as usize;
+    let mut l1 = Vec::with_capacity(n1);
+    let mut ph = 0.0f32;
+    for i in 0..n1 {
+        let t = i as f32 / n1 as f32;
+        let hz = 42.0 + 130.0 * (1.0 - t).powi(5);
+        ph += hz / sr;
+        let env = (1.0 - t).powf(1.4);
+        l1.push((ph * tau).sin() * env * 0.92);
+    }
+
+    // S2: Layered Stereo Club Clap (0.22 s)
+    let n2 = (sr * 0.22) as usize;
+    let mut l2 = Vec::with_capacity(n2);
+    let mut r2 = Vec::with_capacity(n2);
+    let mut rng = 0x1234_5678u32;
+    for i in 0..n2 {
+        let t = i as f32 / n2 as f32;
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        let wn = ((rng >> 9) as f32 / 8_388_608.0) - 1.0;
+        let burst = if t < 0.04 || (t > 0.05 && t < 0.085) || (t > 0.095 && t < 0.13) {
+            1.0
+        } else {
+            (1.0 - t).powi(3)
+        };
+        l2.push(wn * burst * 0.85);
+        r2.push(-wn * burst * 0.80);
+    }
+
+    // S3: Minor 9th Club Stab (0.35 s)
+    let n3 = (sr * 0.35) as usize;
+    let mut l3 = Vec::with_capacity(n3);
+    let mut r3 = Vec::with_capacity(n3);
+    let freqs = [261.63f32, 311.13, 392.0, 587.33];
+    for i in 0..n3 {
+        let t = i as f32 / n3 as f32;
+        let env = (1.0 - t).powi(2);
+        let mut sl = 0.0f32;
+        let mut sr_v = 0.0f32;
+        for (k, &f) in freqs.iter().enumerate() {
+            let s = (i as f32 * f * tau / sr).sin() * 0.65
+                + ((i as f32 * f * 1.003 / sr) % 1.0 * 2.0 - 1.0) * 0.35;
+            if k % 2 == 0 {
+                sl += s;
+            } else {
+                sr_v += s;
+            }
+        }
+        l3.push((sl * 0.42 + sr_v * 0.25) * env);
+        r3.push((sr_v * 0.42 + sl * 0.25) * env);
+    }
+
+    // S4: Bright Airy Crash / Sweep (0.70 s)
+    let n4 = (sr * 0.70) as usize;
+    let mut l4 = Vec::with_capacity(n4);
+    let mut r4 = Vec::with_capacity(n4);
+    let mut prev = 0.0f32;
+    for i in 0..n4 {
+        let t = i as f32 / n4 as f32;
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        let wn = ((rng >> 9) as f32 / 8_388_608.0) - 1.0;
+        let hp = wn - prev * 0.85;
+        prev = wn;
+        let env = (1.0 - t).powi(2);
+        l4.push(hp * env * 0.55);
+        r4.push(-hp * env * 0.55);
+    }
+
+    [
+        (
+            "808 Sub Drop",
+            SampleBuffer {
+                right: l1.clone(),
+                left: l1,
+                sample_rate,
+            },
+        ),
+        (
+            "Club Clap",
+            SampleBuffer {
+                left: l2,
+                right: r2,
+                sample_rate,
+            },
+        ),
+        (
+            "Cm9 Stab",
+            SampleBuffer {
+                left: l3,
+                right: r3,
+                sample_rate,
+            },
+        ),
+        (
+            "Air Crash",
+            SampleBuffer {
+                left: l4,
+                right: r4,
+                sample_rate,
+            },
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
