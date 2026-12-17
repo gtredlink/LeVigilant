@@ -7,12 +7,13 @@
 //! - 16-step Kick / Snare / Hat bitmasks (editable live in the Drum Sequencer tab)
 //! - BPM, Mix levels, Macros & FX space.
 
-pub const LEAD_ENGINES: [&str; 5] = [
+pub const LEAD_ENGINES: [&str; 6] = [
     "ACID 303",
     "REESE BASS",
     "ROCK GUITAR",
     "DYSTOPIC BRASS",
     "FM PLUCK",
+    "BASS HOUSE WUB",
 ];
 
 pub const DRUM_KITS: [&str; 4] = ["909 TECHNO", "DNB BREAK", "ROCK KIT", "DUB PERC"];
@@ -29,6 +30,7 @@ pub const STYLE_NAMES: [&str; 7] = [
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum PresetCategory {
+    BassHouse,
     DrumAndBass,
     MetalCore,
     RockPostPunk,
@@ -40,7 +42,8 @@ pub enum PresetCategory {
 }
 
 impl PresetCategory {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
+        Self::BassHouse,
         Self::DrumAndBass,
         Self::MetalCore,
         Self::RockPostPunk,
@@ -53,6 +56,7 @@ impl PresetCategory {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::BassHouse => "BASS HOUSE",
             Self::DrumAndBass => "DRUM & BASS",
             Self::MetalCore => "METAL / CORE",
             Self::RockPostPunk => "ROCK / POST-PUNK",
@@ -104,6 +108,67 @@ const fn steps(s: &[u8]) -> u16 {
 }
 
 pub const PRESETS: &[MusicalPreset] = &[
+    // ==================== BASS HOUSE / NIGHT BASS ====================
+    MusicalPreset {
+        category: PresetCategory::BassHouse,
+        name: "Night Bass Wub",
+        subtitle: "Massive sub + rubbery FM triplet wub, dry 4/4 club kick & crisp clap",
+        bpm: 126.0,
+        auto_arrange: false,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 1,  // C Phrygian dark club bass
+        lead_engine: 5, // BASS HOUSE WUB
+        drum_kit: 0,    // 909 punchy club kit
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[2, 6, 10, 14, 15]),
+        mix: [1.04, 0.24, 1.06],
+        macros: [0.88, 0.72, 0.56, 0.48], // morph=0.48 -> triplet bounce!
+        lead_params: [0.74, 0.62, 0.66, 0.96],
+        chord_params: [0.30, 0.48, 0.44, 0.85],
+        fx_params: [0.92, 0.24, 0.14, 0.20],
+    },
+    MusicalPreset {
+        category: PresetCategory::BassHouse,
+        name: "Dirty G-House",
+        subtitle: "Filthy overdriven FM growl, minimal offbeat groove & heavy low-end",
+        bpm: 125.0,
+        auto_arrange: false,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 5,  // Dm groovy club
+        lead_engine: 5, // BASS HOUSE WUB
+        drum_kit: 0,
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[2, 5, 6, 10, 14]),
+        mix: [1.06, 0.20, 1.02],
+        macros: [0.90, 0.68, 0.70, 0.24], // half-time heavy womp
+        lead_params: [0.90, 0.54, 0.72, 0.98],
+        chord_params: [0.24, 0.45, 0.36, 0.88],
+        fx_params: [0.88, 0.34, 0.16, 0.18],
+    },
+    MusicalPreset {
+        category: PresetCategory::BassHouse,
+        name: "UK Bassline Bounce",
+        subtitle: "Fast 1/8 wobbling FM bassline, high-energy club drums & tight room",
+        bpm: 128.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 0,  // Cm
+        lead_engine: 5, // BASS HOUSE WUB
+        drum_kit: 1,    // Crisp snappy break kit
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[2, 3, 6, 10, 11, 14, 15]),
+        mix: [1.02, 0.30, 1.06],
+        macros: [0.94, 0.80, 0.64, 0.78], // morph=0.78 -> fast 1/8 wub!
+        lead_params: [0.82, 0.72, 0.58, 0.96],
+        chord_params: [0.36, 0.54, 0.52, 0.82],
+        fx_params: [0.94, 0.28, 0.18, 0.22],
+    },
     // ==================== DRUM & BASS ====================
     MusicalPreset {
         category: PresetCategory::DrumAndBass,
