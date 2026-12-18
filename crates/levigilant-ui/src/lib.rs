@@ -910,7 +910,7 @@ impl LeVigilantApp {
                     });
                 }
             }
-            // Transition douce du bouton NEW RIFF : légère respiration du filtre Lead sur les 2 derniers pas avant le temps 1
+            // Transition douce du bouton NEW RIFF : fondu rapide sur le dernier pas avant le temps 1
             if let Some((_, _, saved_flt)) = self.pending_riff
                 && cur_step >= step_count.saturating_sub(2)
             {
@@ -920,8 +920,14 @@ impl LeVigilantApp {
                     param: 1,
                     value: dip,
                 });
+                if cur_step == step_count.saturating_sub(1) {
+                    let _ = self.cmd_tx.push(AudioCommand::FadeTo {
+                        target: 0.25,
+                        ms: 110.0,
+                    });
+                }
             }
-            // Transition douce du bouton GEN TRACK : fade filtre Master + queue Reverb sur les 3 derniers pas avant le temps 1
+            // Transition douce du bouton GEN TRACK : fondu maître S-curve vers 0 + queue Reverb sur les derniers pas
             if let Some((saved_cut, saved_rev)) = self.pending_gen_track
                 && cur_step >= step_count.saturating_sub(3)
             {
@@ -941,25 +947,39 @@ impl LeVigilantApp {
                     param: 3,
                     value: (saved_rev + 0.22).min(0.84),
                 });
+                if rem == 2 {
+                    let _ = self.cmd_tx.push(AudioCommand::FadeTo {
+                        target: 0.0,
+                        ms: 220.0,
+                    });
+                }
             }
         }
 
         if cur_bar > self.last_handled_bar {
             self.last_handled_bar = cur_bar;
 
-            // Déclenchement propre du GEN TRACK exactement sur le temps 1 de la mesure !
+            // Déclenchement propre du GEN TRACK exactement sur le temps 1, puis fondu d'entrée 200 ms !
             if self.pending_gen_track.take().is_some() {
                 self.pending_riff = None;
                 self.generate_fresh_track();
+                let _ = self.cmd_tx.push(AudioCommand::FadeTo {
+                    target: 1.0,
+                    ms: 200.0,
+                });
             }
 
-            // Déclenchement propre du NEW RIFF exactement sur le temps 1 de la mesure !
+            // Déclenchement propre du NEW RIFF exactement sur le temps 1, puis remontée douce 140 ms !
             if let Some((notes, arch_name, saved_flt)) = self.pending_riff.take() {
                 self.commit_riff_notes(notes, arch_name);
                 self.dispatch_command(ControlCommand::SetNodeParam {
                     node: NodeId(1),
                     param: 1,
                     value: saved_flt,
+                });
+                let _ = self.cmd_tx.push(AudioCommand::FadeTo {
+                    target: 1.0,
+                    ms: 140.0,
                 });
             }
 
@@ -1140,6 +1160,12 @@ impl LeVigilantApp {
         let Some(p) = PRESETS.get(idx) else {
             return;
         };
+        if self.kernel.playing {
+            let _ = self.cmd_tx.push(AudioCommand::TransitionDip {
+                out_ms: 45.0,
+                in_ms: 140.0,
+            });
+        }
         self.selected_category = p.category;
         self.active_preset_idx = Some(idx);
         self.kick_mask = p.kick_mask;
@@ -1883,12 +1909,18 @@ impl LeVigilantApp {
         if !self.kernel.playing || self.pending_gen_track.take().is_some() {
             self.pending_riff = None;
             self.generate_fresh_track();
+            if self.kernel.playing {
+                let _ = self.cmd_tx.push(AudioCommand::TransitionDip {
+                    out_ms: 45.0,
+                    in_ms: 150.0,
+                });
+            }
             return;
         }
         let saved_cut = self.bank.pages[4].slots[0].value;
         let saved_rev = self.bank.pages[4].slots[3].value;
         self.pending_gen_track = Some((saved_cut, saved_rev));
-        self.push_log("[GEN TRACK] Armed smooth transition -> drops on beat 1");
+        self.push_log("[GEN TRACK] Armed smooth fade -> drops on beat 1");
     }
 
     fn queue_new_riff(&mut self) {
@@ -1898,6 +1930,10 @@ impl LeVigilantApp {
             return;
         }
         if let Some((notes, arch_name, saved_flt)) = self.pending_riff.take() {
+            let _ = self.cmd_tx.push(AudioCommand::TransitionDip {
+                out_ms: 35.0,
+                in_ms: 110.0,
+            });
             self.commit_riff_notes(notes, arch_name);
             self.dispatch_command(ControlCommand::SetNodeParam {
                 node: NodeId(1),

@@ -65,6 +65,16 @@ pub enum AudioCommand {
     SetDjFilter(f32),
     /// Active/désactive l'effet Vinyl Brake / Tape Stop sur le master.
     SetTapeStop(bool),
+    /// Fondu maître RT-safe vers `target` (0.0..=1.0) en `ms` millisecondes (courbe S-curve anti-clic).
+    FadeTo {
+        target: f32,
+        ms: f32,
+    },
+    /// Transition rapide en fondu (dip vers 0 en `out_ms` puis remontée vers 1.0 en `in_ms`).
+    TransitionDip {
+        out_ms: f32,
+        in_ms: f32,
+    },
 }
 
 /// Bloc de télémétrie poussé du thread audio vers l'UI / contrôleurs (lock-free).
@@ -219,6 +229,11 @@ struct MasterPerformFx {
     tape_buf_r: [f32; TAPE_BUF_LEN],
     tape_wpos: usize,
     tape_rpos: f64,
+    // Enveloppe de transition maître (fondu rapide S-curve sans clic pour GEN TRACK / RIFF / Presets)
+    trans_gain: f32,
+    trans_target: f32,
+    trans_step: f32,
+    trans_rise_ms: f32,
 }
 
 impl MasterPerformFx {
@@ -236,7 +251,25 @@ impl MasterPerformFx {
             tape_buf_r: [0.0; TAPE_BUF_LEN],
             tape_wpos: 0,
             tape_rpos: 0.0,
+            trans_gain: 1.0,
+            trans_target: 1.0,
+            trans_step: 0.0,
+            trans_rise_ms: 0.0,
         }
+    }
+
+    fn set_fade(&mut self, target: f32, ms: f32, sample_rate: f32) {
+        self.trans_target = target.clamp(0.0, 1.0);
+        self.trans_rise_ms = 0.0;
+        let samples = (ms.max(4.0) * 0.001 * sample_rate).max(1.0);
+        self.trans_step = 1.0 / samples;
+    }
+
+    fn trigger_dip(&mut self, out_ms: f32, in_ms: f32, sample_rate: f32) {
+        self.trans_target = 0.0;
+        self.trans_rise_ms = in_ms.max(8.0);
+        let samples = (out_ms.max(4.0) * 0.001 * sample_rate).max(1.0);
+        self.trans_step = 1.0 / samples;
     }
 
     #[inline(always)]
@@ -288,6 +321,25 @@ impl MasterPerformFx {
             self.tape_speed = 1.0;
         }
         self.tape_wpos = (self.tape_wpos + 1) & TAPE_BUF_MASK;
+
+        // 3. Enveloppe de transition rapide (S-curve smoothstep 3g² - 2g³ : zéro clic, zéro violence)
+        if (self.trans_gain - self.trans_target).abs() > 1e-5 {
+            if self.trans_gain < self.trans_target {
+                self.trans_gain = (self.trans_gain + self.trans_step).min(self.trans_target);
+            } else {
+                self.trans_gain = (self.trans_gain - self.trans_step).max(self.trans_target);
+                if self.trans_gain <= 0.001 && self.trans_rise_ms > 0.0 {
+                    let rise_ms = self.trans_rise_ms;
+                    self.set_fade(1.0, rise_ms, sample_rate);
+                }
+            }
+        }
+        if self.trans_gain < 0.9999 {
+            let g = self.trans_gain.clamp(0.0, 1.0);
+            let s = g * g * (3.0 - 2.0 * g);
+            l *= s;
+            r *= s;
+        }
 
         (l, r)
     }
@@ -686,6 +738,12 @@ impl RealtimeCore {
                 }
                 AudioCommand::SetTapeStop(on) => {
                     self.master_fx.tape_stop = on;
+                }
+                AudioCommand::FadeTo { target, ms } => {
+                    self.master_fx.set_fade(target, ms, self.sample_rate);
+                }
+                AudioCommand::TransitionDip { out_ms, in_ms } => {
+                    self.master_fx.trigger_dip(out_ms, in_ms, self.sample_rate);
                 }
                 AudioCommand::SetNodeParam { node, index, value } => {
                     let idx = node.0 as usize;
