@@ -158,10 +158,12 @@ pub struct LeVigilantApp {
     dj_filter: f32,
     tape_stop_held: bool,
     sample_masks: [u16; MAX_SAMPLE_SLOTS],
-    // Mode Euclidien par piste : [0=KICK, 1=SNARE, 2=HATS, 3=LEAD, 4=SAMPLER S1]
+    // Mode Euclidien par piste : [0=KICK, 1=SNARE, 2=HATS, 3=LEAD, 4..7=SMPL1..4]
     euclid_open: bool,
-    euclid_hits: [u8; 5],
-    euclid_rot: [u8; 5],
+    euclid_hits: [u8; 8],
+    euclid_rot: [u8; 8],
+    // Transition douce quantifiée au temps 1 pour le bouton NEW RIFF : (notes[16], nom, filtre Lead sauvegardé)
+    pending_riff: Option<([u8; 16], &'static str, f32)>,
     // MIDI USB / Virtual (FM-1 ready) + Clavier Live + Enregistrement mélodique quantifié
     midi_rx: mpsc::Receiver<MidiEvent>,
     midi_tx_clone: mpsc::Sender<MidiEvent>,
@@ -301,8 +303,9 @@ impl LeVigilantApp {
             tape_stop_held: false,
             sample_masks: [0; MAX_SAMPLE_SLOTS],
             euclid_open: false,
-            euclid_hits: [4, 2, 8, 7, 3],
-            euclid_rot: [0, 4, 2, 0, 0],
+            euclid_hits: [4, 2, 8, 7, 3, 2, 5, 3],
+            euclid_rot: [0, 4, 2, 0, 0, 3, 1, 6],
+            pending_riff: None,
             midi_rx,
             midi_tx_clone: midi_tx,
             _midi_conn: midi_conn,
@@ -384,11 +387,78 @@ impl LeVigilantApp {
                     }
                 }
             }
-            4 => {
-                self.sample_masks[0] = mask;
+            4..=7 => {
+                let slot = track_idx - 4;
+                if slot < MAX_SAMPLE_SLOTS {
+                    self.sample_masks[slot] = mask;
+                }
             }
             _ => {}
         }
+    }
+
+    fn euclid_track_targeted(&self, track_idx: usize) -> bool {
+        if self.target_tracks.iter().all(|&t| t) {
+            return true;
+        }
+        match track_idx {
+            0..=2 => self.target_tracks[3], // DRUM
+            3 => self.target_tracks[1],     // LEAD
+            4..=7 => self.target_tracks[0], // SEQ (Sampler)
+            _ => false,
+        }
+    }
+
+    fn apply_euclid_all(&mut self) {
+        self.push_undo();
+        for t in 0..8 {
+            if self.euclid_track_targeted(t) {
+                self.apply_euclid_track(t);
+            }
+        }
+    }
+
+    fn rotate_euclid_all(&mut self) {
+        self.push_undo();
+        let len = if self.meter_7_8 { 14u8 } else { 16u8 };
+        for t in 0..8 {
+            if self.euclid_track_targeted(t) {
+                self.euclid_rot[t] = (self.euclid_rot[t] + 1) % len;
+                self.apply_euclid_track(t);
+            }
+        }
+    }
+
+    fn randomize_euclid_poly(&mut self) {
+        self.push_undo();
+        let len = if self.meter_7_8 { 14u8 } else { 16u8 };
+        let mut rng = MutateRng::from_clock(self.last_telem.bar_index + 173);
+        // Plages musicales cohérentes par piste (évite la bouillie rythmique tout en créant de vrais polyrythmes)
+        let ranges: [(u8, u8, u8); 8] = [
+            (3, 5, 0),  // KICK : ancrage 3..5 coups, rot 0 ou 2
+            (2, 4, 4),  // SNARE : contretemps 2..4 coups, décalé
+            (6, 12, 2), // HATS : subdivision riche 6..12 coups
+            (5, 9, 0),  // LEAD : phrase euclidienne 5..9 notes
+            (2, 4, 1),  // SMPL1 : accent parcimonieux
+            (2, 3, 5),  // SMPL2 : contre-accent
+            (3, 5, 3),  // SMPL3 : texture polyrythmique
+            (1, 3, 7),  // SMPL4 : ponctuation rare
+        ];
+        for (t, &(min_h, max_h, base_rot)) in ranges.iter().enumerate() {
+            if self.euclid_track_targeted(t) {
+                let span = (max_h - min_h + 1) as u64;
+                let hits = (min_h + (rng.next_u64() % span) as u8).min(len);
+                let rot_jit = if t == 0 {
+                    0
+                } else {
+                    (rng.next_u64() % 4) as u8
+                };
+                self.euclid_hits[t] = hits;
+                self.euclid_rot[t] = (base_rot + rot_jit) % len;
+                self.apply_euclid_track(t);
+            }
+        }
+        self.push_log("[EUCLID] Generated coherent polyrhythm across targeted tracks");
     }
 
     fn load_builtin_sample_pack(&mut self) {
@@ -809,6 +879,7 @@ impl LeVigilantApp {
 
         // 0. Séquenceur de Samples WAV (S1..S4) synchronisé sur chaque nouveau pas !
         let cur_step = self.last_telem.step_16;
+        let step_count = if self.meter_7_8 { 14u8 } else { 16u8 };
         if cur_step != self.last_sample_step {
             self.last_sample_step = cur_step;
             let bit = 1u16 << (cur_step & 15);
@@ -820,10 +891,31 @@ impl LeVigilantApp {
                     });
                 }
             }
+            // Transition douce du bouton NEW RIFF : légère respiration du filtre Lead sur les 2 derniers pas avant le temps 1
+            if let Some((_, _, saved_flt)) = self.pending_riff
+                && cur_step >= step_count.saturating_sub(2)
+            {
+                let dip = (saved_flt * 0.80).clamp(0.18, 0.92);
+                self.dispatch_command(ControlCommand::SetNodeParam {
+                    node: NodeId(1),
+                    param: 1,
+                    value: dip,
+                });
+            }
         }
 
         if cur_bar > self.last_handled_bar {
             self.last_handled_bar = cur_bar;
+
+            // Déclenchement propre du NEW RIFF exactement sur le temps 1 de la mesure !
+            if let Some((notes, arch_name, saved_flt)) = self.pending_riff.take() {
+                self.commit_riff_notes(notes, arch_name);
+                self.dispatch_command(ControlCommand::SetNodeParam {
+                    node: NodeId(1),
+                    param: 1,
+                    value: saved_flt,
+                });
+            }
 
             // Follow Actions Ableton-style sur les Scènes A-H
             if self.scene_chain_bars > 0
@@ -1531,8 +1623,7 @@ impl LeVigilantApp {
         }
     }
 
-    fn roll_new_seed(&mut self) {
-        self.push_undo();
+    fn build_new_riff(&mut self) -> ([u8; 16], &'static str) {
         let scale = self.scale_notes_12();
         let mut rng = MutateRng::from_clock(self.last_telem.bar_index + 42);
         let step_count = if self.meter_7_8 { 14 } else { 16 };
@@ -1544,7 +1635,6 @@ impl LeVigilantApp {
         }
         self.last_riff_archetype = archetype;
 
-        self.clear_user_melody();
         // Transposition octaviale aléatoire subtile (+0 ou +12 sur les styles mélodiques)
         let oct_shift: u8 = if self.style_mode != 0 && rng.next_f32() < 0.30 {
             12
@@ -1565,7 +1655,8 @@ impl LeVigilantApp {
             "Acid Offbeat Line",
         ];
 
-        for s in 0..step_count {
+        let mut notes = [0u8; 16];
+        for (s, slot) in notes.iter_mut().enumerate().take(step_count) {
             let deg_opt: Option<usize> = match archetype {
                 // 0: Question / Réponse (motif 0..7, réponse qui résout 8..15)
                 0 => {
@@ -1657,7 +1748,17 @@ impl LeVigilantApp {
             };
 
             if let Some(deg) = deg_opt {
-                let midi = (scale[deg] + oct_shift).clamp(24, 96);
+                *slot = (scale[deg] + oct_shift).clamp(24, 96);
+            }
+        }
+        (notes, ARCH_NAMES[archetype])
+    }
+
+    fn commit_riff_notes(&mut self, notes: [u8; 16], arch_name: &str) {
+        let step_count = if self.meter_7_8 { 14 } else { 16 };
+        self.clear_user_melody();
+        for (s, &midi) in notes.iter().enumerate().take(step_count) {
+            if midi > 0 {
                 self.user_melody_ui[s] = midi;
                 let packed = (s * 128 + midi as usize) as f32 / 2048.0;
                 self.dispatch_command(ControlCommand::SetNodeParam {
@@ -1667,10 +1768,36 @@ impl LeVigilantApp {
                 });
             }
         }
-        self.push_log(format!(
-            "[NEW RIFF] {} ({step_count} steps)",
-            ARCH_NAMES[archetype]
-        ));
+        self.push_log(format!("[NEW RIFF] {arch_name} ({step_count} steps)"));
+    }
+
+    fn roll_new_seed(&mut self) {
+        self.push_undo();
+        self.pending_riff = None;
+        let (notes, arch_name) = self.build_new_riff();
+        self.commit_riff_notes(notes, arch_name);
+    }
+
+    fn queue_new_riff(&mut self) {
+        // Si un riff est déjà armé ou si le moteur est à l'arrêt : déclenche immédiatement !
+        if !self.kernel.playing {
+            self.roll_new_seed();
+            return;
+        }
+        if let Some((notes, arch_name, saved_flt)) = self.pending_riff.take() {
+            self.commit_riff_notes(notes, arch_name);
+            self.dispatch_command(ControlCommand::SetNodeParam {
+                node: NodeId(1),
+                param: 1,
+                value: saved_flt,
+            });
+            return;
+        }
+        self.push_undo();
+        let (notes, arch_name) = self.build_new_riff();
+        let saved_flt = self.bank.pages[1].slots[1].value;
+        self.pending_riff = Some((notes, arch_name, saved_flt));
+        self.push_log(format!("[NEW RIFF] Armed '{arch_name}' -> drops on beat 1"));
     }
 
     fn trigger_cargo_rebuild(&mut self, target_node: Option<NodeId>) {
@@ -2054,16 +2181,20 @@ impl eframe::App for LeVigilantApp {
                         }
                     }
 
+                    let riff_armed = self.pending_riff.is_some();
                     if ui
                         .button(
-                            RichText::new("NEW RIFF")
+                            RichText::new(if riff_armed { "RIFF > B1" } else { "NEW RIFF" })
                                 .monospace()
                                 .strong()
-                                .color(NEON_MAGENTA),
+                                .color(if riff_armed { AMBER_GOLD } else { NEON_MAGENTA }),
+                        )
+                        .on_hover_text(
+                            "Transition douce : arme un nouveau riff qui rentre pile sur le temps 1 (2e clic = immédiat)",
                         )
                         .clicked()
                     {
-                        self.roll_new_seed();
+                        self.queue_new_riff();
                     }
                     if ui
                         .button(
@@ -2899,15 +3030,25 @@ impl eframe::App for LeVigilantApp {
                                     });
 
                                     let mut euclid_apply: Option<usize> = None;
+                                    let mut euclid_do_all = false;
+                                    let mut euclid_do_rot = false;
+                                    let mut euclid_do_rnd = false;
                                     if self.euclid_open {
                                         ui.add_space(6.0);
                                         let len_u8 = step_count as u8;
-                                        let e_tracks = [
+                                        let all_targeted = self.target_tracks.iter().all(|&t| t);
+                                        let e_left = [
                                             (0usize, "KICK ", NEON_MAGENTA),
                                             (1, "SNARE", AMBER_GOLD),
                                             (2, "HATS ", NEON_CYAN),
                                             (3, "LEAD ", NEON_MINT),
-                                            (4, "SMPL1", Color32::from_rgb(160, 140, 255)),
+                                        ];
+                                        let smpl_col = Color32::from_rgb(160, 140, 255);
+                                        let e_right = [
+                                            (4usize, "SMPL1", smpl_col),
+                                            (5, "SMPL2", smpl_col),
+                                            (6, "SMPL3", smpl_col),
+                                            (7, "SMPL4", smpl_col),
                                         ];
                                         egui::Frame::NONE
                                             .fill(Color32::from_rgb(12, 18, 26))
@@ -2915,62 +3056,154 @@ impl eframe::App for LeVigilantApp {
                                             .corner_radius(3.0)
                                             .inner_margin(egui::Margin::symmetric(8, 5))
                                             .show(ui, |ui| {
-                                                for (t_idx, name, col) in e_tracks {
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(name)
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(if all_targeted {
+                                                            "EUCLID // ALL 8 TRACKS"
+                                                        } else {
+                                                            "EUCLID // TARGETED TRACKS"
+                                                        })
+                                                        .monospace()
+                                                        .strong()
+                                                        .size(9.5)
+                                                        .color(AMBER_GOLD),
+                                                    );
+                                                    ui.add_space(8.0);
+                                                    if ui
+                                                        .small_button(
+                                                            RichText::new(if all_targeted {
+                                                                "SET ALL"
+                                                            } else {
+                                                                "SET TGT"
+                                                            })
+                                                            .monospace()
+                                                            .strong()
+                                                            .size(9.0)
+                                                            .color(NEON_MINT),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Applique l'euclidien sur toutes les pistes (ou les pistes cochées dans TARGET)",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        euclid_do_all = true;
+                                                    }
+                                                    if ui
+                                                        .small_button(
+                                                            RichText::new("ROT ALL")
                                                                 .monospace()
                                                                 .strong()
-                                                                .size(9.5)
-                                                                .color(col),
-                                                        );
-                                                        let h = self.euclid_hits[t_idx].min(len_u8);
-                                                        let r = self.euclid_rot[t_idx] % len_u8;
-                                                        ui.label(
-                                                            RichText::new(format!(
-                                                                "E({h:>2},{len_u8}) +{r:<2}"
-                                                            ))
-                                                            .monospace()
-                                                            .size(9.5)
-                                                            .color(Color32::WHITE),
-                                                        );
-                                                        if ui.small_button("H-").clicked() {
-                                                            self.euclid_hits[t_idx] =
-                                                                h.saturating_sub(1);
-                                                            euclid_apply = Some(t_idx);
-                                                        }
-                                                        if ui.small_button("H+").clicked() {
-                                                            self.euclid_hits[t_idx] =
-                                                                (h + 1).min(len_u8);
-                                                            euclid_apply = Some(t_idx);
-                                                        }
-                                                        if ui.small_button("R-").clicked() {
-                                                            self.euclid_rot[t_idx] =
-                                                                (r + len_u8 - 1) % len_u8;
-                                                            euclid_apply = Some(t_idx);
-                                                        }
-                                                        if ui.small_button("R+").clicked() {
-                                                            self.euclid_rot[t_idx] =
-                                                                (r + 1) % len_u8;
-                                                            euclid_apply = Some(t_idx);
-                                                        }
-                                                        if ui
-                                                            .small_button(
-                                                                RichText::new("SET")
+                                                                .size(9.0)
+                                                                .color(NEON_CYAN),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Décale la rotation (+1 pas) de tout le polyrythme en live",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        euclid_do_rot = true;
+                                                    }
+                                                    if ui
+                                                        .small_button(
+                                                            RichText::new("POLY RND")
+                                                                .monospace()
+                                                                .strong()
+                                                                .size(9.0)
+                                                                .color(NEON_MAGENTA),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Génère un polyrythme euclidien musical cohérent sur toutes les pistes ciblées",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        euclid_do_rnd = true;
+                                                    }
+                                                });
+                                                ui.add_space(4.0);
+                                                ui.columns(2, |cols| {
+                                                    for (col_idx, group) in
+                                                        [e_left, e_right].iter().enumerate()
+                                                    {
+                                                        for &(t_idx, name, col) in group {
+                                                            let targeted =
+                                                                self.euclid_track_targeted(t_idx);
+                                                            let row_col = if targeted {
+                                                                col
+                                                            } else {
+                                                                TEXT_MUTED
+                                                            };
+                                                            cols[col_idx].horizontal(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(name)
+                                                                        .monospace()
+                                                                        .strong()
+                                                                        .size(9.5)
+                                                                        .color(row_col),
+                                                                );
+                                                                let h = self.euclid_hits[t_idx]
+                                                                    .min(len_u8);
+                                                                let r =
+                                                                    self.euclid_rot[t_idx] % len_u8;
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "E({h:>2},{len_u8})+{r:<2}"
+                                                                    ))
                                                                     .monospace()
                                                                     .size(9.0)
-                                                                    .color(col),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            euclid_apply = Some(t_idx);
+                                                                    .color(if targeted {
+                                                                        Color32::WHITE
+                                                                    } else {
+                                                                        TEXT_MUTED
+                                                                    }),
+                                                                );
+                                                                if ui.small_button("H-").clicked() {
+                                                                    self.euclid_hits[t_idx] =
+                                                                        h.saturating_sub(1);
+                                                                    euclid_apply = Some(t_idx);
+                                                                }
+                                                                if ui.small_button("H+").clicked() {
+                                                                    self.euclid_hits[t_idx] =
+                                                                        (h + 1).min(len_u8);
+                                                                    euclid_apply = Some(t_idx);
+                                                                }
+                                                                if ui.small_button("R-").clicked() {
+                                                                    self.euclid_rot[t_idx] =
+                                                                        (r + len_u8 - 1) % len_u8;
+                                                                    euclid_apply = Some(t_idx);
+                                                                }
+                                                                if ui.small_button("R+").clicked() {
+                                                                    self.euclid_rot[t_idx] =
+                                                                        (r + 1) % len_u8;
+                                                                    euclid_apply = Some(t_idx);
+                                                                }
+                                                                if ui
+                                                                    .small_button(
+                                                                        RichText::new("SET")
+                                                                            .monospace()
+                                                                            .size(9.0)
+                                                                            .color(row_col),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    euclid_apply = Some(t_idx);
+                                                                }
+                                                            });
                                                         }
-                                                    });
-                                                }
+                                                    }
+                                                });
                                             });
                                     }
                                     if let Some(t_idx) = euclid_apply {
                                         self.apply_euclid_track(t_idx);
+                                    }
+                                    if euclid_do_all {
+                                        self.apply_euclid_all();
+                                    }
+                                    if euclid_do_rot {
+                                        self.rotate_euclid_all();
+                                    }
+                                    if euclid_do_rnd {
+                                        self.randomize_euclid_poly();
                                     }
 
                                     ui.add_space(8.0);
