@@ -18,7 +18,6 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-const KS_BUF_LEN: usize = 2048;
 const KS_STR_LEN: usize = 1024;
 const DT_DELAY_LEN: usize = 1024;
 const DT_DELAY_MASK: usize = DT_DELAY_LEN - 1;
@@ -52,9 +51,6 @@ struct VoiceState {
     cab_lp_r: f32,
     cab_lp2_r: f32,
     dt_pos: usize,
-    ks_buf: [f32; KS_BUF_LEN],
-    ks_pos: usize,
-    ks_prev: f32,
     rng: u32,
 
     p0_color: f32,
@@ -95,9 +91,6 @@ static mut STATE: VoiceState = VoiceState {
     cab_lp_r: 0.0,
     cab_lp2_r: 0.0,
     dt_pos: 0,
-    ks_buf: [0.0; KS_BUF_LEN],
-    ks_pos: 0,
-    ks_prev: 0.0,
     rng: 0x1357_9BDF,
     p0_color: 0.74,
     p1_filter: 0.62,
