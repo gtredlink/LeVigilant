@@ -165,6 +165,7 @@ pub struct LeVigilantApp {
     // Transition douce quantifiée au temps 1 pour NEW RIFF et GEN TRACK
     pending_riff: Option<([u8; 16], &'static str, f32)>,
     pending_gen_track: Option<(f32, f32)>, // (saved_master_cutoff, saved_master_reverb)
+    gen_same_category: bool,               // Si true, GEN TRACK reste dans la catégorie active
     // MIDI USB / Virtual (FM-1 ready) + Clavier Live + Enregistrement mélodique quantifié
     midi_rx: mpsc::Receiver<MidiEvent>,
     midi_tx_clone: mpsc::Sender<MidiEvent>,
@@ -308,6 +309,7 @@ impl LeVigilantApp {
             euclid_rot: [0, 4, 2, 0, 0, 3, 1, 6],
             pending_riff: None,
             pending_gen_track: None,
+            gen_same_category: false,
             midi_rx,
             midi_tx_clone: midi_tx,
             _midi_conn: midi_conn,
@@ -477,12 +479,27 @@ impl LeVigilantApp {
 
     fn generate_fresh_track(&mut self) {
         let mut rng = MutateRng::from_clock(self.last_telem.bar_index + 777);
-        let pool: Vec<usize> = PRESETS
+        let cur_idx = self.active_preset_idx;
+        let locked_cat = if self.gen_same_category {
+            cur_idx.and_then(|i| PRESETS.get(i)).map(|p| p.category)
+        } else {
+            None
+        };
+        let mut pool: Vec<usize> = PRESETS
             .iter()
             .enumerate()
-            .filter(|(_, p)| !matches!(p.category, PresetCategory::MetalCore))
+            .filter(|(_, p)| match locked_cat {
+                Some(cat) => p.category == cat,
+                None => !matches!(p.category, PresetCategory::MetalCore),
+            })
             .map(|(i, _)| i)
             .collect();
+        // Évite de retomber sur exactement le même preset si la catégorie en contient plusieurs
+        if pool.len() > 1
+            && let Some(ci) = cur_idx
+        {
+            pool.retain(|&i| i != ci);
+        }
         if !pool.is_empty() {
             let pick = pool[(rng.next_u64() as usize) % pool.len()];
             self.apply_preset(pick);
@@ -2292,6 +2309,21 @@ impl eframe::App for LeVigilantApp {
                     {
                         self.queue_new_riff();
                     }
+                    let same_style_col = if self.gen_same_category {
+                        NEON_CYAN
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.checkbox(
+                        &mut self.gen_same_category,
+                        RichText::new("SAME STYLE")
+                            .monospace()
+                            .size(9.5)
+                            .color(same_style_col),
+                    )
+                    .on_hover_text(
+                        "Si coché, GEN TRACK reste dans la même catégorie/style que le preset actif",
+                    );
                     let gen_armed = self.pending_gen_track.is_some();
                     if ui
                         .button(
