@@ -94,7 +94,10 @@ struct DubState {
     crush_hold_l: f32,
     crush_hold_r: f32,
     stutter_wpos: usize,
-    stutter_rpos: usize,
+    stutter_freeze_end: usize,
+    stutter_pos: usize,
+    stutter_slice_len: usize,
+    stutter_mix: f32,
     stutter_active: bool,
 
     cutoff: f32,
@@ -103,6 +106,18 @@ struct DubState {
     reverb_mix: f32,
     macro_energy: f32,
     macro_morph: f32,
+
+    // États lissés anti-clic (BREAK -> DROP, changements de presets & Rack FX)
+    sm_cutoff: f32,
+    sm_reso: f32,
+    sm_delay_mix: f32,
+    sm_reverb_mix: f32,
+    sm_energy: f32,
+    sm_morph: f32,
+    sm_drive: f32,
+    sm_chorus: f32,
+    sm_crush: f32,
+    sm_pump: f32,
 }
 
 static mut STATE: DubState = DubState {
@@ -137,7 +152,10 @@ static mut STATE: DubState = DubState {
     crush_hold_l: 0.0,
     crush_hold_r: 0.0,
     stutter_wpos: 0,
-    stutter_rpos: 0,
+    stutter_freeze_end: 0,
+    stutter_pos: 0,
+    stutter_slice_len: 4096,
+    stutter_mix: 0.0,
     stutter_active: false,
     cutoff: 0.72,
     reso: 0.30,
@@ -145,6 +163,16 @@ static mut STATE: DubState = DubState {
     reverb_mix: 0.42,
     macro_energy: 0.50,
     macro_morph: 0.00,
+    sm_cutoff: 0.72,
+    sm_reso: 0.30,
+    sm_delay_mix: 0.34,
+    sm_reverb_mix: 0.42,
+    sm_energy: 0.50,
+    sm_morph: 0.00,
+    sm_drive: 0.0,
+    sm_chorus: 0.0,
+    sm_crush: 0.0,
+    sm_pump: 0.0,
 };
 
 static mut DELAY_L: [f32; DELAY_LEN] = [0.0; DELAY_LEN];
@@ -250,24 +278,39 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
         let st = &mut *core::ptr::addr_of_mut!(STATE);
         let safe_bpm = bpm.clamp(40.0, 260.0);
         let beat_samples = st.sample_rate * 60.0 / safe_bpm;
+        // Lissage anti-clic (~10 ms) sur tous les paramètres & FX
+        let sm_a = (1.0 / (0.010 * st.sample_rate)).clamp(0.0005, 0.01);
+        // Rampe d'entrée/sortie Stutter (~8 ms) pour éviter tout craquement au BREAK -> DROP
+        let stut_ramp = (1.0 / (0.008 * st.sample_rate)).clamp(0.001, 0.02);
 
         let dly_l_samples = ((beat_samples * 0.75) as usize).clamp(64, DELAY_LEN - 2);
         let dly_r_samples = ((beat_samples * 0.50) as usize).clamp(64, DELAY_LEN - 2);
 
-        let q = (1.0 - st.reso * 0.85).clamp(0.15, 1.0);
-        let energy_lift = (st.macro_energy - 0.5) * 0.30;
-        let morph = st.macro_morph;
-        let dly_wet = st.delay_mix;
-        let dly_fb = (0.35 + st.delay_mix * 0.45).clamp(0.20, 0.78);
-        let rev_wet = st.reverb_mix * 0.65;
-        let rev_fb = (0.45 + st.reverb_mix * 0.42).clamp(0.35, 0.87);
-
         for i in 0..n {
+            st.sm_cutoff += (st.cutoff - st.sm_cutoff) * sm_a;
+            st.sm_reso += (st.reso - st.sm_reso) * sm_a;
+            st.sm_delay_mix += (st.delay_mix - st.sm_delay_mix) * sm_a;
+            st.sm_reverb_mix += (st.reverb_mix - st.sm_reverb_mix) * sm_a;
+            st.sm_energy += (st.macro_energy - st.sm_energy) * sm_a;
+            st.sm_morph += (st.macro_morph - st.sm_morph) * sm_a;
+            st.sm_drive += (st.fx_drive - st.sm_drive) * sm_a;
+            st.sm_chorus += (st.fx_chorus - st.sm_chorus) * sm_a;
+            st.sm_crush += (st.fx_crush - st.sm_crush) * sm_a;
+            st.sm_pump += (st.fx_pump - st.sm_pump) * sm_a;
+
+            let q = (1.0 - st.sm_reso * 0.85).clamp(0.15, 1.0);
+            let energy_lift = (st.sm_energy - 0.5) * 0.30;
+            let morph = st.sm_morph;
+            let dly_wet = st.sm_delay_mix;
+            let dly_fb = (0.35 + st.sm_delay_mix * 0.45).clamp(0.20, 0.78);
+            let rev_wet = st.sm_reverb_mix * 0.65;
+            let rev_fb = (0.45 + st.sm_reverb_mix * 0.42).clamp(0.35, 0.87);
+
             let in_l = INPUT_BUF[i];
             let in_r = INPUT_BUF[DEFAULT_BLOCK_SIZE + i];
             let cv = INPUT_BUF[2 * DEFAULT_BLOCK_SIZE + i].clamp(0.0, 1.0);
 
-            let cut_norm = (st.cutoff + cv * 0.32 + energy_lift).clamp(0.06, 0.94);
+            let cut_norm = (st.sm_cutoff + cv * 0.32 + energy_lift).clamp(0.06, 0.94);
             let f = (cut_norm * cut_norm * 0.85).clamp(0.008, 0.78);
 
             // 1. SVF Stéréo
@@ -399,71 +442,105 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             let mut out_l = post_dly_l + rev_out_l * rev_wet + drone_l;
             let mut out_r = post_dly_r + rev_out_r * rev_wet + drone_r;
 
-            // 5. Rack FX Stéréo étendu (Drive, Stereo BBD Chorus, Lo-Fi Crush, Club Pump, Stutter)
-            if st.fx_drive > 0.01 {
-                let d = 1.0 + st.fx_drive * 3.2;
-                out_l = soft_clip(out_l * d) * (1.0 / (1.0 + st.fx_drive * 0.35));
-                out_r = soft_clip(out_r * d) * (1.0 / (1.0 + st.fx_drive * 0.35));
+            // 5. Rack FX Stéréo étendu (Drive, Stereo BBD Chorus interpolé, Lo-Fi Crush, Club Pump, Stutter sans clic)
+            if st.sm_drive > 0.002 {
+                let d = 1.0 + st.sm_drive * 3.2;
+                out_l = soft_clip(out_l * d) * (1.0 / (1.0 + st.sm_drive * 0.35));
+                out_r = soft_clip(out_r * d) * (1.0 / (1.0 + st.sm_drive * 0.35));
             }
 
             CHORUS_L[st.chorus_pos] = out_l;
             CHORUS_R[st.chorus_pos] = out_r;
-            if st.fx_chorus > 0.01 {
+            if st.sm_chorus > 0.002 {
                 st.chorus_lfo += 0.55 / st.sample_rate;
                 if st.chorus_lfo >= 1.0 {
                     st.chorus_lfo -= 1.0;
                 }
                 let lfo_l = fast_sin(st.chorus_lfo * TAU);
                 let lfo_r = fast_sin((st.chorus_lfo + 0.25) * TAU);
-                let off_l = (420.0 + lfo_l * 180.0) as usize;
-                let off_r = (480.0 + lfo_r * 180.0) as usize;
-                let cl = CHORUS_L[st.chorus_pos.wrapping_sub(off_l) & CHORUS_MASK];
-                let cr = CHORUS_R[st.chorus_pos.wrapping_sub(off_r) & CHORUS_MASK];
-                let w = st.fx_chorus * 0.55;
+                let off_lf = 420.0 + lfo_l * 180.0;
+                let off_rf = 480.0 + lfo_r * 180.0;
+                let il = off_lf as usize;
+                let fl = off_lf - il as f32;
+                let ir = off_rf as usize;
+                let fr = off_rf - ir as f32;
+                let cl0 = CHORUS_L[st.chorus_pos.wrapping_sub(il) & CHORUS_MASK];
+                let cl1 = CHORUS_L[st.chorus_pos.wrapping_sub(il + 1) & CHORUS_MASK];
+                let cr0 = CHORUS_R[st.chorus_pos.wrapping_sub(ir) & CHORUS_MASK];
+                let cr1 = CHORUS_R[st.chorus_pos.wrapping_sub(ir + 1) & CHORUS_MASK];
+                let cl = cl0 + (cl1 - cl0) * fl;
+                let cr = cr0 + (cr1 - cr0) * fr;
+                let w = st.sm_chorus * 0.55;
                 out_l = out_l * (1.0 - w * 0.4) + cl * w;
                 out_r = out_r * (1.0 - w * 0.4) + cr * w;
             }
             st.chorus_pos = (st.chorus_pos + 1) & CHORUS_MASK;
 
-            if st.fx_crush > 0.01 {
-                let hold_len = 1.0 + st.fx_crush * 14.0;
+            if st.sm_crush > 0.002 {
+                let hold_len = 1.0 + st.sm_crush * 14.0;
                 st.crush_cnt += 1.0;
                 if st.crush_cnt >= hold_len {
                     st.crush_cnt = 0.0;
-                    let steps = 4.0 + (1.0 - st.fx_crush) * 48.0;
+                    let steps = 4.0 + (1.0 - st.sm_crush) * 48.0;
                     st.crush_hold_l = ((out_l * steps) as i32 as f32) / steps;
                     st.crush_hold_r = ((out_r * steps) as i32 as f32) / steps;
                 }
-                let w = st.fx_crush.clamp(0.0, 0.85);
+                let w = st.sm_crush.clamp(0.0, 0.85);
                 out_l = out_l * (1.0 - w) + st.crush_hold_l * w;
                 out_r = out_r * (1.0 - w) + st.crush_hold_r * w;
             }
 
-            if st.fx_pump > 0.01 {
+            if st.sm_pump > 0.002 {
                 let beat_phase = (((sample_pos + i as u64) as f32) / beat_samples) % 1.0;
                 let curve = (beat_phase * 2.2).clamp(0.0, 1.0);
-                let duck = 1.0 - st.fx_pump * 0.72 * (1.0 - curve * curve);
+                let duck = 1.0 - st.sm_pump * 0.72 * (1.0 - curve * curve);
                 out_l *= duck;
                 out_r *= duck;
             }
 
+            // Stutter sans clic : fondu enchaîné (8 ms) à l'entrée/sortie + crossfade (192 spl) à chaque boucle
             let want_stutter = st.fx_stutter > 0.25;
             if want_stutter {
                 let div = if st.fx_stutter > 0.7 { 4.0 } else { 2.0 };
-                let slice_len = ((beat_samples / div) as usize).clamp(512, STUTTER_LEN - 2);
+                let target_slice = ((beat_samples / div) as usize).clamp(512, STUTTER_LEN - 256);
                 if !st.stutter_active {
                     st.stutter_active = true;
-                    st.stutter_rpos = st.stutter_wpos.wrapping_sub(slice_len) & STUTTER_MASK;
+                    if st.stutter_mix <= 0.001 {
+                        st.stutter_freeze_end = st.stutter_wpos;
+                        st.stutter_slice_len = target_slice;
+                        st.stutter_pos = 0;
+                    }
+                } else if st.stutter_pos == 0 {
+                    st.stutter_slice_len = target_slice;
                 }
-                out_l = STUTTER_L[st.stutter_rpos];
-                out_r = STUTTER_R[st.stutter_rpos];
-                st.stutter_rpos = (st.stutter_rpos + 1) & STUTTER_MASK;
-                let dist = st.stutter_wpos.wrapping_sub(st.stutter_rpos) & STUTTER_MASK;
-                if dist == 0 || dist > slice_len {
-                    st.stutter_rpos = st.stutter_wpos.wrapping_sub(slice_len) & STUTTER_MASK;
-                }
+                st.stutter_mix = (st.stutter_mix + stut_ramp).min(1.0);
             } else {
                 st.stutter_active = false;
+                st.stutter_mix = (st.stutter_mix - stut_ramp).max(0.0);
+            }
+
+            if st.stutter_mix > 0.001 {
+                let slice_len = st.stutter_slice_len.clamp(512, STUTTER_LEN - 256);
+                let fade = 192usize.min(slice_len / 4);
+                let start = st.stutter_freeze_end.wrapping_sub(slice_len) & STUTTER_MASK;
+                let idx = (start + st.stutter_pos) & STUTTER_MASK;
+                let mut sl = STUTTER_L[idx];
+                let mut sr = STUTTER_R[idx];
+                if st.stutter_pos >= slice_len - fade {
+                    let k = st.stutter_pos - (slice_len - fade);
+                    let t = k as f32 / fade as f32;
+                    let pre_idx = start.wrapping_sub(fade).wrapping_add(k) & STUTTER_MASK;
+                    sl = sl * (1.0 - t) + STUTTER_L[pre_idx] * t;
+                    sr = sr * (1.0 - t) + STUTTER_R[pre_idx] * t;
+                }
+                st.stutter_pos += 1;
+                if st.stutter_pos >= slice_len {
+                    st.stutter_pos = 0;
+                }
+                let m = st.stutter_mix;
+                out_l = out_l * (1.0 - m) + sl * m;
+                out_r = out_r * (1.0 - m) + sr * m;
+            } else {
                 STUTTER_L[st.stutter_wpos] = out_l;
                 STUTTER_R[st.stutter_wpos] = out_r;
                 st.stutter_wpos = (st.stutter_wpos + 1) & STUTTER_MASK;
