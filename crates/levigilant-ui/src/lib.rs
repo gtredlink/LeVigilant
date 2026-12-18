@@ -540,6 +540,15 @@ impl LeVigilantApp {
         self.push_log(format!(
             "[SAMPLER] Loaded {loaded} WAV(s) from local pack 'samples/{label}'"
         ));
+        // Si aucun slot S1..S4 n'était séquencé, active un motif musical par défaut pour entendre immédiatement les vrais WAV !
+        if loaded > 0 && self.sample_masks.iter().all(|&m| m == 0) {
+            self.sample_masks = [
+                (1 << 0) | (1 << 8),
+                (1 << 4) | (1 << 12),
+                (1 << 2) | (1 << 10),
+                (1 << 6) | (1 << 14),
+            ];
+        }
     }
 
     fn generate_fresh_track(&mut self) {
@@ -1547,15 +1556,66 @@ impl LeVigilantApp {
                 value: v,
             });
         }
-        // Auto-appairage cohérent du Pack de Samples + nuances par style
-        let target_pack = if p.name.contains("Lo-Fi") {
-            1
+        // Auto-appairage cohérent : charge les vrais WAV CC0 locaux (`samples/...`) s'ils sont présents,
+        // sinon le Pack natif correspondant, et séquence automatiquement les slots sur les presets dédiés !
+        self.sample_masks = [0; MAX_SAMPLE_SLOTS];
+        let local_auto: Option<(&str, [u16; 4])> = if p.name.contains("Medieval") {
+            Some((
+                "VCSL-Medieval",
+                [
+                    (1 << 0) | (1 << 8),                         // S1: Frame Drum
+                    (1 << 3) | (1 << 6) | (1 << 11) | (1 << 14), // S2: Darbuka
+                    (1 << 0) | (1 << 10),                        // S3: Folk Harp Low
+                    (1 << 4) | (1 << 12),                        // S4: Folk Harp High
+                ],
+            ))
+        } else if p.name.contains("Lo-Fi") {
+            Some((
+                "AkaiMPC60",
+                [
+                    (1 << 0) | (1 << 7) | (1 << 10), // S1: MPC60 Kick
+                    (1 << 4) | (1 << 12),            // S2: MPC60 Snare
+                    (1 << 2) | (1 << 6) | (1 << 14), // S3: MPC60 Closed Hat
+                    1 << 15,                         // S4: MPC60 Open Hat
+                ],
+            ))
+        } else if p.name.contains("909 Warehouse") {
+            Some((
+                "TR-909",
+                [
+                    0,
+                    0,
+                    (1 << 4) | (1 << 12),                        // S3: 909 Clap
+                    (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14), // S4: 909 Open Hat
+                ],
+            ))
         } else {
-            p.category.default_sample_pack()
+            None
         };
-        if target_pack != self.active_sample_pack {
-            self.load_sample_pack(target_pack);
+
+        let mut loaded_local = false;
+        if let Some((folder, masks)) = local_auto {
+            let dir = std::path::Path::new("samples").join(folder);
+            if dir.is_dir() {
+                self.load_local_wav_pack(&dir, folder);
+                self.sample_masks = masks;
+                loaded_local = true;
+            }
         }
+        if !loaded_local {
+            let target_pack = if p.name.contains("Lo-Fi") {
+                1
+            } else {
+                p.category.default_sample_pack()
+            };
+            if target_pack != self.active_sample_pack {
+                self.load_sample_pack(target_pack);
+            }
+            if let Some((_, masks)) = local_auto {
+                self.sample_masks = masks;
+            }
+        }
+
         if p.name.contains("Lo-Fi") {
             self.fx_rack[2] = 0.24; // Grain 12-bit subtil
             self.sync_fx_rack();
@@ -1564,6 +1624,10 @@ impl LeVigilantApp {
             self.drone_level = 0.34;
             self.drone_mode = 1; // Fifth Drone modal
             self.sync_drone();
+            // Laisse les vrais tambours & harpe acoustiques CC0 respirer au premier plan
+            self.set_track_mix_level(2, 0.35);
+            self.sampler_gain = 1.0;
+            let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.0));
         }
 
         self.push_log(format!("[PRESET] {} / {}", p.category.label(), p.name));
