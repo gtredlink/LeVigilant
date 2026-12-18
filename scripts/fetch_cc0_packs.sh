@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# LeVigilant — Optional Open/CC0 Sample Pack Downloader
-# Downloads verified Public Domain / CC0 / openly licensed classic drum & medieval WAVs
+# LeVigilant — Optional Open / CC0 Sample Pack Downloader
+# Downloads verified vintage drum machine & CC0 medieval/acoustic WAV kits
 # into ./samples/<pack>/ (gitignored) so they appear automatically in MIXER -> SAMPLER.
 set -euo pipefail
 
@@ -24,36 +24,38 @@ fetch_wav() {
     fi
 }
 
-echo "=== 1. TR-808 Classic (tidalcycles/sounds-tr808-fischer — Open) ==="
-BASE_808="https://raw.githubusercontent.com/tidalcycles/sounds-tr808-fischer/master"
-fetch_wav "$BASE_808/808bd/BD2525.WAV" "$SAMPLES_DIR/TR-808/01_BD_808.wav"
-fetch_wav "$BASE_808/808sd/SD2525.WAV" "$SAMPLES_DIR/TR-808/02_SD_808.wav"
-fetch_wav "$BASE_808/808cp/CP.WAV"     "$SAMPLES_DIR/TR-808/03_CP_808.wav"
-fetch_wav "$BASE_808/808oh/OH25.WAV"   "$SAMPLES_DIR/TR-808/04_OH_808.wav"
+TDM="https://raw.githubusercontent.com/geikha/tidal-drum-machines/main/machines"
 
-echo "=== 2. TR-909 / CR-78 / LinnDrum (oramics/sampled — Public Domain / Permissive) ==="
-BASE_ORA="https://raw.githubusercontent.com/oramics/sampled/master/DRUMS"
-fetch_wav "$BASE_ORA/TR-909/kick.wav"       "$SAMPLES_DIR/TR-909/01_Kick_909.wav"
-fetch_wav "$BASE_ORA/TR-909/snare.wav"      "$SAMPLES_DIR/TR-909/02_Snare_909.wav"
-fetch_wav "$BASE_ORA/TR-909/clap.wav"       "$SAMPLES_DIR/TR-909/03_Clap_909.wav"
-fetch_wav "$BASE_ORA/TR-909/hh-open.wav"    "$SAMPLES_DIR/TR-909/04_OpenHat_909.wav"
+echo "=== 1. Roland TR-808 (geikha/tidal-drum-machines) ==="
+fetch_wav "$TDM/RolandTR808/rolandtr808-bd/BD0000.WAV" "$SAMPLES_DIR/TR-808/01_BD_808.wav"
+fetch_wav "$TDM/RolandTR808/rolandtr808-sd/SD0000.WAV" "$SAMPLES_DIR/TR-808/02_SD_808.wav"
+fetch_wav "$TDM/RolandTR808/rolandtr808-cp/cp0.wav"    "$SAMPLES_DIR/TR-808/03_CP_808.wav"
+fetch_wav "$TDM/RolandTR808/rolandtr808-oh/OH00.WAV"   "$SAMPLES_DIR/TR-808/04_OH_808.wav"
 
-fetch_wav "$BASE_ORA/CR-78/kick.wav"        "$SAMPLES_DIR/CR-78/01_Kick_CR78.wav"
-fetch_wav "$BASE_ORA/CR-78/snare.wav"       "$SAMPLES_DIR/CR-78/02_Snare_CR78.wav"
-fetch_wav "$BASE_ORA/CR-78/hihat.wav"       "$SAMPLES_DIR/CR-78/03_Hat_CR78.wav"
-fetch_wav "$BASE_ORA/CR-78/tambourine.wav"  "$SAMPLES_DIR/CR-78/04_Tamb_CR78.wav"
+echo "=== 2. Roland TR-909 (geikha/tidal-drum-machines) ==="
+fetch_wav "$TDM/RolandTR909/rolandtr909-bd/Bassdrum-01.wav" "$SAMPLES_DIR/TR-909/01_Kick_909.wav"
+fetch_wav "$TDM/RolandTR909/rolandtr909-sd/naredrum.wav"    "$SAMPLES_DIR/TR-909/02_Snare_909.wav"
+fetch_wav "$TDM/RolandTR909/rolandtr909-cp/Clap.wav"        "$SAMPLES_DIR/TR-909/03_Clap_909.wav"
+fetch_wav "$TDM/RolandTR909/rolandtr909-oh/Hat%20Open.wav"  "$SAMPLES_DIR/TR-909/04_OpenHat_909.wav"
 
-fetch_wav "$BASE_ORA/LM-2/kick.wav"         "$SAMPLES_DIR/LinnDrum/01_Kick_LM2.wav"
-fetch_wav "$BASE_ORA/LM-2/snare.wav"        "$SAMPLES_DIR/LinnDrum/02_Snare_LM2.wav"
-fetch_wav "$BASE_ORA/LM-2/clap.wav"         "$SAMPLES_DIR/LinnDrum/03_Clap_LM2.wav"
-fetch_wav "$BASE_ORA/LM-2/cabasa.wav"       "$SAMPLES_DIR/LinnDrum/04_Cabasa_LM2.wav"
+echo "=== 3. LinnDrum (geikha/tidal-drum-machines) ==="
+fetch_wav "$TDM/LinnDrum/linndrum-bd/Bassdrum.wav"       "$SAMPLES_DIR/LinnDrum/01_Kick_Linn.wav"
+fetch_wav "$TDM/LinnDrum/linndrum-sd/0Snarderum-01.wav"  "$SAMPLES_DIR/LinnDrum/02_Snare_Linn.wav"
+fetch_wav "$TDM/LinnDrum/linndrum-cp/Clap.wav"           "$SAMPLES_DIR/LinnDrum/03_Clap_Linn.wav"
+fetch_wav "$TDM/LinnDrum/linndrum-oh/Hat%20Open.wav"     "$SAMPLES_DIR/LinnDrum/04_OpenHat_Linn.wav"
 
-echo "=== 3. Medieval & Acoustic (sgossner/VCSL — CC0 1.0 Public Domain) ==="
-BASE_VCSL="https://raw.githubusercontent.com/sgossner/VCSL/master"
-fetch_wav "$BASE_VCSL/Percussion/Membranophones/Frame%20Drum/FrameDrum_Hit_v2_rr1_Main.wav" "$SAMPLES_DIR/VCSL-Medieval/01_FrameDrum.wav"
-fetch_wav "$BASE_VCSL/Percussion/Idiophones/Tambourine/Tambourine_Hit_v2_rr1_Main.wav"     "$SAMPLES_DIR/VCSL-Medieval/02_Tambourine.wav"
-fetch_wav "$BASE_VCSL/Strings/Harp/Harp_D3_mf_rr1.wav"                                     "$SAMPLES_DIR/VCSL-Medieval/03_Harp_D3.wav"
-fetch_wav "$BASE_VCSL/Strings/Harp/Harp_A3_mf_rr1.wav"                                     "$SAMPLES_DIR/VCSL-Medieval/04_Harp_A3.wav"
+echo "=== 4. Akai MPC60 12-Bit (geikha/tidal-drum-machines) ==="
+fetch_wav "$TDM/AkaiMPC60/akaimpc60-bd/0%20Bassdrum.wav"  "$SAMPLES_DIR/AkaiMPC60/01_Kick_MPC60.wav"
+fetch_wav "$TDM/AkaiMPC60/akaimpc60-sd/Snare%201.wav"     "$SAMPLES_DIR/AkaiMPC60/02_Snare_MPC60.wav"
+fetch_wav "$TDM/AkaiMPC60/akaimpc60-hh/Closed%20Hat.wav"  "$SAMPLES_DIR/AkaiMPC60/03_CHat_MPC60.wav"
+fetch_wav "$TDM/AkaiMPC60/akaimpc60-oh/Open%20Hat.wav"    "$SAMPLES_DIR/AkaiMPC60/04_OHat_MPC60.wav"
+
+echo "=== 5. Medieval & Folk Acoustic (sgossner/VCSL — CC0 1.0 Public Domain) ==="
+VCSL="https://raw.githubusercontent.com/sgossner/VCSL/master"
+fetch_wav "$VCSL/Membranophones/Struck%20Membranophones/Frame%20Drum/HDrumL_Hand_rr1_Sum.wav" "$SAMPLES_DIR/VCSL-Medieval/01_FrameDrum.wav"
+fetch_wav "$VCSL/Membranophones/Struck%20Membranophones/Darbuka/Darbuka_1_hit_vl1_rr1.wav"    "$SAMPLES_DIR/VCSL-Medieval/02_Darbuka.wav"
+fetch_wav "$VCSL/Chordophones/Composite%20Chordophones/Folk%20Harp/EWHarp_Normal_A%232_v2_RR1.wav" "$SAMPLES_DIR/VCSL-Medieval/03_FolkHarp_Low.wav"
+fetch_wav "$VCSL/Chordophones/Composite%20Chordophones/Folk%20Harp/EWHarp_Normal_A%233_v2_RR1.wav" "$SAMPLES_DIR/VCSL-Medieval/04_FolkHarp_High.wav"
 
 echo ""
 echo "Done! Click RESCAN in LeVigilant (MIXER -> SAMPLER -> LOCAL samples/) to load any downloaded pack."
