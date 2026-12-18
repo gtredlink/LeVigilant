@@ -764,6 +764,158 @@ impl LeVigilantApp {
         format!("{}{}", NAMES[(midi % 12) as usize], oct)
     }
 
+    /// Retourne les 4 knobs Shift (`SEL + K1..K4` = `K5..K8`) spécifiques à chaque piste (prêt M-VAVE FM-1).
+    fn shift_knob_specs(&self, page: usize) -> [(&'static str, f32, f32); 4] {
+        let key_norm = ((self.key_transpose + 5) as f32 / 11.0).clamp(0.0, 1.0);
+        let bpm_norm = ((self.kernel.bpm - 68.0) / 110.0).clamp(0.0, 1.0);
+        match page {
+            // N0 SEQUENCER
+            0 => [
+                ("ARP", self.arp_mode as f32 / 8.0, 0.0),
+                ("STYLE", self.style_mode as f32 / 6.0, 0.0),
+                ("MUT %", self.mutate_amount.clamp(0.05, 1.0), 0.35),
+                ("BPM", bpm_norm, (124.0 - 68.0) / 110.0),
+            ],
+            // N1 LEAD / BASS
+            1 => [
+                ("ENGINE", self.lead_engine as f32 / 7.0, 0.0),
+                ("KEY", key_norm, 5.0 / 11.0),
+                ("ARP", self.arp_mode as f32 / 8.0, 0.0),
+                ("ENERGY", self.kernel.macros.energy, 0.55),
+            ],
+            // N2 CHORDS
+            2 => [
+                ("KEY", key_norm, 5.0 / 11.0),
+                ("PROG", self.style_mode as f32 / 6.0, 0.0),
+                (
+                    "DRONE",
+                    if self.drone_enabled {
+                        self.drone_level
+                    } else {
+                        0.0
+                    },
+                    0.0,
+                ),
+                ("MORPH", self.kernel.macros.morph, 0.0),
+            ],
+            // N3 DRUMS
+            3 => [
+                ("KIT", self.drum_kit as f32 / 3.0, 0.0),
+                ("SWING", self.bank.pages[0].slots[1].value, 0.15),
+                ("SMPL VOL", self.sampler_gain, 0.85),
+                ("PUMP", self.fx_rack[3], 0.0),
+            ],
+            // N4 FX SPACE
+            _ => [
+                ("DRIVE", self.fx_rack[0], 0.0),
+                ("CHORUS", self.fx_rack[1], 0.0),
+                ("CRUSH", self.fx_rack[2], 0.0),
+                ("PUMP", self.fx_rack[3], 0.0),
+            ],
+        }
+    }
+
+    /// Applique un changement sur l'un des 4 knobs Shift (`SEL + K1..K4` = `K5..K8`) de la piste active.
+    fn apply_shift_knob(&mut self, page: usize, slot_idx: usize, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        match (page, slot_idx) {
+            // N0 SEQUENCER : ARP, STYLE, MUT %, BPM
+            (0, 0) | (1, 2) => {
+                let m = ((v * 8.0).round() as usize).min(8);
+                if m != self.arp_mode {
+                    self.arp_mode = m;
+                    self.sync_sequencer_and_engines();
+                }
+            }
+            (0, 1) | (2, 1) => {
+                let s = ((v * 6.0).round() as usize).min(6);
+                if s != self.style_mode {
+                    self.style_mode = s;
+                    self.sync_sequencer_and_engines();
+                    self.sync_drone();
+                }
+            }
+            (0, 2) => {
+                self.mutate_amount = v.clamp(0.05, 1.0);
+            }
+            (0, 3) => {
+                let bpm = (68.0 + v * 110.0).round().clamp(68.0, 178.0);
+                self.dispatch_command(ControlCommand::SetBpm(bpm));
+            }
+            // N1 LEAD / BASS : ENGINE, KEY, ARP, ENERGY
+            (1, 0) => {
+                let eng = ((v * 7.0).round() as usize).min(7);
+                if eng != self.lead_engine {
+                    self.lead_engine = eng;
+                    self.sync_sequencer_and_engines();
+                }
+            }
+            (1, 1) | (2, 0) => {
+                let semi = ((v * 11.0).round() as i8) - 5; // -5..=+6
+                if semi != self.key_transpose {
+                    self.key_transpose = semi;
+                    let norm = (semi.rem_euclid(12) as f32) / 11.0;
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(2),
+                        param: 9,
+                        value: norm,
+                    });
+                    self.sync_drone();
+                }
+            }
+            (1, 3) => {
+                self.dispatch_command(ControlCommand::SetMacro { index: 0, value: v });
+            }
+            // N2 CHORDS : KEY, PROG, DRONE, MORPH
+            (2, 2) => {
+                self.drone_level = v;
+                self.drone_enabled = v > 0.02;
+                self.sync_drone();
+            }
+            (2, 3) => {
+                self.dispatch_command(ControlCommand::SetMacro { index: 3, value: v });
+            }
+            // N3 DRUMS : KIT, SWING, SMPL VOL, PUMP
+            (3, 0) => {
+                let k = ((v * 3.0).round() as usize).min(3);
+                if k != self.drum_kit {
+                    self.drum_kit = k;
+                    self.sync_sequencer_and_engines();
+                }
+            }
+            (3, 1) => {
+                self.bank.pages[0].slots[1].value = v;
+                self.dispatch_command(ControlCommand::SetNodeParam {
+                    node: NodeId(0),
+                    param: 1,
+                    value: v,
+                });
+            }
+            (3, 2) => {
+                self.sampler_gain = v;
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(v));
+            }
+            (3, 3) | (4, 3) => {
+                self.fx_rack[3] = v;
+                self.sync_fx_rack();
+            }
+            // N4 FX SPACE : DRIVE, CHORUS, CRUSH, PUMP
+            (4, 0) => {
+                self.fx_rack[0] = v;
+                self.sync_fx_rack();
+            }
+            (4, 1) => {
+                self.fx_rack[1] = v;
+                self.sync_fx_rack();
+            }
+            (4, 2) => {
+                self.fx_rack[2] = v;
+                self.sync_fx_rack();
+            }
+            _ => {}
+        }
+    }
+
     fn sync_drone(&mut self) {
         // Synchronise automatiquement la fondamentale du drone sur les 12 demi-tons chromatiques
         // en incluant la transposition globale `key_transpose` (zéro fausse note !)
@@ -5016,22 +5168,34 @@ impl eframe::App for LeVigilantApp {
             let probed = self.probe_node == Some(active_node);
 
             let mut node_cmds = Vec::new();
+            let mut shift_changes: Vec<(usize, f32)> = Vec::new();
             let mut do_rebuild = false;
             let mut do_revert = false;
             let mut do_probe = None;
 
             let active_track_name = HUMAN_NAMES.get(active_idx).copied().unwrap_or("TRACK");
+            let shift_specs = self.shift_knob_specs(active_idx);
             egui::Frame::group(ui.style())
                 .fill(PANEL_DARK)
                 .stroke(egui::Stroke::new(1.0, active_accent))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("K1-K4 // {active_track_name}"))
-                            .monospace()
-                            .strong()
-                            .size(10.0)
-                            .color(active_accent),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("K1-K4 // {active_track_name}"))
+                                .monospace()
+                                .strong()
+                                .size(10.0)
+                                .color(active_accent),
+                        );
+                        ui.add_space(195.0);
+                        ui.label(
+                            RichText::new("SEL + K1-K4 // SHIFT BANK (K5-K8)")
+                                .monospace()
+                                .strong()
+                                .size(9.5)
+                                .color(AMBER_GOLD),
+                        );
+                    });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let page = self.bank.current_mut();
@@ -5050,6 +5214,17 @@ impl eframe::App for LeVigilantApp {
                                 if let Some(cmd) = slot.command_for_value(v) {
                                     node_cmds.push(cmd);
                                 }
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        for (j, &(lbl, cur_v, def_v)) in shift_specs.iter().enumerate() {
+                            let mut v = cur_v;
+                            if draw_rotary_encoder(ui, j + 5, lbl, &mut v, def_v, AMBER_GOLD) {
+                                shift_changes.push((j, v));
                             }
                         }
 
@@ -5090,6 +5265,9 @@ impl eframe::App for LeVigilantApp {
 
             for cmd in node_cmds {
                 self.dispatch_command(cmd);
+            }
+            for (slot_idx, val) in shift_changes {
+                self.apply_shift_knob(active_idx, slot_idx, val);
             }
             if do_rebuild {
                 self.trigger_cargo_rebuild(Some(active_node));
