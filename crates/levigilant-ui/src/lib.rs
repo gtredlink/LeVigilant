@@ -45,8 +45,8 @@ use rtrb::{Consumer, Producer};
 use crate::widgets::{
     ALERT_RED, AMBER_GOLD, BORDER_SUBTLE, NEON_CYAN, NEON_MAGENTA, NEON_MINT, PANEL_DARK,
     ScopeView, TEXT_MUTED, apply_cyber_theme, compute_spectrum_32, draw_cable_connector,
-    draw_gate_matrix, draw_loudness_curve, draw_phosphor_scope, draw_rotary_encoder,
-    draw_spectrum_32, draw_step_counter_16, draw_submarine_badge,
+    draw_euclid_ring, draw_gate_matrix, draw_loudness_curve, draw_phosphor_scope,
+    draw_rotary_encoder, draw_spectrum_32, draw_step_counter_16, draw_submarine_badge,
 };
 
 const SCOPE_HISTORY: usize = 1024;
@@ -159,10 +159,13 @@ pub struct LeVigilantApp {
     dj_filter: f32,
     tape_stop_held: bool,
     sample_masks: [u16; MAX_SAMPLE_SLOTS],
-    // Mode Euclidien par piste : [0=KICK, 1=SNARE, 2=HATS, 3=LEAD, 4..7=SMPL1..4]
+    // Mode Euclidien façon JIANT FM par piste : [0=KICK, 1=SNARE, 2=HATS, 3=LEAD, 4..7=SMPL1..4]
     euclid_open: bool,
+    euclid_selected: usize,
+    euclid_steps: [u8; 8],
     euclid_hits: [u8; 8],
     euclid_rot: [u8; 8],
+    euclid_prob: [u8; 8],
     // Transition douce quantifiée au temps 1 pour NEW RIFF et GEN TRACK
     pending_riff: Option<([u8; 16], &'static str, f32)>,
     pending_gen_track: Option<(f32, f32)>, // (saved_master_cutoff, saved_master_reverb)
@@ -309,8 +312,11 @@ impl LeVigilantApp {
             tape_stop_held: false,
             sample_masks: [0; MAX_SAMPLE_SLOTS],
             euclid_open: false,
-            euclid_hits: [4, 2, 8, 7, 3, 2, 5, 3],
-            euclid_rot: [0, 4, 2, 0, 0, 3, 1, 6],
+            euclid_selected: 0,
+            euclid_steps: [16, 16, 16, 12, 16, 12, 8, 7],
+            euclid_hits: [4, 2, 8, 5, 3, 2, 3, 3],
+            euclid_rot: [0, 4, 2, 0, 0, 3, 1, 0],
+            euclid_prob: [100, 100, 100, 100, 100, 100, 100, 100],
             pending_riff: None,
             pending_gen_track: None,
             gen_same_category: false,
@@ -362,10 +368,26 @@ impl LeVigilantApp {
     }
 
     fn apply_euclid_track(&mut self, track_idx: usize) {
-        let len = if self.meter_7_8 { 14u8 } else { 16u8 };
-        let hits = self.euclid_hits[track_idx].min(len);
-        let rot = self.euclid_rot[track_idx] % len;
-        let mask = euclidean_mask(hits, len, rot);
+        let bar_len = if self.meter_7_8 { 14u8 } else { 16u8 };
+        let steps_t = self.euclid_steps[track_idx].clamp(2, 16);
+        let hits = self.euclid_hits[track_idx].min(steps_t);
+        let rot = self.euclid_rot[track_idx] % steps_t;
+        let base_mask = euclidean_mask(hits, steps_t, rot);
+        let prob = self.euclid_prob[track_idx].clamp(25, 100);
+        let mut rng =
+            MutateRng::from_clock(self.last_telem.bar_index + (track_idx as u64 + 1) * 53);
+
+        // Tuilage polymétrique (façon JIANT FM : ex. E(5,7) ou E(5,12) bouclé sur les 16/14 pas) + Probabilité !
+        let mut mask = 0u16;
+        for s in 0..(bar_len as usize) {
+            let src_bit = 1u16 << (s % steps_t as usize);
+            if (base_mask & src_bit) != 0 {
+                let fire = prob >= 100 || ((rng.next_u64() % 100) as u8) < prob;
+                if fire {
+                    mask |= 1u16 << s;
+                }
+            }
+        }
 
         match track_idx {
             0 => {
@@ -385,7 +407,7 @@ impl LeVigilantApp {
                 self.clear_user_melody();
                 const DEGS: [usize; 8] = [0, 2, 4, 7, 5, 4, 2, 0];
                 let mut note_i = 0usize;
-                for s in 0..(len as usize) {
+                for s in 0..(bar_len as usize) {
                     if (mask & (1u16 << s)) != 0 {
                         let midi = scale[DEGS[note_i % DEGS.len()]];
                         note_i += 1;
@@ -1403,6 +1425,15 @@ impl LeVigilantApp {
 
         if cur_bar > self.last_handled_bar {
             self.last_handled_bar = cur_bar;
+
+            // Probabilité Euclidienne vivante (façon JIANT FM) : ré-évalue chaque mesure les pistes avec PROB < 100%
+            if self.euclid_open {
+                for t in 0..8 {
+                    if self.euclid_prob[t] < 100 {
+                        self.apply_euclid_track(t);
+                    }
+                }
+            }
 
             // Follow Actions Ableton-style sur les Scènes A-H
             if self.scene_chain_bars > 0
@@ -3611,6 +3642,102 @@ impl eframe::App for LeVigilantApp {
                                                 }
                                             });
 
+                                        // Sélecteur QOL unifié des Packs de Sons (6 Natifs + tous les WAV locaux `samples/`) directement dans DRUMS / SEQ !
+                                        let mut quick_builtin: Option<usize> = None;
+                                        let mut quick_local: Option<(String, std::path::PathBuf)> =
+                                            None;
+                                        ui.label(
+                                            RichText::new("PACK")
+                                                .monospace()
+                                                .size(9.5)
+                                                .color(AMBER_GOLD),
+                                        );
+                                        egui::ComboBox::from_id_salt("seq_quick_pack_cb")
+                                            .width(108.0)
+                                            .selected_text(
+                                                RichText::new(
+                                                    SAMPLE_PACK_NAMES[self.active_sample_pack
+                                                        % SAMPLE_PACK_NAMES.len()],
+                                                )
+                                                .monospace()
+                                                .size(9.0)
+                                                .color(NEON_MINT),
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("-- STUDIO WAV (samples/) --")
+                                                        .monospace()
+                                                        .size(8.5)
+                                                        .color(NEON_MINT),
+                                                );
+                                                for (lname, lpath) in &self.local_sample_packs {
+                                                    if ui
+                                                        .selectable_label(
+                                                            false,
+                                                            format!("[WAV] {lname}"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        quick_local =
+                                                            Some((lname.clone(), lpath.clone()));
+                                                    }
+                                                }
+                                                ui.separator();
+                                                ui.label(
+                                                    RichText::new("-- PACKS NATIFS (SYN) --")
+                                                        .monospace()
+                                                        .size(8.5)
+                                                        .color(AMBER_GOLD),
+                                                );
+                                                for (pi, pname) in
+                                                    SAMPLE_PACK_NAMES.iter().enumerate()
+                                                {
+                                                    if ui
+                                                        .selectable_label(
+                                                            self.active_sample_pack == pi,
+                                                            format!("[SYN] {pname}"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        quick_builtin = Some(pi);
+                                                    }
+                                                }
+                                            });
+                                        if let Some(pi) = quick_builtin {
+                                            self.load_sample_pack(pi);
+                                        }
+                                        if let Some((lname, lpath)) = quick_local {
+                                            self.load_local_wav_pack(&lpath, &lname);
+                                        }
+
+                                        let syn_drums_on = !self.node_muted[3];
+                                        if ui
+                                            .selectable_label(
+                                                syn_drums_on,
+                                                RichText::new(if syn_drums_on {
+                                                    "SYN:ON"
+                                                } else {
+                                                    "WAV ONLY"
+                                                })
+                                                .monospace()
+                                                .size(9.0)
+                                                .color(if syn_drums_on {
+                                                    NEON_CYAN
+                                                } else {
+                                                    NEON_MINT
+                                                }),
+                                            )
+                                            .on_hover_text(
+                                                "Basculer entre Hybride (Synth + WAV) et 100% WAV (coupe perc-synth)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.dispatch_command(ControlCommand::SetNodeMuted {
+                                                node: NodeId(3),
+                                                muted: syn_drums_on,
+                                            });
+                                        }
+
                                         if ui
                                             .selectable_label(
                                                 self.euclid_open,
@@ -3834,40 +3961,34 @@ impl eframe::App for LeVigilantApp {
                                     let mut euclid_do_rnd = false;
                                     if self.euclid_open {
                                         ui.add_space(6.0);
-                                        let len_u8 = step_count as u8;
                                         let all_targeted = self.target_tracks.iter().all(|&t| t);
-                                        let e_left = [
+                                        let smpl_col = Color32::from_rgb(160, 140, 255);
+                                        let e_tracks = [
                                             (0usize, "KICK ", NEON_MAGENTA),
                                             (1, "SNARE", AMBER_GOLD),
                                             (2, "HATS ", NEON_CYAN),
                                             (3, "LEAD ", NEON_MINT),
-                                        ];
-                                        let smpl_col = Color32::from_rgb(160, 140, 255);
-                                        let e_right = [
-                                            (4usize, "SMPL1", smpl_col),
+                                            (4, "SMPL1", smpl_col),
                                             (5, "SMPL2", smpl_col),
                                             (6, "SMPL3", smpl_col),
                                             (7, "SMPL4", smpl_col),
                                         ];
                                         egui::Frame::NONE
-                                            .fill(Color32::from_rgb(12, 18, 26))
+                                            .fill(Color32::from_rgb(10, 16, 23))
                                             .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
                                             .corner_radius(3.0)
-                                            .inner_margin(egui::Margin::symmetric(8, 5))
+                                            .inner_margin(egui::Margin::symmetric(8, 6))
                                             .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
+                                                // Barre supérieure : Commandes globales + Presets Euclidiens classiques (façon JIANT FM)
+                                                ui.horizontal_wrapped(|ui| {
                                                     ui.label(
-                                                        RichText::new(if all_targeted {
-                                                            "EUCLID // ALL 8 TRACKS"
-                                                        } else {
-                                                            "EUCLID // TARGETED TRACKS"
-                                                        })
-                                                        .monospace()
-                                                        .strong()
-                                                        .size(9.5)
-                                                        .color(AMBER_GOLD),
+                                                        RichText::new("EUCLID STUDIO // JIANT MODE")
+                                                            .monospace()
+                                                            .strong()
+                                                            .size(9.5)
+                                                            .color(AMBER_GOLD),
                                                     );
-                                                    ui.add_space(8.0);
+                                                    ui.add_space(6.0);
                                                     if ui
                                                         .small_button(
                                                             RichText::new(if all_targeted {
@@ -3879,9 +4000,6 @@ impl eframe::App for LeVigilantApp {
                                                             .strong()
                                                             .size(9.0)
                                                             .color(NEON_MINT),
-                                                        )
-                                                        .on_hover_text(
-                                                            "Applique l'euclidien sur toutes les pistes (ou les pistes cochées dans TARGET)",
                                                         )
                                                         .clicked()
                                                     {
@@ -3895,9 +4013,6 @@ impl eframe::App for LeVigilantApp {
                                                                 .size(9.0)
                                                                 .color(NEON_CYAN),
                                                         )
-                                                        .on_hover_text(
-                                                            "Décale la rotation (+1 pas) de tout le polyrythme en live",
-                                                        )
                                                         .clicked()
                                                     {
                                                         euclid_do_rot = true;
@@ -3910,20 +4025,76 @@ impl eframe::App for LeVigilantApp {
                                                                 .size(9.0)
                                                                 .color(NEON_MAGENTA),
                                                         )
-                                                        .on_hover_text(
-                                                            "Génère un polyrythme euclidien musical cohérent sur toutes les pistes ciblées",
-                                                        )
                                                         .clicked()
                                                     {
                                                         euclid_do_rnd = true;
                                                     }
+                                                    ui.separator();
+                                                    let sel = self.euclid_selected.min(7);
+                                                    for (plbl, ps, ph, pr) in [
+                                                        ("3/8 TRES", 8u8, 3u8, 0u8),
+                                                        ("5/8 CINQ", 8, 5, 0),
+                                                        ("5/16 BOSS", 16, 5, 0),
+                                                        ("7/12 AFRO", 12, 7, 0),
+                                                        ("4/16 TECH", 16, 4, 0),
+                                                        ("5/7 POLY", 7, 5, 0),
+                                                    ] {
+                                                        if ui
+                                                            .small_button(
+                                                                RichText::new(plbl)
+                                                                    .monospace()
+                                                                    .size(8.5)
+                                                                    .color(Color32::WHITE),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Applique ce polyrythme classique sur la piste sélectionnée",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.euclid_steps[sel] = ps;
+                                                            self.euclid_hits[sel] = ph;
+                                                            self.euclid_rot[sel] = pr;
+                                                            euclid_apply = Some(sel);
+                                                        }
+                                                    }
                                                 });
-                                                ui.add_space(4.0);
-                                                ui.columns(2, |cols| {
-                                                    for (col_idx, group) in
-                                                        [e_left, e_right].iter().enumerate()
-                                                    {
-                                                        for &(t_idx, name, col) in group {
+                                                ui.add_space(5.0);
+
+                                                ui.horizontal(|ui| {
+                                                    // Colonne gauche : Anneau Sonar Euclidien circulaire live
+                                                    let sel = self.euclid_selected.min(7);
+                                                    let (_, sel_name, sel_col) = e_tracks[sel];
+                                                    let s_len = self.euclid_steps[sel].clamp(2, 16);
+                                                    let s_hits = self.euclid_hits[sel].min(s_len);
+                                                    let s_rot = self.euclid_rot[sel] % s_len;
+                                                    let s_mask =
+                                                        euclidean_mask(s_hits, s_len, s_rot);
+                                                    ui.vertical(|ui| {
+                                                        draw_euclid_ring(
+                                                            ui,
+                                                            sel_name.trim(),
+                                                            s_len,
+                                                            s_mask,
+                                                            cur_step,
+                                                            sel_col,
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "E({s_hits},{s_len}) +{s_rot} {}%",
+                                                                self.euclid_prob[sel]
+                                                            ))
+                                                            .monospace()
+                                                            .size(8.5)
+                                                            .color(sel_col),
+                                                        );
+                                                    });
+                                                    ui.add_space(8.0);
+
+                                                    // Colonne droite : 8 pistes avec STEPS (S-/S+), PULSES (H-/H+), ROTATE (R-/R+) et PROB (P%)
+                                                    ui.vertical(|ui| {
+                                                        for &(t_idx, name, col) in &e_tracks {
+                                                            let is_sel =
+                                                                self.euclid_selected == t_idx;
                                                             let targeted =
                                                                 self.euclid_track_targeted(t_idx);
                                                             let row_col = if targeted {
@@ -3931,64 +4102,129 @@ impl eframe::App for LeVigilantApp {
                                                             } else {
                                                                 TEXT_MUTED
                                                             };
-                                                            cols[col_idx].horizontal(|ui| {
-                                                                ui.label(
-                                                                    RichText::new(name)
-                                                                        .monospace()
-                                                                        .strong()
-                                                                        .size(9.5)
-                                                                        .color(row_col),
-                                                                );
-                                                                let h = self.euclid_hits[t_idx]
-                                                                    .min(len_u8);
-                                                                let r =
-                                                                    self.euclid_rot[t_idx] % len_u8;
+                                                            let st_len = self.euclid_steps[t_idx]
+                                                                .clamp(2, 16);
+                                                            let h =
+                                                                self.euclid_hits[t_idx].min(st_len);
+                                                            let r =
+                                                                self.euclid_rot[t_idx] % st_len;
+                                                            let p = self.euclid_prob[t_idx];
+                                                            ui.horizontal(|ui| {
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        is_sel,
+                                                                        RichText::new(name)
+                                                                            .monospace()
+                                                                            .strong()
+                                                                            .size(9.0)
+                                                                            .color(row_col),
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        "Sélectionner sur l'anneau Sonar",
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    self.euclid_selected = t_idx;
+                                                                }
                                                                 ui.label(
                                                                     RichText::new(format!(
-                                                                        "E({h:>2},{len_u8})+{r:<2}"
+                                                                        "E({h:>2},{st_len:<2})+{r:<2}"
                                                                     ))
                                                                     .monospace()
-                                                                    .size(9.0)
+                                                                    .size(8.5)
                                                                     .color(if targeted {
                                                                         Color32::WHITE
                                                                     } else {
                                                                         TEXT_MUTED
                                                                     }),
                                                                 );
+                                                                if ui.small_button("S-").clicked() {
+                                                                    self.euclid_selected = t_idx;
+                                                                    self.euclid_steps[t_idx] =
+                                                                        st_len
+                                                                            .saturating_sub(1)
+                                                                            .max(2);
+                                                                    self.euclid_hits[t_idx] = self
+                                                                        .euclid_hits[t_idx]
+                                                                        .min(
+                                                                            self.euclid_steps
+                                                                                [t_idx],
+                                                                        );
+                                                                    euclid_apply = Some(t_idx);
+                                                                }
+                                                                if ui.small_button("S+").clicked() {
+                                                                    self.euclid_selected = t_idx;
+                                                                    self.euclid_steps[t_idx] =
+                                                                        (st_len + 1).min(16);
+                                                                    euclid_apply = Some(t_idx);
+                                                                }
                                                                 if ui.small_button("H-").clicked() {
+                                                                    self.euclid_selected = t_idx;
                                                                     self.euclid_hits[t_idx] =
                                                                         h.saturating_sub(1);
                                                                     euclid_apply = Some(t_idx);
                                                                 }
                                                                 if ui.small_button("H+").clicked() {
+                                                                    self.euclid_selected = t_idx;
                                                                     self.euclid_hits[t_idx] =
-                                                                        (h + 1).min(len_u8);
+                                                                        (h + 1).min(st_len);
                                                                     euclid_apply = Some(t_idx);
                                                                 }
                                                                 if ui.small_button("R-").clicked() {
+                                                                    self.euclid_selected = t_idx;
                                                                     self.euclid_rot[t_idx] =
-                                                                        (r + len_u8 - 1) % len_u8;
+                                                                        (r + st_len - 1) % st_len;
                                                                     euclid_apply = Some(t_idx);
                                                                 }
                                                                 if ui.small_button("R+").clicked() {
+                                                                    self.euclid_selected = t_idx;
                                                                     self.euclid_rot[t_idx] =
-                                                                        (r + 1) % len_u8;
+                                                                        (r + 1) % st_len;
+                                                                    euclid_apply = Some(t_idx);
+                                                                }
+                                                                if ui
+                                                                    .small_button(
+                                                                        RichText::new(format!(
+                                                                            "{p:>3}%"
+                                                                        ))
+                                                                        .monospace()
+                                                                        .size(8.5)
+                                                                        .color(if p < 100 {
+                                                                            AMBER_GOLD
+                                                                        } else {
+                                                                            TEXT_MUTED
+                                                                        }),
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        "Probabilité de déclenchement par mesure (100/75/50/25%)",
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    self.euclid_selected = t_idx;
+                                                                    self.euclid_prob[t_idx] =
+                                                                        match p {
+                                                                            100 => 75,
+                                                                            75 => 50,
+                                                                            50 => 25,
+                                                                            _ => 100,
+                                                                        };
                                                                     euclid_apply = Some(t_idx);
                                                                 }
                                                                 if ui
                                                                     .small_button(
                                                                         RichText::new("SET")
                                                                             .monospace()
-                                                                            .size(9.0)
+                                                                            .size(8.5)
                                                                             .color(row_col),
                                                                     )
                                                                     .clicked()
                                                                 {
+                                                                    self.euclid_selected = t_idx;
                                                                     euclid_apply = Some(t_idx);
                                                                 }
                                                             });
                                                         }
-                                                    }
+                                                    });
                                                 });
                                             });
                                     }

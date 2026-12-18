@@ -169,10 +169,17 @@ impl SamplerCore {
     /// Mixes all active sample slots additively into stereo `out_l` / `out_r`.
     pub fn render_add(&mut self, out_l: &mut [f32], out_r: &mut [f32], host_sr: f32) {
         let n = out_l.len().min(out_r.len());
-        let master = self.master_gain;
-        if master < 1e-4 {
+        if self.master_gain < 1e-4 {
             return;
         }
+        // Auto-gain polyphonique (1 / sqrt(voies actives)) : garde un mix propre et musical même avec 4 samples simultanés !
+        let active_cnt = (0..MAX_SAMPLE_SLOTS)
+            .filter(|&s| self.playing[s] && self.slots[s].is_some())
+            .count();
+        if active_cnt == 0 {
+            return;
+        }
+        let master = self.master_gain / (active_cnt as f32).sqrt();
         for s in 0..MAX_SAMPLE_SLOTS {
             if !self.playing[s] {
                 continue;

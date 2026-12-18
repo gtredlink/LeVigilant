@@ -430,6 +430,104 @@ pub fn draw_phosphor_scope(ui: &mut egui::Ui, view: ScopeView<'_>) {
     );
 }
 
+/// Anneau Sonar Euclidien circulaire (façon JIANT FM + console SNLE) :
+/// affiche `steps` pas en cercle, relie les `hits` actifs en polygone géométrique et suit la tête de lecture.
+pub fn draw_euclid_ring(
+    ui: &mut egui::Ui,
+    title: &str,
+    steps: u8,
+    mask: u16,
+    cur_step: usize,
+    accent: Color32,
+) {
+    let size = 104.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let center = rect.center();
+    let radius = size * 0.38;
+    let n = (steps.clamp(2, 16)) as usize;
+
+    painter.rect_filled(rect, 4.0, Color32::from_rgb(7, 12, 17));
+    painter.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0, Color32::from_rgb(28, 52, 66)),
+        egui::StrokeKind::Inside,
+    );
+    // Réticule sonar concentrique
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(1.0, Color32::from_rgb(24, 46, 58)),
+    );
+    painter.circle_stroke(
+        center,
+        radius * 0.55,
+        Stroke::new(0.8, Color32::from_rgb(16, 30, 38)),
+    );
+
+    let mut active_pts: Vec<Pos2> = Vec::with_capacity(n);
+    let step_pos = |i: usize| -> Pos2 {
+        let ang = -std::f32::consts::FRAC_PI_2 + (i as f32 / n as f32) * std::f32::consts::TAU;
+        Pos2::new(center.x + ang.cos() * radius, center.y + ang.sin() * radius)
+    };
+
+    for i in 0..n {
+        if (mask & (1u16 << i)) != 0 {
+            active_pts.push(step_pos(i));
+        }
+    }
+
+    // Polygone euclidien reliant les impulsions actives
+    if active_pts.len() >= 2 {
+        let poly_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 155);
+        for k in 0..active_pts.len() {
+            let a = active_pts[k];
+            let b = active_pts[(k + 1) % active_pts.len()];
+            painter.line_segment([a, b], Stroke::new(1.3, poly_col));
+        }
+    }
+
+    // Points des pas + tête de lecture active
+    let ph = cur_step % n;
+    for i in 0..n {
+        let p = step_pos(i);
+        let active = (mask & (1u16 << i)) != 0;
+        let is_ph = i == ph;
+        if is_ph {
+            painter.line_segment(
+                [center, p],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 90)),
+            );
+        }
+        let r = if is_ph {
+            4.2
+        } else if active {
+            3.2
+        } else {
+            1.8
+        };
+        let col = if is_ph && active {
+            Color32::WHITE
+        } else if is_ph {
+            AMBER_GOLD
+        } else if active {
+            accent
+        } else {
+            Color32::from_rgb(46, 66, 80)
+        };
+        painter.circle_filled(p, r, col);
+    }
+
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        title,
+        FontId::monospace(8.5),
+        accent,
+    );
+}
+
 /// Dessine la matrice de gates / CV 4 pistes défilante (style analyseur logique).
 pub fn draw_gate_matrix(ui: &mut egui::Ui, width: f32, gate_history: &VecDeque<[f32; 4]>) {
     let desired = Vec2::new(width, 138.0);
