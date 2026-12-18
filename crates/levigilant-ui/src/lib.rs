@@ -4319,7 +4319,7 @@ impl eframe::App for LeVigilantApp {
                     };
                     let label = HUMAN_NAMES.get(i).copied().unwrap_or("MODULE");
 
-                    egui::Frame::group(ui.style())
+                    let card_resp = egui::Frame::group(ui.style())
                         .fill(if selected {
                             Color32::from_rgb(20, 31, 43)
                         } else {
@@ -4362,10 +4362,13 @@ impl eframe::App for LeVigilantApp {
                                         }
                                     }
                                 });
-                                let (vu_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new((card_w - 6.0).max(90.0), 3.5),
-                                    egui::Sense::hover(),
+                                let (vu_rect, vu_resp) = ui.allocate_exact_size(
+                                    Vec2::new((card_w - 6.0).max(90.0), 5.0),
+                                    egui::Sense::click(),
                                 );
+                                if vu_resp.clicked() {
+                                    page_req = Some(i);
+                                }
                                 ui.painter().rect_filled(
                                     vu_rect,
                                     2.0,
@@ -4373,11 +4376,16 @@ impl eframe::App for LeVigilantApp {
                                 );
                                 let fill = Rect::from_min_size(
                                     vu_rect.min,
-                                    Vec2::new(vu_rect.width() * peak.clamp(0.0, 1.0), 3.5),
+                                    Vec2::new(vu_rect.width() * peak.clamp(0.0, 1.0), 5.0),
                                 );
                                 ui.painter().rect_filled(fill, 2.0, accent);
                             });
                         });
+                    if card_resp.response.interact(egui::Sense::click()).clicked()
+                        && mute_req.is_none()
+                    {
+                        page_req = Some(i);
+                    }
 
                     if i + 1 < specs_count {
                         draw_cable_connector(ui, peak, accent);
@@ -4406,10 +4414,19 @@ impl eframe::App for LeVigilantApp {
             let mut do_revert = false;
             let mut do_probe = None;
 
+            let active_track_name = HUMAN_NAMES.get(active_idx).copied().unwrap_or("TRACK");
             egui::Frame::group(ui.style())
                 .fill(PANEL_DARK)
-                .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                .stroke(egui::Stroke::new(1.0, active_accent))
                 .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("K1-K4 // {active_track_name}"))
+                            .monospace()
+                            .strong()
+                            .size(10.0)
+                            .color(active_accent),
+                    );
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let page = self.bank.current_mut();
                         for i in 0..4 {

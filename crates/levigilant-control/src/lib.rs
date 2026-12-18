@@ -155,10 +155,10 @@ impl ControlBank {
         let p_clock = ParameterPage {
             title: "N0 CLOCK".to_string(),
             slots: [
-                EncoderSlot::node_param("DENSITY", NodeId(0), 0, 0.55),
-                EncoderSlot::node_param("MUTATE", NodeId(0), 1, 0.14),
-                EncoderSlot::node_param("SWING", NodeId(0), 2, 0.28),
-                EncoderSlot::node_param("SEED", NodeId(0), 3, 0.37),
+                EncoderSlot::node_param("GROOVE", NodeId(0), 0, 0.65),
+                EncoderSlot::node_param("SWING", NodeId(0), 1, 0.15),
+                EncoderSlot::node_param("OCTAVE", NodeId(0), 2, 0.50),
+                EncoderSlot::node_param("SEED", NodeId(0), 3, 0.50),
                 m0[0].clone(),
                 m0[1].clone(),
                 m0[2].clone(),
@@ -169,10 +169,10 @@ impl ControlBank {
         let p_fm = ParameterPage {
             title: "N1 VOICE".to_string(),
             slots: [
-                EncoderSlot::node_param("VOICE", NodeId(1), 0, 0.25),
+                EncoderSlot::node_param("COLOR", NodeId(1), 0, 0.55),
                 EncoderSlot::node_param("FILTER", NodeId(1), 1, 0.52),
-                EncoderSlot::node_param("DECAY", NodeId(1), 2, 0.52),
-                EncoderSlot::node_param("GAIN", NodeId(1), 3, 0.68),
+                EncoderSlot::node_param("DECAY", NodeId(1), 2, 0.58),
+                EncoderSlot::node_param("GAIN", NodeId(1), 3, 0.85),
                 m0[0].clone(),
                 m0[1].clone(),
                 m0[2].clone(),
