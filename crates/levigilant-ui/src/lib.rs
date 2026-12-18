@@ -2784,6 +2784,13 @@ impl eframe::App for LeVigilantApp {
         self.update_live_automation();
         ctx.request_repaint();
 
+        // Raccourci global Play / Stop sur la touche Espace (hors saisie texte, consommé pour éviter un double-clic sur le bouton focalisé)
+        if !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+        {
+            self.dispatch_command(ControlCommand::SetPlaying(!self.kernel.playing));
+        }
+
         // Glisser-déposer natif de fichiers .wav n'importe où sur la fenêtre -> Sampler WAV !
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
             i.raw
