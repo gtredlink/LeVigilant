@@ -10,42 +10,53 @@ use std::f32::consts::PI;
 use eframe::egui;
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
-pub const BG_OBSIDIAN: Color32 = Color32::from_rgb(9, 13, 18);
-pub const PANEL_DARK: Color32 = Color32::from_rgb(15, 21, 29);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(33, 46, 61);
+pub const BG_OBSIDIAN: Color32 = Color32::from_rgb(6, 11, 17);
+pub const PANEL_DARK: Color32 = Color32::from_rgb(11, 20, 30);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(28, 52, 72);
 pub const NEON_MINT: Color32 = Color32::from_rgb(59, 245, 192);
-pub const NEON_CYAN: Color32 = Color32::from_rgb(82, 185, 255);
-pub const AMBER_GOLD: Color32 = Color32::from_rgb(245, 190, 75);
+pub const NEON_CYAN: Color32 = Color32::from_rgb(72, 198, 255);
+pub const AMBER_GOLD: Color32 = Color32::from_rgb(245, 186, 68);
 pub const NEON_MAGENTA: Color32 = Color32::from_rgb(240, 92, 158);
 pub const ALERT_RED: Color32 = Color32::from_rgb(245, 78, 88);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(132, 154, 178);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(122, 152, 176);
 
-/// Applique le thème sombre cyber-modulaire haute précision.
+/// Applique le thème console navale / SNLE LeVigilant (acier abyssal, chanfreins tactiques,
+/// boutons rétro-éclairés façon pupitre de sous-marin et lueurs sonar).
 pub fn apply_cyber_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_OBSIDIAN;
-    visuals.window_fill = PANEL_DARK;
-    visuals.extreme_bg_color = Color32::from_rgb(6, 9, 13);
-    visuals.faint_bg_color = Color32::from_rgb(18, 25, 34);
+    visuals.window_fill = Color32::from_rgb(8, 16, 25);
+    visuals.window_stroke = Stroke::new(1.2, Color32::from_rgb(36, 72, 98));
+    visuals.window_corner_radius = CornerRadius::same(3);
+    visuals.menu_corner_radius = CornerRadius::same(3);
+    visuals.extreme_bg_color = Color32::from_rgb(4, 8, 13);
+    visuals.faint_bg_color = Color32::from_rgb(13, 24, 35);
 
     visuals.widgets.noninteractive.bg_fill = PANEL_DARK;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(3);
 
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(21, 30, 41);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(42, 58, 76));
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
+    // Boutons tactiques de console navale (bords nets, acier sombre, liseré sonar)
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(15, 29, 43);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(13, 25, 37);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(36, 68, 92));
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(28, 41, 56);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, NEON_MINT);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(20, 42, 58);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(18, 38, 52);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2, NEON_MINT);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(24, 52, 50);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2, NEON_MINT);
-    visuals.widgets.active.corner_radius = CornerRadius::same(5);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(18, 56, 54);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5, NEON_MINT);
+    visuals.widgets.active.corner_radius = CornerRadius::same(2);
 
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(59, 245, 192, 42);
-    visuals.selection.stroke = Stroke::new(1.0, NEON_MINT);
+    visuals.widgets.open.bg_fill = Color32::from_rgb(14, 36, 50);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.2, NEON_CYAN);
+    visuals.widgets.open.corner_radius = CornerRadius::same(2);
+
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(59, 245, 192, 46);
+    visuals.selection.stroke = Stroke::new(1.2, NEON_MINT);
 
     ctx.set_visuals(visuals);
 }
@@ -242,9 +253,16 @@ pub fn draw_rotary_encoder(
         painter.add(Shape::line(active_pts, Stroke::new(3.0, accent)));
     }
 
-    // Corps central du bouton + aiguille
-    painter.circle_filled(center, 15.5, Color32::from_rgb(12, 17, 23));
-    painter.circle_stroke(center, 15.5, Stroke::new(1.0, BORDER_SUBTLE));
+    // Corps central du manomètre / encodeur naval + graduations radiales
+    for t in 0..=8 {
+        let a = start_angle + sweep * (t as f32 / 8.0);
+        let p0 = Pos2::new(center.x + a.cos() * 23.0, center.y + a.sin() * 23.0);
+        let p1 = Pos2::new(center.x + a.cos() * 25.5, center.y + a.sin() * 25.5);
+        painter.line_segment([p0, p1], Stroke::new(1.0, Color32::from_rgb(42, 72, 94)));
+    }
+    painter.circle_filled(center, 15.5, Color32::from_rgb(9, 17, 25));
+    painter.circle_stroke(center, 15.5, Stroke::new(1.2, BORDER_SUBTLE));
+    painter.circle_filled(center, 2.2, Color32::from_rgb(40, 74, 96));
 
     let needle_angle = start_angle + sweep * v;
     let p_in = Pos2::new(

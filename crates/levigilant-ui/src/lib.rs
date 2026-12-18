@@ -2374,10 +2374,10 @@ impl eframe::App for LeVigilantApp {
 
                     let probe_label = match self.probe_node {
                         Some(id) => format!(
-                            "PROBE {}",
+                            "SONAR PROBE {}",
                             HUMAN_NAMES.get(id.0 as usize).copied().unwrap_or("NODE")
                         ),
-                        None => "MASTER L/R".to_string(),
+                        None => "SONAR // MASTER L/R".to_string(),
                     };
 
                     match self.view_tab {
