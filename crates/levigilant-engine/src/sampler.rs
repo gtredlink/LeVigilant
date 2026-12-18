@@ -204,8 +204,10 @@ impl SamplerCore {
             return;
         }
 
-        let mut bus_l = [0.0f32; 256];
-        let mut bus_r = [0.0f32; 256];
+        let mut shell_l = [0.0f32; 256];
+        let mut shell_r = [0.0f32; 256];
+        let mut cym_l = [0.0f32; 256];
+        let mut cym_r = [0.0f32; 256];
         // Subtle natural studio kit panorama when Drum Bus Punch is active (Kick/Snare center, Hat L, Crash/China R)
         const PAN_L: [f32; MAX_SAMPLE_SLOTS] = [1.0, 1.0, 1.08, 0.84];
         const PAN_R: [f32; MAX_SAMPLE_SLOTS] = [1.0, 1.0, 0.88, 1.14];
@@ -228,6 +230,12 @@ impl SamplerCore {
             let gl = self.gain[s] * if use_pan { PAN_L[s] } else { 1.0 };
             let gr = self.gain[s] * if use_pan { PAN_R[s] } else { 1.0 };
             let mut pos = self.play_pos[s];
+            // Slots 0-1 (Kick/Snare shells) go into the punch bus; Slots 2-3 (Hats/Crash) stay clean so cymbals NEVER pump!
+            let (dst_l, dst_r) = if s < 2 || !use_pan {
+                (&mut shell_l, &mut shell_r)
+            } else {
+                (&mut cym_l, &mut cym_r)
+            };
 
             for i in 0..n {
                 let idx = pos as usize;
@@ -239,8 +247,8 @@ impl SamplerCore {
                 let next = (idx + 1).min(len - 1);
                 let l = buf.left[idx] + (buf.left[next] - buf.left[idx]) * frac;
                 let r = buf.right[idx] + (buf.right[next] - buf.right[idx]) * frac;
-                bus_l[i] += l * gl;
-                bus_r[i] += r * gr;
+                dst_l[i] += l * gl;
+                dst_r[i] += r * gr;
                 pos += ratio;
             }
             self.play_pos[s] = pos;
@@ -249,11 +257,10 @@ impl SamplerCore {
         let master = self.master_gain;
         let punch = self.punch_drive;
         for i in 0..n {
-            let mut sl = bus_l[i];
-            let mut sr = bus_r[i];
+            let mut sl = shell_l[i];
+            let mut sr = shell_r[i];
             if punch > 0.02 {
-                // Parallel Studio Drum Bus Compressor + API/Tape Saturation:
-                // Lifts acoustic kick/snare RMS body massively while keeping razor-sharp transients!
+                // Parallel Studio Drum Bus Compressor + API/Tape Saturation on Kick/Snare shells ONLY!
                 let lvl = sl.abs().max(sr.abs());
                 let coeff = if lvl > self.bus_env { 0.06 } else { 0.0009 };
                 self.bus_env += (lvl - self.bus_env) * coeff;
@@ -267,7 +274,10 @@ impl SamplerCore {
                 sl = sl * (1.0 - punch * 0.65) + sat_l * (punch * 1.18);
                 sr = sr * (1.0 - punch * 0.65) + sat_r * (punch * 1.18);
             }
-            // Gentle safety glue when 3-4 loud hits stack simultaneously (never crushes quiet tails)
+            // Add clean, uncompressed overheads/cymbals at balanced studio level
+            sl += cym_l[i] * 0.50;
+            sr += cym_r[i] * 0.50;
+            // Gentle safety glue when loud hits stack simultaneously
             let soft = |x: f32| {
                 let x2 = x * x;
                 x * (27.0 + x2) / (27.0 + 9.0 * x2)

@@ -997,31 +997,31 @@ impl RealtimeCore {
                                 }
                             }
                             2 => {
-                                // Hats / Ride : accents dynamiques sur temps forts
-                                if (s16 & 3) == 0 { 0.78 } else { 0.54 }
+                                // Hats / Ride : assis proprement derrière guitares & caisse claire
+                                if (s16 & 3) == 0 { 0.42 } else { 0.28 }
                             }
                             _ => {
-                                // Crash / China : impact explosif mesure 1 temps 1 + accents breakdown programmés
+                                // Crash / China : accent contrôlé (jamais envahissant)
                                 if bar == 0 && s16 == 0 {
                                     fire = true;
-                                    0.92
+                                    0.44
                                 } else {
-                                    0.76
+                                    0.32
                                 }
                             }
                         }
                     } else {
                         match s {
                             0 => 1.00,
-                            1 => 0.95,
+                            1 => 0.96,
                             2 => {
                                 if (s16 & 1) == 0 {
-                                    0.76
+                                    0.46
                                 } else {
-                                    0.56
+                                    0.32
                                 }
                             }
-                            _ => 0.80,
+                            _ => 0.42,
                         }
                     };
                     if fire {

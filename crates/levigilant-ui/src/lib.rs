@@ -2240,9 +2240,9 @@ impl LeVigilantApp {
         let local_auto: Option<(&str, [u16; 4])> = match p.category {
             PresetCategory::MetalCore => {
                 let crash_mask = if p.name.contains("Breakdown") || p.name.contains("Djent") {
-                    (1 << 0) | (1 << 4) | (1 << 8) | (1 << 12) // Heavy Breakdown China/Crash quarter pulse!
+                    (1 << 0) | (1 << 8) // Breakdown Crash/China sur temps 1 & 3 (jamais spammé!)
                 } else {
-                    (1 << 0) | (1 << 8)
+                    1 << 0 // Impact Crash propre sur le temps 1 uniquement
                 };
                 Some((
                     "AVL-Metal",
@@ -2250,7 +2250,7 @@ impl LeVigilantApp {
                         p.kick_mask,  // S1: Studio Pearl 22" Kick (RT sample-accurate!)
                         p.snare_mask, // S2: Studio PorkPie Snare (RT sample-accurate!)
                         p.hat_mask,   // S3: Sabian Rock Semi-Open Hat
-                        crash_mask,   // S4: Sabian AA 16" Crash / Breakdown accent
+                        crash_mask,   // S4: Sabian AA 16" Crash dosé
                     ],
                 ))
             }

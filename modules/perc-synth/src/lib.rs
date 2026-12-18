@@ -337,7 +337,8 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             let n2 = next_noise(st);
             let hp_hat = n2 - st.hat_hp_prev * if st.kit == 6 { 0.75 } else { 0.92 };
             st.hat_hp_prev = n2;
-            let mut hat_s = hp_hat * st.hat_env * st.hat_vel * st.hat_lvl * 0.52;
+            let hat_scale = if st.kit == 2 { 0.24 } else { 0.52 };
+            let mut hat_s = hp_hat * st.hat_env * st.hat_vel * st.hat_lvl * hat_scale;
             if st.kit == 6 {
                 hat_s = ((hat_s * 14.0) as i32 as f32) / 14.0;
             }
@@ -357,10 +358,10 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             st.tom_env *= 0.9988;
 
             let crash_metal = if st.kit == 2 {
-                // Cymbale China / Crash trashy (inharmoniques métalliques + bruit brillant)
+                // Cymbale China / Crash dosée finement (ne couvre jamais guitares ni batterie acoustique)
                 let ring =
-                    fast_sin(st.snare_ph * TAU * 2.41) * fast_sin(st.snare_ph * TAU * 3.73) * 0.55;
-                (hp_hat * 0.85 + ring) * st.crash_env * 0.68 * st.hat_lvl
+                    fast_sin(st.snare_ph * TAU * 2.41) * fast_sin(st.snare_ph * TAU * 3.73) * 0.32;
+                (hp_hat * 0.85 + ring) * st.crash_env * 0.22 * st.hat_lvl
             } else {
                 hp_hat * st.crash_env * 0.42 * st.hat_lvl
             };
