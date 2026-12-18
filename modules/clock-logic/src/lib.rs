@@ -317,6 +317,11 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             }
             let seq_pitch_hz = STYLE_NOTES[style][bar][note_slot] * oct_mul * oct_jump;
 
+            let bit = 1u16 << s16;
+            let is_kick = (st.kick_mask & bit) != 0;
+            let is_snare = (st.snare_mask & bit) != 0;
+            let is_hat = (st.hat_mask & bit) != 0;
+
             // Priorité : 1) Note live (Clavier PC / MIDI / FM-1 / Sound Lab)
             //            2) Arpégiateur 8 algorithmes (si arp_mode > 0)
             //            3) Mélodie utilisateur quantifiée sur la boucle 16 pas
@@ -408,6 +413,69 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                 } else {
                     (seq_pitch_hz, 0.0)
                 }
+            } else if style == 6 {
+                // ===== METAL DROP-C (ARCHITECTS / GOJIRA / KORN / METALLICA) =====
+                // Verrouille la guitare rythmique sur le `kick_mask` avec vrais silences palm-mute !
+                // Si double-pédale continue (Thrash 0xFFFF), joue un vrai galop thrash (0, 2, 3) !
+                let is_thrash_full = st.kick_mask == 0xFFFF;
+                let chug_step = if is_thrash_full {
+                    matches!(s16 & 3, 0 | 2 | 3)
+                } else {
+                    is_kick
+                };
+                // Progression Drop-C authentique sur 4 mesures (pédale C2 + seconde mineure Db2 + triton F#2 + descente Bb1/Ab1)
+                let riff_hz: f32 = match bar {
+                    0 => {
+                        if s16 >= 13 {
+                            69.30 // Db2 (tension Phrygienne!)
+                        } else {
+                            65.41 // C2 (corde à vide Drop-C)
+                        }
+                    }
+                    1 => {
+                        if s16 >= 12 {
+                            69.30 // Db2
+                        } else if s16 >= 10 {
+                            77.78 // Eb2
+                        } else {
+                            65.41 // C2
+                        }
+                    }
+                    2 => {
+                        if s16 == 10 || s16 == 11 {
+                            92.50 // F#2 (triton Metalcore!)
+                        } else if s16 >= 12 {
+                            69.30 // Db2
+                        } else if s16 < 4 {
+                            58.27 // Bb1
+                        } else {
+                            65.41 // C2
+                        }
+                    }
+                    _ => {
+                        if s16 < 4 {
+                            58.27 // Bb1
+                        } else if s16 < 8 {
+                            65.41 // C2
+                        } else if s16 < 12 {
+                            69.30 // Db2
+                        } else {
+                            77.78 // Eb2 -> résout sur C2 !
+                        }
+                    }
+                };
+                // Gate serré : 0.68 sur note accentuée, 0.48 sur chug rapide -> vrai palm-mute + silence net !
+                let gate_len = if s16 >= 10 && riff_hz > 66.0 {
+                    0.78
+                } else {
+                    0.50
+                };
+                let g = if st.energy >= 0.08 && chug_step && phase_in_step < gate_len {
+                    1.0
+                } else {
+                    0.0
+                };
+                (riff_hz, g)
             } else {
                 let g = if st.energy < 0.08 {
                     0.0
@@ -424,11 +492,6 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                 };
                 (seq_pitch_hz, g)
             };
-
-            let bit = 1u16 << s16;
-            let is_kick = (st.kick_mask & bit) != 0;
-            let is_snare = (st.snare_mask & bit) != 0;
-            let is_hat = (st.hat_mask & bit) != 0;
 
             // Turnaround musical automatique en fin de 4e mesure (bar == 3, pas 13..15)
             // pour que les boucles respirent comme un vrai batteur / groovebox pro !

@@ -361,7 +361,7 @@ pub const PRESETS: &[MusicalPreset] = &[
         category: PresetCategory::MetalCore,
         name: "7/8 Nu-Metal Groove",
         subtitle: "Odd 7/8 (14-step) bouncing groove, heavy Drop-C riffs & syncopated kick",
-        bpm: 118.0,
+        bpm: 116.0,
         auto_arrange: false,
         mute_drums: false,
         meter_7_8: true, // 14 pas = 7/8 !
@@ -369,7 +369,7 @@ pub const PRESETS: &[MusicalPreset] = &[
         lead_engine: 2, // Karplus-Strong Guitar
         drum_kit: 2,    // Rock/Metal Kit
         kick_mask: steps(&[0, 2, 6, 8, 10]),
-        snare_mask: steps(&[4, 12]),
+        snare_mask: steps(&[4, 11]),
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12]),
         mix: [0.98, 0.24, 0.14],
         macros: [0.92, 0.80, 0.76, 0.46],

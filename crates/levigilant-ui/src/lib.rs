@@ -1355,10 +1355,36 @@ impl LeVigilantApp {
                         continue;
                     }
                     if (self.sample_masks[s] & bit) != 0 {
-                        let _ = self.cmd_tx.push(AudioCommand::TriggerSample {
-                            slot: s,
-                            gain: 0.90,
-                        });
+                        // Humanisation batteur studio : alternance pied D/G sur double-kick rapide, snare pleine puissance, hats dynamiques
+                        let prev_bit = 1u16 << (cur_step.wrapping_sub(1) & 15);
+                        let is_consecutive = (self.sample_masks[s] & prev_bit) != 0;
+                        let vel = match s {
+                            0 => {
+                                if is_consecutive && (cur_step & 1) == 1 {
+                                    0.78 // Pied gauche légèrement plus doux sur double-pédale 16e
+                                } else {
+                                    1.00
+                                }
+                            }
+                            1 => 1.00, // Snare / Clap bien claquante
+                            2 => {
+                                if cur_step.is_multiple_of(4) {
+                                    0.82
+                                } else {
+                                    0.60 // Hi-Hat naturel (accents sur les temps)
+                                }
+                            }
+                            _ => {
+                                if cur_step == 0 {
+                                    0.88 // Crash / accent temps 1
+                                } else {
+                                    0.74
+                                }
+                            }
+                        };
+                        let _ = self
+                            .cmd_tx
+                            .push(AudioCommand::TriggerSample { slot: s, gain: vel });
                     }
                 }
             }
@@ -1772,14 +1798,32 @@ impl LeVigilantApp {
 
         match p.category {
             PresetCategory::MetalCore => {
-                self.fx_rack[0] = 0.36; // Saturation ampli sèche & mordante
+                self.fx_rack[0] = 0.28; // Chaleur console / bus guitare
                 self.sampler_gain = 1.0;
                 let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.0));
+                if loaded_local {
+                    // 100 % vraie batterie acoustique studio AVL-Metal + ZÉRO pad synthé qui bave !
+                    self.dispatch_command(ControlCommand::SetNodeMuted {
+                        node: NodeId(3),
+                        muted: true,
+                    });
+                    self.dispatch_command(ControlCommand::SetNodeMuted {
+                        node: NodeId(2),
+                        muted: true,
+                    });
+                }
             }
             PresetCategory::RockPostPunk => {
-                self.fx_rack[0] = 0.24; // Drive analogique rock
+                self.fx_rack[0] = 0.20; // Drive analogique rock
                 self.sampler_gain = 0.96;
                 let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.96));
+                if loaded_local {
+                    // 100 % vraie batterie acoustique studio AVL-Rock (Ludwig 26" + Pearl Snare + Zildjian) !
+                    self.dispatch_command(ControlCommand::SetNodeMuted {
+                        node: NodeId(3),
+                        muted: true,
+                    });
+                }
             }
             PresetCategory::LoFiBoomBap => {
                 self.fx_rack[2] = 0.22; // Grain 12-bit subtil
