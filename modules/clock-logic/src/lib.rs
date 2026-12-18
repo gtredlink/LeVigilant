@@ -464,12 +464,10 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                         }
                     }
                 };
-                // Gate serré : 0.68 sur note accentuée, 0.48 sur chug rapide -> vrai palm-mute + silence net !
-                let gate_len = if s16 >= 10 && riff_hz > 66.0 {
-                    0.78
-                } else {
-                    0.50
-                };
+                // Gate ultra-serré sur les chugs rapides (0.38 = vrais silences palm-mute Metalcore!)
+                // vs 0.84 sur les power chords dissonants (Db2 / F#2 / Eb2) qui résonnent !
+                let is_open_accent = riff_hz > 66.5 || (s16 == 8 && bar == 2);
+                let gate_len = if is_open_accent { 0.84 } else { 0.38 };
                 let g = if st.energy >= 0.08 && chug_step && phase_in_step < gate_len {
                     1.0
                 } else {
@@ -499,7 +497,8 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                 bar == 3 && st.energy > 0.45 && (s16 == 13 || s16 == 15) && !is_kick;
             let is_turnaround_kick = bar == 3 && st.energy > 0.65 && s16 == 14;
 
-            let is_rock_crash = (style == 2 || style == 6) && bar == 0 && s16 == 0;
+            let is_rock_crash = (style == 2 || style == 6)
+                && ((bar == 0 && s16 == 0) || (style == 6 && bar == 2 && s16 == 0));
             let is_rock_tom = (style == 2 || style == 6)
                 && bar == 3
                 && (s16 == 12 || s16 == 13 || s16 == 14 || s16 == 15);

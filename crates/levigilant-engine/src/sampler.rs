@@ -27,10 +27,23 @@ impl SampleBuffer {
     }
 }
 
-/// Decodes a standard RIFF/WAVE file (PCM 16-bit, PCM 24-bit, or IEEE Float 32-bit, mono/stereo).
+/// Decodes a standard RIFF/WAVE file (PCM 16-bit, PCM 24-bit, or IEEE Float 32-bit, mono/stereo)
+/// and auto-normalizes quiet acoustic recordings to -0.5 dBFS for full studio headroom.
 pub fn decode_wav_file(path: &Path) -> Result<SampleBuffer, String> {
     let bytes = fs::read(path).map_err(|e| format!("read error: {e}"))?;
-    decode_wav_bytes(&bytes)
+    let mut buf = decode_wav_bytes(&bytes)?;
+    let mut peak = 0.0f32;
+    for (&l, &r) in buf.left.iter().zip(buf.right.iter()) {
+        peak = peak.max(l.abs()).max(r.abs());
+    }
+    if peak > 0.01 && peak < 0.92 {
+        let norm = 0.94 / peak;
+        for (l, r) in buf.left.iter_mut().zip(buf.right.iter_mut()) {
+            *l = (*l * norm).clamp(-1.0, 1.0);
+            *r = (*r * norm).clamp(-1.0, 1.0);
+        }
+    }
+    Ok(buf)
 }
 
 /// Decodes WAV bytes from memory (unit-testable without disk I/O).
@@ -118,13 +131,15 @@ pub fn decode_wav_bytes(data: &[u8]) -> Result<SampleBuffer, String> {
     })
 }
 
-/// Real-time polyphonic 4-slot sample player (zero allocations during `render_add`).
+/// Real-time polyphonic 4-slot sample player with optional Studio Drum Bus Punch (zero allocations).
 pub struct SamplerCore {
     slots: [Option<Box<SampleBuffer>>; MAX_SAMPLE_SLOTS],
     play_pos: [f64; MAX_SAMPLE_SLOTS],
     playing: [bool; MAX_SAMPLE_SLOTS],
     gain: [f32; MAX_SAMPLE_SLOTS],
     master_gain: f32,
+    punch_drive: f32,
+    bus_env: f32,
 }
 
 impl Default for SamplerCore {
@@ -141,6 +156,8 @@ impl SamplerCore {
             playing: [false; MAX_SAMPLE_SLOTS],
             gain: [0.85; MAX_SAMPLE_SLOTS],
             master_gain: 0.85,
+            punch_drive: 0.0,
+            bus_env: 0.0,
         }
     }
 
@@ -166,20 +183,34 @@ impl SamplerCore {
         self.master_gain = gain.clamp(0.0, 1.5);
     }
 
-    /// Mixes all active sample slots additively into stereo `out_l` / `out_r`.
+    pub fn set_punch_drive(&mut self, drive: f32) {
+        self.punch_drive = drive.clamp(0.0, 1.0);
+    }
+
+    /// Mixes all active sample slots additively into stereo `out_l` / `out_r` with studio drum-bus punch.
     pub fn render_add(&mut self, out_l: &mut [f32], out_r: &mut [f32], host_sr: f32) {
-        let n = out_l.len().min(out_r.len());
+        let n = out_l.len().min(out_r.len()).min(256);
         if self.master_gain < 1e-4 {
             return;
         }
-        // Auto-gain polyphonique (1 / sqrt(voies actives)) : garde un mix propre et musical même avec 4 samples simultanés !
-        let active_cnt = (0..MAX_SAMPLE_SLOTS)
-            .filter(|&s| self.playing[s] && self.slots[s].is_some())
-            .count();
-        if active_cnt == 0 {
+        let mut any_active = false;
+        for s in 0..MAX_SAMPLE_SLOTS {
+            if self.playing[s] && self.slots[s].is_some() {
+                any_active = true;
+                break;
+            }
+        }
+        if !any_active {
             return;
         }
-        let master = self.master_gain / (active_cnt as f32).sqrt();
+
+        let mut bus_l = [0.0f32; 256];
+        let mut bus_r = [0.0f32; 256];
+        // Subtle natural studio kit panorama when Drum Bus Punch is active (Kick/Snare center, Hat L, Crash/China R)
+        const PAN_L: [f32; MAX_SAMPLE_SLOTS] = [1.0, 1.0, 1.08, 0.84];
+        const PAN_R: [f32; MAX_SAMPLE_SLOTS] = [1.0, 1.0, 0.88, 1.14];
+        let use_pan = self.punch_drive > 0.12;
+
         for s in 0..MAX_SAMPLE_SLOTS {
             if !self.playing[s] {
                 continue;
@@ -194,7 +225,8 @@ impl SamplerCore {
                 continue;
             }
             let ratio = (buf.sample_rate as f64) / (host_sr.max(8_000.0) as f64);
-            let g = self.gain[s] * master;
+            let gl = self.gain[s] * if use_pan { PAN_L[s] } else { 1.0 };
+            let gr = self.gain[s] * if use_pan { PAN_R[s] } else { 1.0 };
             let mut pos = self.play_pos[s];
 
             for i in 0..n {
@@ -207,11 +239,41 @@ impl SamplerCore {
                 let next = (idx + 1).min(len - 1);
                 let l = buf.left[idx] + (buf.left[next] - buf.left[idx]) * frac;
                 let r = buf.right[idx] + (buf.right[next] - buf.right[idx]) * frac;
-                out_l[i] += l * g;
-                out_r[i] += r * g;
+                bus_l[i] += l * gl;
+                bus_r[i] += r * gr;
                 pos += ratio;
             }
             self.play_pos[s] = pos;
+        }
+
+        let master = self.master_gain;
+        let punch = self.punch_drive;
+        for i in 0..n {
+            let mut sl = bus_l[i];
+            let mut sr = bus_r[i];
+            if punch > 0.02 {
+                // Parallel Studio Drum Bus Compressor + API/Tape Saturation:
+                // Lifts acoustic kick/snare RMS body massively while keeping razor-sharp transients!
+                let lvl = sl.abs().max(sr.abs());
+                let coeff = if lvl > self.bus_env { 0.06 } else { 0.0009 };
+                self.bus_env += (lvl - self.bus_env) * coeff;
+                let comp_boost = (1.0 + punch * 1.85) / (1.0 + self.bus_env * (1.2 + punch * 2.2));
+                let driven_l = sl * comp_boost;
+                let driven_r = sr * comp_boost;
+                let sat_l =
+                    driven_l * (27.0 + driven_l * driven_l) / (27.0 + 9.0 * driven_l * driven_l);
+                let sat_r =
+                    driven_r * (27.0 + driven_r * driven_r) / (27.0 + 9.0 * driven_r * driven_r);
+                sl = sl * (1.0 - punch * 0.65) + sat_l * (punch * 1.18);
+                sr = sr * (1.0 - punch * 0.65) + sat_r * (punch * 1.18);
+            }
+            // Gentle safety glue when 3-4 loud hits stack simultaneously (never crushes quiet tails)
+            let soft = |x: f32| {
+                let x2 = x * x;
+                x * (27.0 + x2) / (27.0 + 9.0 * x2)
+            };
+            out_l[i] += soft(sl * master * 0.92);
+            out_r[i] += soft(sr * master * 0.92);
         }
     }
 }

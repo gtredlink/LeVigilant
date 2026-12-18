@@ -208,7 +208,7 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             let (base_sub_hz, pitch_span, kick_decay, kick_drive) = match st.kit {
                 0 => (52.0, 175.0, 0.99956, 1.55), // 0: 909 TECHNO : gros corps 52 Hz + punch
                 1 => (56.0, 195.0, 0.99924, 1.55), // 1: DNB BREAK : punch serré 56 Hz
-                2 => (58.0, 145.0, 0.99922, 1.35), // 2: ROCK KIT : grosse caisse tendue
+                2 => (54.0, 235.0, 0.99888, 2.35), // 2: METAL / ROCK KIT : trigger-kick claque + double-pédale chirurgicale
                 3 => (48.0, 135.0, 0.99962, 1.45), // 3: DUB / TRIBAL : sub lourd 48 Hz
                 4 => (46.0, 115.0, 0.99976, 1.35), // 4: 808 SUB : longue traîne 46 Hz
                 5 => (52.0, 245.0, 0.99960, 3.80), // 5: HARDTEK / GABBER : kick tribe massif
@@ -221,8 +221,9 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             if st.kick_ph >= 1.0 {
                 st.kick_ph -= 1.0;
             }
-            let kick_click = if st.kick_pitch_env > 0.82 {
-                (st.kick_pitch_env - 0.82) * 3.8 * next_noise(st)
+            let kick_click = if st.kick_pitch_env > 0.78 {
+                let click_mul = if st.kit == 2 { 6.2 } else { 3.8 };
+                (st.kick_pitch_env - 0.78) * click_mul * next_noise(st)
             } else {
                 0.0
             };
@@ -279,19 +280,25 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             st.snare_hp_prev = n1;
             let sn_pitch = match st.kit {
                 1 => 232.0, // DnB Amen
+                2 => 228.0, // Metal Piccolo / Brass Crack (Joey Jordison / Metalcore!)
                 3 => 360.0, // Dub Rimshot
                 4 => 175.0, // 808 Snare
                 5 => 210.0, // Hardtek
                 6 => 165.0, // Lo-Fi dusty
                 7 => 420.0, // IDM digital
-                _ => 185.0, // 909 / Rock
+                _ => 185.0, // 909
             };
-            st.snare_ph += (sn_pitch + st.snare_env * 55.0) / sr;
+            st.snare_ph += (sn_pitch + st.snare_env * 65.0) / sr;
             if st.snare_ph >= 1.0 {
                 st.snare_ph -= 1.0;
             }
             let sn_body = if st.kit == 7 {
                 fast_sin(st.snare_ph * TAU + fast_sin(st.snare_ph * TAU * 2.71) * 3.0)
+                    * st.snare_env
+            } else if st.kit == 2 {
+                // Caisse claire métal : corps 228 Hz + harmonique fût acier 1.68x (crack tranchant!)
+                (fast_sin(st.snare_ph * TAU) * 0.75 + fast_sin(st.snare_ph * TAU * 1.68) * 0.42)
+                    * st.snare_env
                     * st.snare_env
             } else {
                 fast_sin(st.snare_ph * TAU) * st.snare_env * st.snare_env
@@ -303,6 +310,7 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
                 0.0
             };
             let sn_noise_gain = match st.kit {
+                2 => 1.24, // Metalcore / Nu-Metal snare wire explosive
                 3 => 0.42, // Dub rimshot plus tonal
                 5 => 1.05, // Hardtek agressif
                 _ => 0.78,
@@ -348,8 +356,16 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             let tom_s = fast_sin(st.tom_ph * TAU) * st.tom_env * 0.65 * st.snare_lvl;
             st.tom_env *= 0.9988;
 
-            let crash_s = hp_hat * st.crash_env * 0.42 * st.hat_lvl;
-            st.crash_env *= 0.99972;
+            let crash_metal = if st.kit == 2 {
+                // Cymbale China / Crash trashy (inharmoniques métalliques + bruit brillant)
+                let ring =
+                    fast_sin(st.snare_ph * TAU * 2.41) * fast_sin(st.snare_ph * TAU * 3.73) * 0.55;
+                (hp_hat * 0.85 + ring) * st.crash_env * 0.68 * st.hat_lvl
+            } else {
+                hp_hat * st.crash_env * 0.42 * st.hat_lvl
+            };
+            let crash_s = crash_metal;
+            st.crash_env *= if st.kit == 2 { 0.99976 } else { 0.99972 };
 
             // Mix final haute dynamique : laisse passer le 45 Hz sans l'écraser jusqu'à 0.85, puis soft-knee au-delà
             let knee = |x: f32| -> f32 {

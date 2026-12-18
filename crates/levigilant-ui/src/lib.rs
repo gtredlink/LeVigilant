@@ -160,6 +160,7 @@ pub struct LeVigilantApp {
     dj_filter: f32,
     tape_stop_held: bool,
     sample_masks: [u16; MAX_SAMPLE_SLOTS],
+    last_rt_sampler_state: ([u16; MAX_SAMPLE_SLOTS], u8, bool, bool, bool),
     // Mode Euclidien façon JIANT FM par piste : [0=KICK, 1=SNARE, 2=HATS, 3=LEAD, 4..7=SMPL1..4]
     euclid_open: bool,
     euclid_selected: usize,
@@ -315,6 +316,7 @@ impl LeVigilantApp {
             dj_filter: 0.0,
             tape_stop_held: false,
             sample_masks: [0; MAX_SAMPLE_SLOTS],
+            last_rt_sampler_state: ([0; MAX_SAMPLE_SLOTS], 0, false, false, false),
             euclid_open: false,
             euclid_selected: 0,
             euclid_steps: [16, 16, 16, 12, 16, 12, 8, 7],
@@ -736,8 +738,7 @@ impl LeVigilantApp {
     fn set_track_mix_level(&mut self, track_idx: usize, level: f32) {
         let lvl = level.clamp(0.0, 1.4);
         self.track_levels[track_idx] = lvl;
-        let from_node = track_idx + 1; // 1=Lead, 2=Chords, 3=Drums
-        let r_ch = if from_node == 1 { 0 } else { 1 };
+        let from_node = track_idx + 1; // 1=Lead (stéréo), 2=Chords (stéréo), 3=Drums (stéréo)
         self.dispatch_command(ControlCommand::SetCable(PatchCable {
             from_node,
             from_ch: 0,
@@ -747,11 +748,33 @@ impl LeVigilantApp {
         }));
         self.dispatch_command(ControlCommand::SetCable(PatchCable {
             from_node,
-            from_ch: r_ch,
+            from_ch: 1,
             to_node: 4,
             to_ch: 1,
             gain: lvl,
         }));
+    }
+
+    fn sync_rt_sampler_sequencer(&mut self, muted_override: bool) {
+        let swing_q = (self.bank.pages[0].slots[1].value * 100.0).round() as u8;
+        let metal_mode = self.style_mode == 6;
+        let state_key = (
+            self.sample_masks,
+            swing_q,
+            self.meter_7_8,
+            muted_override,
+            metal_mode,
+        );
+        if state_key != self.last_rt_sampler_state {
+            self.last_rt_sampler_state = state_key;
+            let _ = self.cmd_tx.push(AudioCommand::SetSamplerSequencer {
+                masks: self.sample_masks,
+                swing: self.bank.pages[0].slots[1].value,
+                meter_7_8: self.meter_7_8,
+                muted: muted_override,
+                metal_mode,
+            });
+        }
     }
 
     fn toggle_solo(&mut self, node_idx: usize) {
@@ -1345,7 +1368,8 @@ impl LeVigilantApp {
             }
         }
 
-        // 0. Séquenceur de Samples WAV (S1..S4) synchronisé sur chaque nouveau pas !
+        // 0. Synchronisation du séquenceur Sampler WAV RT-accurate (zéro jitter 60 Hz !) + Impact Drop
+        self.sync_rt_sampler_sequencer(mute_sampler_for_break);
         let cur_step = self.last_telem.step_16;
         let step_count = if self.meter_7_8 { 14u8 } else { 16u8 };
         if cur_step != self.last_sample_step {
@@ -1355,46 +1379,6 @@ impl LeVigilantApp {
                     slot: 0,
                     gain: boom_g,
                 });
-            }
-            if !mute_sampler_for_break {
-                let bit = 1u16 << (cur_step & 15);
-                for s in 0..MAX_SAMPLE_SLOTS {
-                    if s == 0 && drop_boom_gain.is_some() {
-                        continue;
-                    }
-                    if (self.sample_masks[s] & bit) != 0 {
-                        // Humanisation batteur studio : alternance pied D/G sur double-kick rapide, snare pleine puissance, hats dynamiques
-                        let prev_bit = 1u16 << (cur_step.wrapping_sub(1) & 15);
-                        let is_consecutive = (self.sample_masks[s] & prev_bit) != 0;
-                        let vel = match s {
-                            0 => {
-                                if is_consecutive && (cur_step & 1) == 1 {
-                                    0.78 // Pied gauche légèrement plus doux sur double-pédale 16e
-                                } else {
-                                    1.00
-                                }
-                            }
-                            1 => 1.00, // Snare / Clap bien claquante
-                            2 => {
-                                if cur_step.is_multiple_of(4) {
-                                    0.82
-                                } else {
-                                    0.60 // Hi-Hat naturel (accents sur les temps)
-                                }
-                            }
-                            _ => {
-                                if cur_step == 0 {
-                                    0.88 // Crash / accent temps 1
-                                } else {
-                                    0.74
-                                }
-                            }
-                        };
-                        let _ = self
-                            .cmd_tx
-                            .push(AudioCommand::TriggerSample { slot: s, gain: vel });
-                    }
-                }
             }
             // Transition rapide du bouton NEW RIFF : cale sur le prochain temps (tous les 4 pas = ~0.2-0.4s max !)
             if self.pending_riff.is_some() {
@@ -2254,15 +2238,22 @@ impl LeVigilantApp {
         self.sample_masks = [0; MAX_SAMPLE_SLOTS];
         self.fx_rack = [0.0; 4];
         let local_auto: Option<(&str, [u16; 4])> = match p.category {
-            PresetCategory::MetalCore => Some((
-                "AVL-Metal",
-                [
-                    p.kick_mask,         // S1: Studio Pearl 22" Kick (synced to preset!)
-                    p.snare_mask,        // S2: Studio PorkPie Snare (synced!)
-                    p.hat_mask,          // S3: Sabian Rock Semi-Open Hat (synced!)
-                    (1 << 0) | (1 << 8), // S4: Sabian AA 16" Crash on heavy beats
-                ],
-            )),
+            PresetCategory::MetalCore => {
+                let crash_mask = if p.name.contains("Breakdown") || p.name.contains("Djent") {
+                    (1 << 0) | (1 << 4) | (1 << 8) | (1 << 12) // Heavy Breakdown China/Crash quarter pulse!
+                } else {
+                    (1 << 0) | (1 << 8)
+                };
+                Some((
+                    "AVL-Metal",
+                    [
+                        p.kick_mask,  // S1: Studio Pearl 22" Kick (RT sample-accurate!)
+                        p.snare_mask, // S2: Studio PorkPie Snare (RT sample-accurate!)
+                        p.hat_mask,   // S3: Sabian Rock Semi-Open Hat
+                        crash_mask,   // S4: Sabian AA 16" Crash / Breakdown accent
+                    ],
+                ))
+            }
             PresetCategory::RockPostPunk => Some((
                 "AVL-Rock",
                 [
@@ -2272,6 +2263,34 @@ impl LeVigilantApp {
                     1 << 0,       // S4: Zildjian A 20" Crash on beat 1
                 ],
             )),
+            PresetCategory::AnalogFm1 => {
+                if p.name.contains("Italo") {
+                    Some((
+                        "LinnDrum",
+                        [
+                            0,
+                            (1 << 4) | (1 << 12), // S2: Iconic LinnDrum Snare
+                            (1 << 4) | (1 << 12), // S3: LinnDrum Clap
+                            (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14),
+                        ],
+                    ))
+                } else if p.name.contains("808")
+                    || p.name.contains("P-Funk")
+                    || p.name.contains("G-Funk")
+                {
+                    Some((
+                        "TR-808",
+                        [
+                            0,
+                            0,
+                            (1 << 4) | (1 << 12), // S3: Crisp TR-808 Clap
+                            (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14),
+                        ],
+                    ))
+                } else {
+                    None
+                }
+            }
             PresetCategory::MedievalFolk => Some((
                 "VCSL-Medieval",
                 [
@@ -2321,39 +2340,64 @@ impl LeVigilantApp {
             }
         }
 
+        let _ = self.cmd_tx.push(AudioCommand::SetSamplerPunch(0.0));
         match p.category {
             PresetCategory::MetalCore => {
-                self.fx_rack[0] = 0.28; // Chaleur console / bus guitare
-                self.sampler_gain = 1.0;
-                let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.0));
+                self.fx_rack[0] = 0.22; // Chaleur bus console
+                self.sampler_gain = 1.12;
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.12));
+                // Compresseur parallèle Studio Drum Bus API/SSL sur AVL-Metal = claque & impact Metalcore/Slipknot !
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerPunch(0.92));
+                // Coupe le pad synthé (zéro boue!) et garde le layer trigger-kick/snare serré (mix[2] = 0.56)
+                // en renfort de la vraie batterie acoustique AVL-Metal !
+                self.dispatch_command(ControlCommand::SetNodeMuted {
+                    node: NodeId(2),
+                    muted: true,
+                });
+                self.dispatch_command(ControlCommand::SetNodeMuted {
+                    node: NodeId(3),
+                    muted: false,
+                });
+            }
+            PresetCategory::RockPostPunk => {
+                self.fx_rack[0] = 0.20; // Drive analogique rock
+                self.sampler_gain = 1.05;
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.05));
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerPunch(0.76));
                 if loaded_local {
-                    // 100 % vraie batterie acoustique studio AVL-Metal + ZÉRO pad synthé qui bave !
                     self.dispatch_command(ControlCommand::SetNodeMuted {
                         node: NodeId(3),
-                        muted: true,
-                    });
-                    self.dispatch_command(ControlCommand::SetNodeMuted {
-                        node: NodeId(2),
                         muted: true,
                     });
                 }
             }
-            PresetCategory::RockPostPunk => {
-                self.fx_rack[0] = 0.20; // Drive analogique rock
-                self.sampler_gain = 0.96;
-                let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.96));
-                if loaded_local {
-                    // 100 % vraie batterie acoustique studio AVL-Rock (Ludwig 26" + Pearl Snare + Zildjian) !
-                    self.dispatch_command(ControlCommand::SetNodeMuted {
-                        node: NodeId(3),
-                        muted: true,
+            PresetCategory::AnalogFm1 => {
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerPunch(0.42));
+                self.sampler_gain = 0.90;
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.90));
+                if p.name.contains("P-Funk") || p.name.contains("G-Funk") {
+                    self.bank.pages[0].slots[1].value = 0.34; // Swing funk naturel
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(0),
+                        param: 1,
+                        value: 0.34,
+                    });
+                }
+                if p.name.contains("Italo") || p.name.contains("Berlin") {
+                    // Active l'arpégiateur Octave Jump sur Italo Disco / Up sur Berlin School!
+                    self.arp_mode = if p.name.contains("Italo") { 6 } else { 1 };
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(0),
+                        param: 15,
+                        value: self.arp_mode as f32 / 8.0,
                     });
                 }
             }
             PresetCategory::LoFiBoomBap => {
                 self.fx_rack[2] = 0.22; // Grain 12-bit subtil
-                self.sampler_gain = 0.96;
-                let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.96));
+                self.sampler_gain = 0.98;
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.98));
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerPunch(0.62));
                 // Swing MPC façon J Dilla / Nujabes
                 self.bank.pages[0].slots[1].value = 0.48;
                 self.dispatch_command(ControlCommand::SetNodeParam {
@@ -2389,6 +2433,7 @@ impl LeVigilantApp {
             _ => {}
         }
         self.sync_fx_rack();
+        self.sync_rt_sampler_sequencer(false);
 
         self.push_log(format!("[PRESET] {} / {}", p.category.label(), p.name));
         self.anchor = Some(self.capture_snapshot());

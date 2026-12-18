@@ -18,13 +18,149 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-const KS_STR_LEN: usize = 1024;
 const DT_DELAY_LEN: usize = 1024;
 const DT_DELAY_MASK: usize = DT_DELAY_LEN - 1;
 
-// 6 cordes physiques Karplus-Strong (3 Guitare Gauche : Root/5th/Oct + 3 Guitare Droite double-trackée)
-static mut KS_STRINGS: [[f32; KS_STR_LEN]; 6] = [[0.0; KS_STR_LEN]; 6];
+// Ligne de retard ~11.5 ms pour la 2e prise guitare stéréo double-trackée (L/R Wall of Sound)
 static mut DT_R_BUF: [f32; DT_DELAY_LEN] = [0.0; DT_DELAY_LEN];
+
+/// Modèle de Baffle 4x12" Celestion Vintage 30 + Micro SM57 (zéro libm, ultra-stable à 48 kHz) :
+/// - Coupe-bas 85 Hz (excursion HP)
+/// - Résonance caisson 118 Hz (+5 dB palm-mute thump)
+/// - Creux médiums Mesa/5150 à 480 Hz (-5 dB anti-son synthé nasal)
+/// - Bosse vocale Celestion V30 à 2.45 kHz (+6 dB morsure guitare)
+/// - Filtre 4 pôles cône papier à 4.6 kHz (supprime le fizz aigu)
+#[derive(Copy, Clone)]
+struct CabV30 {
+    hp: f32,
+    // SVF 1 : Bosse résonance caisson 118 Hz
+    thump_lp: f32,
+    thump_bp: f32,
+    // SVF 2 : Creux médiums 480 Hz
+    scoop_lp: f32,
+    scoop_bp: f32,
+    // SVF 3 : Bosse Celestion V30 2.45 kHz
+    bite_lp: f32,
+    bite_bp: f32,
+    // Cône 4 pôles @ ~4.6 kHz
+    cone1: f32,
+    cone2: f32,
+    cone3: f32,
+    cone4: f32,
+    // Inter-stage coupling HPF pour le préampli 12AX7 4 étages
+    pre_hp1: f32,
+    pre_hp2: f32,
+    pre_hp3: f32,
+    prev_in: f32,
+}
+
+impl CabV30 {
+    const fn new() -> Self {
+        Self {
+            hp: 0.0,
+            thump_lp: 0.0,
+            thump_bp: 0.0,
+            scoop_lp: 0.0,
+            scoop_bp: 0.0,
+            bite_lp: 0.0,
+            bite_bp: 0.0,
+            cone1: 0.0,
+            cone2: 0.0,
+            cone3: 0.0,
+            cone4: 0.0,
+            pre_hp1: 0.0,
+            pre_hp2: 0.0,
+            pre_hp3: 0.0,
+            prev_in: 0.0,
+        }
+    }
+
+    /// 4 étages 12AX7 asymétriques (Peavey 5150 / Mesa Rectifier) avec suréchantillonnage 2x anti-aliasing
+    #[inline(always)]
+    fn process_preamp_2x(&mut self, x: f32, drive: f32) -> f32 {
+        let mid = 0.5 * (self.prev_in + x);
+        self.prev_in = x;
+        let y0 = self.preamp_step(mid, drive);
+        let y1 = self.preamp_step(x, drive);
+        0.5 * (y0 + y1)
+    }
+
+    #[inline(always)]
+    fn preamp_step(&mut self, x: f32, drive: f32) -> f32 {
+        // Étage 1 : Tube Screamer TS9 HPF serré (145 Hz @ 96 kHz) + 1re triode 12AX7
+        self.pre_hp1 += (x - self.pre_hp1) * 0.0095;
+        let ts9 = x - self.pre_hp1 * 0.92;
+        let g1 = 2.8 + drive * 6.5;
+        let s1 = triode_clip(ts9 * g1 + 0.08);
+
+        // Étage 2 : Condensateur inter-étage + 2e triode 12AX7 (saturation asymétrique)
+        self.pre_hp2 += (s1 - self.pre_hp2) * 0.011;
+        let c2 = s1 - self.pre_hp2;
+        let g2 = 2.4 + drive * 5.2;
+        let s2 = triode_clip(c2 * g2 - 0.11);
+
+        // Étage 3 : 3e triode 12AX7 High-Gain
+        self.pre_hp3 += (s2 - self.pre_hp3) * 0.008;
+        let c3 = s2 - self.pre_hp3;
+        let g3 = 1.9 + drive * 3.8;
+        let s3 = triode_clip(c3 * g3 + 0.06);
+
+        // Étage 4 : Push-pull 6L6 Power Amp (compression symétrique chaude)
+        soft_sat(s3 * (1.4 + drive * 1.2))
+    }
+
+    /// Simulation Baffle 4x12" Celestion V30 + SM57 (L ou R indépendant)
+    #[inline(always)]
+    fn process_cab(&mut self, x: f32, sr: f32, bright: f32) -> f32 {
+        // 1. Coupe-bas caisson ~85 Hz
+        let hp_c = (TAU * 85.0 / sr).clamp(0.004, 0.08);
+        self.hp += (x - self.hp) * hp_c;
+        let s = x - self.hp;
+
+        // 2. Bosse résonance caisson 118 Hz (SVF BP, Q ~ 1.6)
+        let f_thump = (TAU * 118.0 / sr).clamp(0.008, 0.12);
+        let h_thump = s - self.thump_lp - 0.62 * self.thump_bp;
+        self.thump_bp += f_thump * h_thump;
+        self.thump_lp += f_thump * self.thump_bp;
+
+        // 3. Creux médiums Mesa/5150 à 480 Hz (SVF BP soustrait)
+        let f_scoop = (TAU * 480.0 / sr).clamp(0.02, 0.30);
+        let h_scoop = s - self.scoop_lp - 0.85 * self.scoop_bp;
+        self.scoop_bp += f_scoop * h_scoop;
+        self.scoop_lp += f_scoop * self.scoop_bp;
+
+        // 4. Bosse vocale Celestion V30 à 2.35..2.85 kHz
+        let bite_hz = 2150.0 + bright * 850.0;
+        let f_bite = (TAU * bite_hz / sr).clamp(0.10, 0.58);
+        let h_bite = s - self.bite_lp - 0.68 * self.bite_bp;
+        self.bite_bp += f_bite * h_bite;
+        self.bite_lp += f_bite * self.bite_bp;
+
+        let shaped =
+            s + self.thump_bp * 0.62 - self.scoop_bp * 0.48 + self.bite_bp * (0.58 + bright * 0.36);
+
+        // 5. Cône papier 12" (4 pôles raides ~3.6..5.2 kHz = zéro fizz numérique!)
+        let cone_hz = 3400.0 + bright * 1800.0;
+        let fc = (TAU * cone_hz / sr).clamp(0.18, 0.64);
+        self.cone1 += (shaped - self.cone1) * fc;
+        self.cone2 += (self.cone1 - self.cone2) * fc;
+        self.cone3 += (self.cone2 - self.cone3) * fc;
+        self.cone4 += (self.cone3 - self.cone4) * fc;
+        self.cone4
+    }
+}
+
+#[inline(always)]
+fn triode_clip(x: f32) -> f32 {
+    // Saturation asymétrique 12AX7 : grille positive clippée sèchement, cathode négative plus douce (harmoniques paires!)
+    if x >= 0.0 {
+        let a = x * 1.35;
+        a / (1.0 + a)
+    } else {
+        let a = -x * 0.88;
+        -(a / (1.0 + a * 0.78))
+    }
+}
 
 struct VoiceState {
     sample_rate: f32,
@@ -36,20 +172,18 @@ struct VoiceState {
     sub_ph: f32,
     freq_smooth: f32,
     env: f32,
+    f_env: f32,
+    pick_env: f32,
     prev_gate: f32,
     lp1: f32,
     lp2: f32,
     lp3: f32,
     lp4: f32,
     ph4: f32,
-    cab_lp: f32,
-    cab_hp: f32,
-    // États stéréo dédiés Guitare Double-Trackée 6 cordes (L + R)
-    ks_str_pos: [usize; 6],
-    ks_str_prev: [f32; 6],
-    cab_hp_r: f32,
-    cab_lp_r: f32,
-    cab_lp2_r: f32,
+    // États dédiés Guitare Metal Double-Trackée (6 oscillateurs micro chevalet + 2 chaînes 5150/V30 L & R)
+    g_ph: [f32; 6],
+    cab_l: CabV30,
+    cab_r: CabV30,
     dt_pos: usize,
     rng: u32,
 
@@ -77,19 +211,17 @@ static mut STATE: VoiceState = VoiceState {
     sub_ph: 0.0,
     freq_smooth: 65.41,
     env: 0.0,
+    f_env: 0.0,
+    pick_env: 0.0,
     prev_gate: 0.0,
     lp1: 0.0,
     lp2: 0.0,
     lp3: 0.0,
     lp4: 0.0,
     ph4: 0.0,
-    cab_lp: 0.0,
-    cab_hp: 0.0,
-    ks_str_pos: [0; 6],
-    ks_str_prev: [0.0; 6],
-    cab_hp_r: 0.0,
-    cab_lp_r: 0.0,
-    cab_lp2_r: 0.0,
+    g_ph: [0.0, 0.17, 0.39, 0.61, 0.23, 0.77],
+    cab_l: CabV30::new(),
+    cab_r: CabV30::new(),
     dt_pos: 0,
     rng: 0x1357_9BDF,
     p0_color: 0.74,
@@ -312,131 +444,100 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     soft_sat((sub * 0.72 + mid) * st.env)
                 }
 
-                // ===== 2: ROCK GUITAR / FUZZ RIFF =====
+                // ===== 2: HIGH-GAIN 5150 / MESA METAL & ROCK GUITAR (DOUBLE-TRACKED STEREO + 4x12" V30 CAB) =====
                 2 => {
-                    // ===== VRAIE GUITARE METAL / ROCK DOUBLE-TRACKÉE STÉRÉO (6 CORDES KARPLUS-STRONG) =====
-                    // 3 cordes Gauche (Root + Quinte + Octave) + 3 cordes Droite (double-track indépendant +10.5 ms)
-                    // + Préampli 5150 / Mesa 2 étages stéréo + Baffle 4x12" Celestion V30 + Basse électrique centrée !
-                    let f = st.freq_smooth.clamp(55.0, 390.0);
-                    let str_freqs = [
-                        f,          // L0: Root (ex. C2 65.4 Hz)
-                        f * 1.4983, // L1: Quinte juste (G2)
-                        f * 2.0000, // L2: Octave (C3)
-                        f * 1.0028, // R0: Double-track Root (+4.8 cents)
-                        f * 1.4955, // R1: Double-track Quinte (-3.2 cents)
-                        f * 2.0052, // R2: Double-track Octave (+4.5 cents)
-                    ];
-                    let str_lens: [usize; 6] = [
-                        ((sr / str_freqs[0]) as usize).clamp(32, KS_STR_LEN - 2),
-                        ((sr / str_freqs[1]) as usize).clamp(32, KS_STR_LEN - 2),
-                        ((sr / str_freqs[2]) as usize).clamp(32, KS_STR_LEN - 2),
-                        ((sr / str_freqs[3]) as usize).clamp(32, KS_STR_LEN - 2),
-                        ((sr / str_freqs[4]) as usize).clamp(32, KS_STR_LEN - 2),
-                        ((sr / str_freqs[5]) as usize).clamp(32, KS_STR_LEN - 2),
-                    ];
-
+                    // Corde électrique + Micro chevalet EMG-81 (peigne à 1/6 de la corde !)
+                    // + Attaque médiator acier + Préampli 4 étages 12AX7 suréchantillonné 2x
+                    // + Baffle 4x12" Celestion V30 (Thump 118 Hz + Mid-Scoop 480 Hz + Bite 2.5 kHz + Cône 4.6 kHz)
+                    // + Basse électrique Darkglass B7K centrée !
+                    let f = st.freq_smooth.clamp(48.0, 390.0);
                     if rising {
-                        // Excitation physique au médiator (bruit filtré pick-scrape indépendant par corde L et R)
-                        for s_i in 0..6 {
-                            let len = str_lens[s_i];
-                            let mut acc = 0.0f32;
-                            let mut prev_n = 0.0f32;
-                            for k in 0..len {
-                                let idx = (st.ks_str_pos[s_i] + KS_STR_LEN - k) % KS_STR_LEN;
-                                let n = next_noise(st);
-                                let pick_hp = n - prev_n * 0.55;
-                                prev_n = n;
-                                acc = acc * 0.35 + pick_hp * 0.65;
-                                KS_STRINGS[s_i][idx] = acc * 0.95;
-                            }
-                        }
                         st.env = 1.0;
+                        st.pick_env = 1.0;
                     } else if gate < 0.22 {
-                        // Vrai Palm-Mute + Noise Gate serré (silences nets sur les breakdowns !)
-                        st.env *= 0.9942;
+                        // Noise Gate serré studio (silences tranchants sur les breakdowns Metalcore !)
+                        st.env *= 0.9922;
+                        st.pick_env *= 0.990;
                     } else {
-                        st.env *= 0.99945;
+                        st.env *= 0.9994 + st.s_p2 * 0.00042;
+                        st.pick_env *= 0.9968;
                     }
 
-                    // Amortissement physique de la paume sur les cordes (palm-mute réel !)
-                    let is_muted = gate < 0.25;
-                    let damp = if is_muted {
-                        0.58
-                    } else {
-                        (0.14 + (1.0 - st.s_p1) * 0.34).clamp(0.10, 0.52)
-                    };
-                    let fb_gain = if is_muted {
-                        0.955
-                    } else {
-                        (0.988 + st.s_p2 * 0.009).clamp(0.982, 0.997)
-                    };
+                    // 6 oscillateurs indépendants (3 Prise Gauche + 3 Prise Droite désaccordées naturellement)
+                    let str_freqs = [
+                        f,          // L0: Root (ex. C2 Drop-C)
+                        f * 1.4983, // L1: Quinte juste (Power Chord)
+                        f * 2.0012, // L2: Octave
+                        f * 1.0031, // R0: Double-track Root (+5.3 cents)
+                        f * 1.4950, // R1: Double-track Quinte (-3.8 cents)
+                        f * 1.9966, // R2: Double-track Octave (-2.9 cents)
+                    ];
+                    // Position micro chevalet (1/6 de corde = peigne harmonique guitare électrique authentique!)
+                    // En palm-mute / relâchement, la largeur se ferme légèrement = étouffement paume réel
+                    let pm_pos = 0.165 + (1.0 - st.pick_env) * 0.065;
+                    let mut raw_l = 0.0f32;
+                    let mut raw_r = 0.0f32;
+                    const STR_W: [f32; 3] = [0.64, 0.46, 0.24];
 
-                    let mut g_l = 0.0f32;
-                    let mut g_r = 0.0f32;
-                    const STR_W: [f32; 3] = [0.58, 0.44, 0.24];
                     for s_i in 0..6 {
-                        let len = str_lens[s_i];
-                        let pos = st.ks_str_pos[s_i];
-                        let read_idx = (pos + KS_STR_LEN - len) % KS_STR_LEN;
-                        let delayed = KS_STRINGS[s_i][read_idx];
-                        let filt = delayed * (1.0 - damp) + st.ks_str_prev[s_i] * damp;
-                        st.ks_str_prev[s_i] = filt;
-                        KS_STRINGS[s_i][pos] = filt * fb_gain;
-                        st.ks_str_pos[s_i] = (pos + 1) % KS_STR_LEN;
+                        let dt = str_freqs[s_i] / sr;
+                        let mut p = st.g_ph[s_i] + dt;
+                        if p >= 1.0 {
+                            p -= 1.0;
+                        }
+                        st.g_ph[s_i] = p;
+                        // PolyBLEP Saw - déphasé à la position du micro chevalet = spectre exact d'une corde acier !
+                        let p2 = (p + pm_pos) % 1.0;
+                        let saw1 = (p * 2.0 - 1.0) - poly_blep(p, dt);
+                        let saw2 = (p2 * 2.0 - 1.0) - poly_blep(p2, dt);
+                        let string_sig = (saw1 - saw2 * 0.86) * 0.72;
                         let w = STR_W[s_i % 3];
                         if s_i < 3 {
-                            g_l += filt * w;
+                            raw_l += string_sig * w;
                         } else {
-                            g_r += filt * w;
+                            raw_r += string_sig * w;
                         }
                     }
 
-                    // Micro-décalage humain (~10.5 ms) sur la prise guitare Droite pour un vrai mur stéréo L/R !
-                    DT_R_BUF[st.dt_pos] = g_r;
-                    let g_r_dt = DT_R_BUF[st.dt_pos.wrapping_sub(504) & DT_DELAY_MASK];
+                    // Transitoire mécanique du médiator sur les cordes filées (pick scrape L & R indépendant)
+                    let pick_burst = st.pick_env * st.pick_env * st.pick_env;
+                    let pick_l = next_noise(st) * pick_burst * 0.55;
+                    let pick_r = next_noise(st) * pick_burst * 0.55;
+
+                    let drv = (0.42 + st.s_p0 * 0.58).clamp(0.25, 1.0);
+                    let in_l = (raw_l + pick_l) * st.env;
+                    // Micro-décalage humain ~11.5 ms (552 samples) sur la guitare Droite = vrai mur stéréo L/R !
+                    let in_r_now = (raw_r + pick_r) * st.env;
+                    DT_R_BUF[st.dt_pos] = in_r_now;
+                    let in_r = DT_R_BUF[st.dt_pos.wrapping_sub(552) & DT_DELAY_MASK];
                     st.dt_pos = (st.dt_pos + 1) & DT_DELAY_MASK;
 
-                    // Pre-EQ Tube Screamer TS9 indépendant L/R (coupe < 120 Hz avant saturation = chug chirurgical)
-                    st.cab_hp += (g_l - st.cab_hp) * 0.017;
-                    let tight_l = (g_l - st.cab_hp * 0.82) * st.env;
-                    st.cab_hp_r += (g_r_dt - st.cab_hp_r) * 0.017;
-                    let tight_r = (g_r_dt - st.cab_hp_r * 0.82) * st.env;
+                    // Chaîne 5150 / Mesa Dual Rectifier 2x oversamplée + Baffle 4x12" Celestion V30 (L & R indépendants!)
+                    let amp_l = st.cab_l.process_preamp_2x(in_l, drv);
+                    let cab_out_l = st.cab_l.process_cab(amp_l, sr, st.s_p1);
 
-                    // Préampli High-Gain 2 étages en cascade (type Peavey 5150 / Mesa Rectifier) L & R
-                    let g1 = 3.2 + st.s_p0 * 8.5;
-                    let g2 = 1.8 + st.s_p0 * 4.4;
-                    let s1_l = tube_overdrive(tight_l * g1, st.s_p0);
-                    let s2_l = soft_sat((s1_l + 0.16 * s1_l * s1_l) * g2);
-                    let s1_r = tube_overdrive(tight_r * g1, st.s_p0);
-                    let s2_r = soft_sat((s1_r + 0.16 * s1_r * s1_r) * g2);
+                    let amp_r = st.cab_r.process_preamp_2x(in_r, drv);
+                    let cab_out_r = st.cab_r.process_cab(amp_r, sr, st.s_p1);
 
-                    // Baffle 4x12" Celestion V30 (2 pôles coupe-haut anti-abeille ~2.6..3.8 kHz) indépendant L & R
-                    let cab_fc = (0.16 + st.s_p1 * 0.20).clamp(0.12, 0.38);
-                    st.cab_lp += (s2_l - st.cab_lp) * cab_fc;
-                    st.lp2 += (st.cab_lp - st.lp2) * (cab_fc * 1.15).min(0.48);
-
-                    st.cab_lp_r += (s2_r - st.cab_lp_r) * cab_fc;
-                    st.cab_lp2_r += (st.cab_lp_r - st.cab_lp2_r) * (cab_fc * 1.15).min(0.48);
-
-                    // Guitare Basse électrique centrée (Darkglass B7K crunch subtil, verrouillée sur le riff !)
+                    // Basse électrique Darkglass B7K centrée (fondamentale lourde + clank métallique 800 Hz verrouillé au riff)
                     st.ph1 += f / sr;
                     if st.ph1 >= 1.0 {
                         st.ph1 -= 1.0;
                     }
-                    let bass_raw = (fast_sin(st.ph1 * TAU) * 0.72
-                        + fast_sin(st.ph1 * TAU * 2.0) * 0.28)
-                        * st.env;
-                    let bass_crunch = soft_sat(bass_raw * 1.8) * 0.36;
+                    let bass_sub =
+                        fast_sin(st.ph1 * TAU) * 0.78 + fast_sin(st.ph1 * TAU * 2.0) * 0.26;
+                    let bass_clank =
+                        soft_sat((st.ph1 * 2.0 - 1.0) * 2.6) * (0.20 + pick_burst * 0.32);
+                    let bass_c = soft_sat((bass_sub + bass_clank) * 1.45) * st.env * 0.34;
 
-                    // Mix stéréo studio : Guitare L (85% G / 15% D) + Guitare R (15% G / 85% D) + Basse centrée
+                    // Wall of Sound Stéréo (92% L / 8% R + 8% L / 92% R + Basse centrée)
+                    let gate_clamp = if st.env < 0.025 { 0.0 } else { 1.0 };
                     let out_gl = soft_sat(
-                        (st.lp2 * 0.96 + st.cab_lp2_r * 0.18 + bass_crunch)
-                            * (0.90 + st.energy * 0.20),
-                    );
+                        (cab_out_l * 1.18 + cab_out_r * 0.10 + bass_c) * (0.94 + st.energy * 0.18),
+                    ) * gate_clamp;
                     let out_gr = soft_sat(
-                        (st.cab_lp2_r * 0.96 + st.lp2 * 0.18 + bass_crunch)
-                            * (0.90 + st.energy * 0.20),
-                    );
+                        (cab_out_r * 1.18 + cab_out_l * 0.10 + bass_c) * (0.94 + st.energy * 0.18),
+                    ) * gate_clamp;
                     stereo_r_override = Some(out_gr);
                     out_gl
                 }
@@ -561,18 +662,22 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     )
                 }
 
-                // ===== 6: MOOG LADDER (3-Osc Analog PolyBLEP + 4-Pole 24dB/oct Transistor Ladder) =====
+                // ===== 6: MOOG LADDER (Minimoog Model D 3-Osc PolyBLEP + CP3 Overdrive + 24dB Ladder + Filter Contour) =====
                 6 => {
                     if rising {
                         st.env = 1.0;
+                        st.f_env = 1.0;
                     } else if gate > 0.5 {
-                        let dec = 0.9994 + st.s_p2 * 0.00045;
-                        st.env = (st.env * dec).max(0.35);
+                        let dec = 0.99945 + st.s_p2 * 0.00042;
+                        st.env = (st.env * dec).max(0.42);
+                        let f_dec = 0.9980 + st.s_p2 * 0.0014;
+                        st.f_env *= f_dec;
                     } else {
                         st.env *= 0.9982 + st.s_p2 * 0.0014;
+                        st.f_env *= 0.9974;
                     }
 
-                    // Légère dérive analogique chaude (0.18 Hz)
+                    // Légère dérive analogique chaude (0.18 Hz) + glide onctueux Minimoog
                     st.ph_lfo += 0.18 / sr;
                     if st.ph_lfo >= 1.0 {
                         st.ph_lfo -= 1.0;
@@ -580,8 +685,8 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     let drift = fast_sin(st.ph_lfo * TAU) * 0.0018;
 
                     let f1 = (st.freq_smooth * (1.0 + drift)).clamp(28.0, 960.0);
-                    let f2 = f1 * (1.0045 + st.morph * 0.008); // Osc 2 detuned saw
-                    let f3 = (f1 * 0.5).clamp(24.0, 480.0); // Osc 3 sub-octave square
+                    let f2 = f1 * (1.0055 + st.morph * 0.009); // Osc 2 fat detuned saw
+                    let f3 = (f1 * 0.5).clamp(24.0, 480.0); // Osc 3 sub-octave square/triangle
 
                     let dt1 = f1 / sr;
                     let dt2 = f2 / sr;
@@ -606,15 +711,16 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     osc3 += poly_blep(st.ph3, dt3);
                     osc3 -= poly_blep((st.ph3 + 0.5) % 1.0, dt3);
 
-                    let drive = 1.0 + st.s_p0 * 2.4;
-                    let mix = soft_sat(
-                        (osc1 * 0.42 + osc2 * 0.36 + osc3 * (0.28 + st.s_p0 * 0.35)) * drive,
-                    );
+                    // Mixeur CP3 Minimoog à saturation asymétrique chaude (harmoniques paires analogiques!)
+                    let drive = 1.15 + st.s_p0 * 2.65;
+                    let sum_osc = osc1 * 0.44 + osc2 * 0.38 + osc3 * (0.34 + st.s_p0 * 0.36);
+                    let mix = soft_sat((sum_osc + 0.14 * sum_osc * sum_osc) * drive);
 
-                    // Vrai Filtre Transistor Ladder 4-pôles (24 dB/oct) avec saturation dans chaque étage
-                    let cut_hz = 75.0
-                        + (st.s_p1 * 0.52 + st.env * 0.48 + st.energy * 0.20).clamp(0.0, 1.0)
-                            * 3800.0;
+                    // Vrai Filtre Transistor Ladder 4-pôles (24 dB/oct) avec Contour Filtre dédié (slap "BWAOW" Moog!)
+                    let env_contour = st.f_env * st.f_env;
+                    let cut_hz = 68.0
+                        + (st.s_p1 * 0.44 + env_contour * 0.62 + st.energy * 0.18).clamp(0.0, 1.0)
+                            * 4200.0;
                     let g = (TAU * cut_hz / sr).clamp(0.008, 0.72);
                     let k_res = (st.tension * 1.85 + st.s_p0 * 0.45).clamp(0.0, 2.35);
 
@@ -624,7 +730,7 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     st.lp3 += g * (st.lp2 - st.lp3);
                     st.lp4 += g * (st.lp3 - st.lp4);
 
-                    soft_sat(st.lp4 * 1.45) * st.env
+                    soft_sat(st.lp4 * 1.55) * st.env
                 }
 
                 // ===== 7: FM-1 MINI (4-Operator DX/FM-1 Synth avec 4 Algorithmes) =====
@@ -716,16 +822,17 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                 st.sub_ph -= 1.0;
             }
             let sub_weight = match engine {
-                1 | 5 | 6 => 0.38, // Reese, Bass House Wub, Moog Ladder : sub massif
+                1 | 5 | 6 => 0.42, // Reese, Bass House Wub, Moog Ladder : sub massif
                 0 | 3 | 7 => 0.30, // Acid 303, Dystopic Brass, FM-1
-                _ => 0.20,         // Rock Guitar, FM Pluck : assise contrôlée
+                2 => 0.0, // Metal Guitar : basse Darkglass B7K déjà intégrée (zéro boue sub dans le cab!)
+                _ => 0.20, // FM Pluck : assise contrôlée
             };
             let sub_sig = fast_sin(st.sub_ph * TAU) * st.env * sub_weight;
 
             // Calibrage mastering inter-moteurs (RMS homogène ~ -11..-8 dBFS + Crest Factor punchy)
             let engine_trim = match engine {
                 1 => 0.58, // Reese Bass (très dense)
-                2 => 0.82, // Double-Tracked Karplus-Strong Metal/Rock Guitar
+                2 => 0.92, // Double-Tracked 5150 / Mesa V30 Metal Guitar
                 5 => 0.68, // Bass House Wub
                 3 => 0.78, // Dystopic Brass
                 _ => 0.92, // Acid 303, FM Pluck, Moog Ladder, FM-1

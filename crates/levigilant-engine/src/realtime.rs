@@ -61,6 +61,16 @@ pub enum AudioCommand {
     },
     /// Règle le volume master du Sampler WAV.
     SetSamplerGain(f32),
+    /// Active/règle le compresseur & punch parallèle Drum Bus sur le Sampler WAV (0.0..=1.0).
+    SetSamplerPunch(f32),
+    /// Programme le séquenceur RT-accurate (précision sample-block, zéro jitter UI) des 4 slots WAV.
+    SetSamplerSequencer {
+        masks: [u16; crate::sampler::MAX_SAMPLE_SLOTS],
+        swing: f32,
+        meter_7_8: bool,
+        muted: bool,
+        metal_mode: bool,
+    },
     /// Filtre DJ bipolaire (-1.0 = HPF, 0.0 = bypass, +1.0 = LPF) façon DJM/RMX-1000.
     SetDjFilter(f32),
     /// Active/désactive l'effet Vinyl Brake / Tape Stop sur le master.
@@ -379,6 +389,12 @@ pub struct RealtimeCore {
     safety_l: SafetyStage,
     safety_r: SafetyStage,
     sampler: SamplerCore,
+    sampler_masks: [u16; crate::sampler::MAX_SAMPLE_SLOTS],
+    sampler_swing: f32,
+    sampler_meter_7_8: bool,
+    sampler_seq_muted: bool,
+    sampler_metal_mode: bool,
+    last_sampler_total_step: u64,
     master_fx: Box<MasterPerformFx>,
 
     // Buffers pré-alloués pour l'évaluation du graphe (jamais d'allocation sur le thread RT)
@@ -421,6 +437,12 @@ impl RealtimeCore {
             safety_l: SafetyStage::new(),
             safety_r: SafetyStage::new(),
             sampler: SamplerCore::new(),
+            sampler_masks: [0; crate::sampler::MAX_SAMPLE_SLOTS],
+            sampler_swing: 0.0,
+            sampler_meter_7_8: false,
+            sampler_seq_muted: false,
+            sampler_metal_mode: false,
+            last_sampler_total_step: u64::MAX,
             master_fx: Box::new(MasterPerformFx::new()),
             node_inputs: [[[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
             node_outputs: [[[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
@@ -492,7 +514,7 @@ impl RealtimeCore {
         });
         core.add_cable(PatchCable {
             from_node: 1,
-            from_ch: 0,
+            from_ch: 1,
             to_node: 4,
             to_ch: 1,
             gain: 0.52,
@@ -598,7 +620,7 @@ impl RealtimeCore {
             },
             PatchCable {
                 from_node: 1,
-                from_ch: 0,
+                from_ch: 1,
                 to_node: 4,
                 to_ch: 1,
                 gain: 0.52,
@@ -740,6 +762,22 @@ impl RealtimeCore {
                 }
                 AudioCommand::SetSamplerGain(g) => {
                     self.sampler.set_master_gain(g);
+                }
+                AudioCommand::SetSamplerPunch(p) => {
+                    self.sampler.set_punch_drive(p);
+                }
+                AudioCommand::SetSamplerSequencer {
+                    masks,
+                    swing,
+                    meter_7_8,
+                    muted,
+                    metal_mode,
+                } => {
+                    self.sampler_masks = masks;
+                    self.sampler_swing = swing.clamp(0.0, 1.0);
+                    self.sampler_meter_7_8 = meter_7_8;
+                    self.sampler_seq_muted = muted;
+                    self.sampler_metal_mode = metal_mode;
                 }
                 AudioCommand::SetDjFilter(v) => {
                     self.master_fx.dj_filter = v.clamp(-1.0, 1.0);
@@ -916,6 +954,81 @@ impl RealtimeCore {
                 n_peak = n_peak.max(s.abs());
             }
             self.node_peaks[node_idx] = n_peak;
+        }
+
+        // Séquenceur RT-accurate des 4 slots WAV (précision sample-block ~2 ms, zéro jitter 60 Hz !)
+        if !self.sampler_seq_muted {
+            let sr_f64 = self.sample_rate.max(8_000.0) as f64;
+            let samples_per_step = (sr_f64 * 60.0 / active_bpm as f64) / 4.0;
+            let raw_step_f = (self.sample_pos as f64) / samples_per_step;
+            let pair_idx = (raw_step_f * 0.5) as u64;
+            let pair_frac = (raw_step_f * 0.5) - (pair_idx as f64);
+            let split = 0.5 + (self.sampler_swing as f64) * 0.17;
+            let sub_step = if pair_frac < split { 0u64 } else { 1u64 };
+            let total_steps = pair_idx * 2 + sub_step;
+            if total_steps != self.last_sampler_total_step {
+                self.last_sampler_total_step = total_steps;
+                let loop_len = if self.sampler_meter_7_8 { 14u64 } else { 16u64 };
+                let s16 = (total_steps % loop_len) as usize;
+                let bar = ((total_steps / loop_len) % 4) as usize;
+                let bit = 1u16 << (s16 & 15);
+                let prev_bit = 1u16 << (s16.wrapping_sub(1) & 15);
+
+                for s in 0..crate::sampler::MAX_SAMPLE_SLOTS {
+                    let mut fire = (self.sampler_masks[s] & bit) != 0;
+                    let vel = if self.sampler_metal_mode {
+                        match s {
+                            0 => {
+                                // Kick : alternance pied D/G sur double-pédale
+                                let is_consec = (self.sampler_masks[0] & prev_bit) != 0;
+                                if is_consec && (s16 & 1) == 1 {
+                                    0.84
+                                } else {
+                                    1.10
+                                }
+                            }
+                            1 => {
+                                // Snare : claque studio + fill Metalcore/Slipknot en fin de 4e mesure (bar 3, pas 13-15)
+                                if bar == 3 && (s16 == 13 || s16 == 15) {
+                                    fire = true;
+                                    if s16 == 15 { 1.12 } else { 0.82 }
+                                } else {
+                                    1.15
+                                }
+                            }
+                            2 => {
+                                // Hats / Ride : accents dynamiques sur temps forts
+                                if (s16 & 3) == 0 { 0.78 } else { 0.54 }
+                            }
+                            _ => {
+                                // Crash / China : impact explosif mesure 1 temps 1 + accents breakdown programmés
+                                if bar == 0 && s16 == 0 {
+                                    fire = true;
+                                    0.92
+                                } else {
+                                    0.76
+                                }
+                            }
+                        }
+                    } else {
+                        match s {
+                            0 => 1.00,
+                            1 => 0.95,
+                            2 => {
+                                if (s16 & 1) == 0 {
+                                    0.76
+                                } else {
+                                    0.56
+                                }
+                            }
+                            _ => 0.80,
+                        }
+                    };
+                    if fire {
+                        self.sampler.trigger(s, vel);
+                    }
+                }
+            }
         }
 
         // Mixage additif du Sampler WAV 4-slots (zéro allocation) avant le limiteur maître
