@@ -1056,6 +1056,7 @@ impl LeVigilantApp {
         }
         let cur_bar = self.last_telem.bar_index;
         let mut mute_sampler_for_break = false;
+        let mut drop_boom_gain: Option<f32> = None;
 
         if let Some((start_bar, saved_snap, drop_fired)) = self.breakdown_cycle.clone() {
             let elapsed_bars = cur_bar.saturating_sub(start_bar);
@@ -1113,8 +1114,8 @@ impl LeVigilantApp {
                         });
                     }
                 }
-                4..=7 => {
-                    // PHASE 3 — DROP IMPACT (4 mesures) : impact Sub + retour massif Kick/Drums/Bass + reverb sèche et tendue !
+                4 | 5 => {
+                    // PHASE 3 — DROP IMPACT (2 mesures) : plusieurs gros booms Sub-Kick renforcés sur les temps forts !
                     if !drop_fired {
                         self.breakdown_cycle = Some((start_bar, saved_snap.clone(), true));
                         self.stutter_held = 0.0;
@@ -1134,10 +1135,6 @@ impl LeVigilantApp {
                             node: NodeId(3),
                             muted: false,
                         });
-                        // Coup d'impact physique Sub-Drop (S1) pile sur le temps 1 du Drop !
-                        let _ = self
-                            .cmd_tx
-                            .push(AudioCommand::TriggerSample { slot: 0, gain: 1.0 });
                         if self.active_sample_pack == 0 {
                             let _ = self.cmd_tx.push(AudioCommand::TriggerSample {
                                 slot: 3,
@@ -1145,10 +1142,8 @@ impl LeVigilantApp {
                             });
                         }
                         // Boost réel des bus de mixage (câbles DAG) : Drums à 100 % et Lead/Basse +16 % !
-                        let base_lead_mix = saved_snap.track_levels[0];
-                        self.set_track_mix_level(0, (base_lead_mix + 0.16).min(0.98));
+                        self.set_track_mix_level(0, (saved_snap.track_levels[0] + 0.16).min(0.98));
                         self.set_track_mix_level(2, 1.0);
-                        // Boost Kick/Sub P0=1.0, Punch P3=1.0
                         self.dispatch_command(ControlCommand::SetNodeParam {
                             node: NodeId(3),
                             param: 0,
@@ -1159,21 +1154,16 @@ impl LeVigilantApp {
                             param: 3,
                             value: 1.0,
                         });
-                        // Lead/Basse plus ouvert et présent
-                        let base_lead_flt = saved_snap.node_params[1][1];
-                        let base_lead_gain = saved_snap.node_params[1][3];
                         self.dispatch_command(ControlCommand::SetNodeParam {
                             node: NodeId(1),
                             param: 1,
-                            value: (base_lead_flt + 0.14).min(0.94),
+                            value: (saved_snap.node_params[1][1] + 0.14).min(0.94),
                         });
                         self.dispatch_command(ControlCommand::SetNodeParam {
                             node: NodeId(1),
                             param: 3,
-                            value: (base_lead_gain + 0.12).min(0.95),
+                            value: (saved_snap.node_params[1][3] + 0.12).min(0.95),
                         });
-                        // Reverb plus sèche pendant le Drop pour un impact sec, serré et frontal !
-                        let base_rev = saved_snap.node_params[4][3];
                         self.dispatch_command(ControlCommand::SetNodeParam {
                             node: NodeId(4),
                             param: 0,
@@ -1182,17 +1172,86 @@ impl LeVigilantApp {
                         self.dispatch_command(ControlCommand::SetNodeParam {
                             node: NodeId(4),
                             param: 3,
-                            value: (base_rev - 0.14).max(0.16),
+                            value: (saved_snap.node_params[4][3] - 0.14).max(0.16),
                         });
                         self.dispatch_command(ControlCommand::SetMacro {
                             index: 0,
                             value: 0.94,
                         });
-                        self.fx_rack[0] = (self.fx_rack[0] + 0.12).min(0.68);
-                        self.fx_rack[3] = self.fx_rack[3].max(0.44);
+                        self.fx_rack[0] = (saved_snap.fx_rack[0] + 0.14).min(0.68);
+                        self.fx_rack[3] = saved_snap.fx_rack[3].max(0.44);
                         self.sync_fx_rack();
-                        self.push_log("[LIVE ENGINE] DROP IMPACT! (Sub hit + Drums 100% + Bass boost for 4 bars)");
+                        self.push_log(
+                            "[LIVE ENGINE] DROP IMPACT! (2-bar multi-boom + 2-bar smooth return)",
+                        );
                     }
+                    // Plusieurs gros booms Sub (S1) calés sur les temps forts des 2 mesures de Drop :
+                    // Mesure 1 du Drop : pas 0, 4, 8, 12 (4 gros coups) ; Mesure 2 : pas 0, 8 (2 coups de relance)
+                    if elapsed_bars == 4 && step.is_multiple_of(4) {
+                        drop_boom_gain = Some(if step == 0 { 1.0 } else { 0.86 });
+                    } else if elapsed_bars == 5 && (step == 0 || step == 8) {
+                        drop_boom_gain = Some(0.76);
+                    }
+                }
+                6 | 7 => {
+                    // PHASE 4 — FONDU PROGRESSIF (2 mesures) : redescend doucement tous les boosts vers le réglage normal !
+                    let t =
+                        ((((elapsed_bars - 6) as f32) * 16.0 + step as f32) / 31.0).clamp(0.0, 1.0);
+                    let lerp = |a: f32, b: f32| a + (b - a) * t;
+
+                    let boost_lead_mix = (saved_snap.track_levels[0] + 0.16).min(0.98);
+                    self.set_track_mix_level(0, lerp(boost_lead_mix, saved_snap.track_levels[0]));
+                    self.set_track_mix_level(2, lerp(1.0, saved_snap.track_levels[2]));
+
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(3),
+                        param: 0,
+                        value: lerp(1.0, saved_snap.node_params[3][0]),
+                    });
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(3),
+                        param: 3,
+                        value: lerp(1.0, saved_snap.node_params[3][3]),
+                    });
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(1),
+                        param: 1,
+                        value: lerp(
+                            (saved_snap.node_params[1][1] + 0.14).min(0.94),
+                            saved_snap.node_params[1][1],
+                        ),
+                    });
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(1),
+                        param: 3,
+                        value: lerp(
+                            (saved_snap.node_params[1][3] + 0.12).min(0.95),
+                            saved_snap.node_params[1][3],
+                        ),
+                    });
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(4),
+                        param: 0,
+                        value: lerp(0.94, saved_snap.node_params[4][0]),
+                    });
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(4),
+                        param: 3,
+                        value: lerp(
+                            (saved_snap.node_params[4][3] - 0.14).max(0.16),
+                            saved_snap.node_params[4][3],
+                        ),
+                    });
+                    self.dispatch_command(ControlCommand::SetMacro {
+                        index: 0,
+                        value: lerp(0.94, saved_snap.macros[0]),
+                    });
+                    self.fx_rack[0] = lerp(
+                        (saved_snap.fx_rack[0] + 0.14).min(0.68),
+                        saved_snap.fx_rack[0],
+                    );
+                    self.fx_rack[3] = lerp(saved_snap.fx_rack[3].max(0.44), saved_snap.fx_rack[3]);
+                    self.sync_fx_rack();
                 }
                 _ => {
                     // PHASE 4 — SETTLE : retour tout en douceur au mix d'origine après les 4 mesures d'impact
@@ -1218,9 +1277,18 @@ impl LeVigilantApp {
         let step_count = if self.meter_7_8 { 14u8 } else { 16u8 };
         if cur_step != self.last_sample_step {
             self.last_sample_step = cur_step;
+            if let Some(boom_g) = drop_boom_gain {
+                let _ = self.cmd_tx.push(AudioCommand::TriggerSample {
+                    slot: 0,
+                    gain: boom_g,
+                });
+            }
             if !mute_sampler_for_break {
                 let bit = 1u16 << (cur_step & 15);
                 for s in 0..MAX_SAMPLE_SLOTS {
+                    if s == 0 && drop_boom_gain.is_some() {
+                        continue;
+                    }
                     if (self.sample_masks[s] & bit) != 0 {
                         let _ = self.cmd_tx.push(AudioCommand::TriggerSample {
                             slot: s,
