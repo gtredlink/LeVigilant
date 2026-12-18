@@ -209,6 +209,432 @@ impl SamplerCore {
     }
 }
 
+pub const SAMPLE_PACK_NAMES: [&str; 6] = ["808/909", "LO-FI 12B", "MEDIEVAL", "DNB", "RAVE", "DUB"];
+
+fn xorshift_noise(rng: &mut u32) -> f32 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 17;
+    *rng ^= *rng << 5;
+    ((*rng >> 9) as f32 / 8_388_608.0) - 1.0
+}
+
+fn synth_mono_buf(sample_rate: u32, samples: Vec<f32>) -> SampleBuffer {
+    SampleBuffer {
+        right: samples.clone(),
+        left: samples,
+        sample_rate,
+    }
+}
+
+fn synth_karplus_chord(
+    sr: f32,
+    freqs: &[f32],
+    dur_s: f32,
+    damp: f32,
+    seed: u32,
+) -> (Vec<f32>, Vec<f32>) {
+    let n = (sr * dur_s) as usize;
+    let mut out_l = vec![0.0f32; n];
+    let mut out_r = vec![0.0f32; n];
+    let mut rng = seed;
+    for (voice_i, &hz) in freqs.iter().enumerate() {
+        let len = ((sr / hz.max(40.0)) as usize).clamp(16, 4096);
+        let mut ring = vec![0.0f32; len];
+        for s in &mut ring {
+            *s = xorshift_noise(&mut rng) * 0.65;
+        }
+        let mut idx = 0usize;
+        let pan = if freqs.len() <= 1 {
+            0.5
+        } else {
+            0.2 + 0.6 * (voice_i as f32 / (freqs.len() - 1) as f32)
+        };
+        for i in 0..n {
+            let next = (idx + 1) % len;
+            let avg = 0.5 * (ring[idx] + ring[next]) * damp;
+            ring[idx] = avg;
+            idx = next;
+            let env = (1.0 - i as f32 / n as f32).powf(0.6);
+            out_l[i] += avg * env * (1.0 - pan);
+            out_r[i] += avg * env * pan;
+        }
+    }
+    let scale = 1.4 / (freqs.len().max(1) as f32).sqrt();
+    for i in 0..n {
+        out_l[i] = (out_l[i] * scale).clamp(-0.95, 0.95);
+        out_r[i] = (out_r[i] * scale).clamp(-0.95, 0.95);
+    }
+    (out_l, out_r)
+}
+
+/// Generates one of 6 built-in, 100% GPLv3 studio sample packs (0..6) with zero binary bloat.
+pub fn build_sample_pack(
+    pack_idx: usize,
+    sample_rate: u32,
+) -> [(&'static str, SampleBuffer); MAX_SAMPLE_SLOTS] {
+    let sr = sample_rate.max(8_000) as f32;
+    let tau = core::f32::consts::TAU;
+    let mut rng = 0x1337_5A11u32 ^ ((pack_idx as u32).wrapping_mul(0x9E37_79B9));
+
+    match pack_idx % SAMPLE_PACK_NAMES.len() {
+        0 => build_builtin_sample_pack(sample_rate),
+        // 1: LO-FI 12-BIT (K.O. II / MPC dusty vibe)
+        1 => {
+            let quant12 = |x: f32| ((x * 24.0).round() / 24.0).clamp(-0.95, 0.95);
+            // S1: Dusty 12b Kick
+            let n1 = (sr * 0.28) as usize;
+            let mut l1 = Vec::with_capacity(n1);
+            let mut ph = 0.0f32;
+            for i in 0..n1 {
+                let t = i as f32 / n1 as f32;
+                ph += (50.0 + 135.0 * (1.0 - t).powi(5)) / sr;
+                let s = ((ph * tau).sin() * 1.35).tanh() * (1.0 - t).powf(1.6);
+                l1.push(quant12(s * 0.92));
+            }
+            // S2: Vinyl Crunch Snare
+            let n2 = (sr * 0.20) as usize;
+            let mut l2 = Vec::with_capacity(n2);
+            let mut r2 = Vec::with_capacity(n2);
+            let mut lp = 0.0f32;
+            for i in 0..n2 {
+                let t = i as f32 / n2 as f32;
+                let wn = xorshift_noise(&mut rng);
+                lp += (wn - lp) * 0.25;
+                let body = (i as f32 * 185.0 * tau / sr).sin() * (1.0 - t).powi(4);
+                let s = quant12((lp * 0.8 + body * 0.65) * (1.0 - t).powi(2));
+                l2.push(s * 0.9);
+                r2.push(s * 0.85);
+            }
+            // S3: Lo-Fi Hat
+            let n3 = (sr * 0.11) as usize;
+            let mut l3 = Vec::with_capacity(n3);
+            let mut prev = 0.0f32;
+            for i in 0..n3 {
+                let t = i as f32 / n3 as f32;
+                let wn = xorshift_noise(&mut rng);
+                let hp = wn - prev * 0.88;
+                prev = wn;
+                l3.push(quant12(hp * (1.0 - t).powi(3) * 0.72));
+            }
+            // S4: Warm Rhodes Chop (Cm9 12-bit)
+            let n4 = (sr * 0.42) as usize;
+            let mut l4 = Vec::with_capacity(n4);
+            let mut r4 = Vec::with_capacity(n4);
+            let freqs = [261.63f32, 311.13, 392.0, 466.16, 587.33];
+            for i in 0..n4 {
+                let t = i as f32 / n4 as f32;
+                let env = (t * 35.0).min(1.0) * (1.0 - t).powf(1.5);
+                let mut sl = 0.0f32;
+                let mut sr_v = 0.0f32;
+                for (k, &f) in freqs.iter().enumerate() {
+                    let tine = (i as f32 * f * 3.0 * tau / sr).sin() * (1.0 - t).powi(5) * 0.25;
+                    let tone = (i as f32 * f * tau / sr).sin() + tine;
+                    if k % 2 == 0 {
+                        sl += tone;
+                    } else {
+                        sr_v += tone;
+                    }
+                }
+                l4.push(quant12((sl * 0.34 + sr_v * 0.18) * env));
+                r4.push(quant12((sr_v * 0.34 + sl * 0.18) * env));
+            }
+            [
+                ("12b Dusty Kick", synth_mono_buf(sample_rate, l1)),
+                (
+                    "Vinyl Snare",
+                    SampleBuffer {
+                        left: l2,
+                        right: r2,
+                        sample_rate,
+                    },
+                ),
+                ("Lo-Fi Hat", synth_mono_buf(sample_rate, l3)),
+                (
+                    "Rhodes Chop",
+                    SampleBuffer {
+                        left: l4,
+                        right: r4,
+                        sample_rate,
+                    },
+                ),
+            ]
+        }
+        // 2: MEDIEVAL / FOLK (EP-1320 acoustic/physical-modeling vibe)
+        2 => {
+            // S1: War Frame Drum (68 Hz resonant membrane + skin slap)
+            let n1 = (sr * 0.42) as usize;
+            let mut l1 = Vec::with_capacity(n1);
+            let mut ph = 0.0f32;
+            for i in 0..n1 {
+                let t = i as f32 / n1 as f32;
+                ph += (66.0 + 48.0 * (1.0 - t).powi(6)) / sr;
+                let skin = (ph * tau).sin() * 0.85 + (ph * tau * 1.59).sin() * 0.28;
+                let slap = xorshift_noise(&mut rng) * (1.0 - t).powi(18) * 0.45;
+                l1.push(((skin + slap) * (1.0 - t).powf(1.4) * 1.2).tanh() * 0.90);
+            }
+            // S2: Medieval Tambourine (bright metallic jingles)
+            let n2 = (sr * 0.24) as usize;
+            let mut l2 = Vec::with_capacity(n2);
+            let mut r2 = Vec::with_capacity(n2);
+            let mut prev = 0.0f32;
+            for i in 0..n2 {
+                let t = i as f32 / n2 as f32;
+                let wn = xorshift_noise(&mut rng);
+                let hp = wn - prev * 0.92;
+                prev = wn;
+                let ring = (i as f32 * 4120.0 * tau / sr).sin() * 0.35
+                    + (i as f32 * 5890.0 * tau / sr).sin() * 0.30;
+                let env = (1.0 - t).powf(2.2);
+                l2.push((hp * 0.55 + ring * 0.45) * env * 0.78);
+                r2.push((-hp * 0.55 + ring * 0.45) * env * 0.78);
+            }
+            // S3: Plucked Lute Chord (Karplus-Strong D-minor medieval fifths)
+            let (l3, r3) = synth_karplus_chord(
+                sr,
+                &[146.83, 220.0, 293.66, 349.23],
+                0.55,
+                0.994,
+                0xCAFE_1320,
+            );
+            // S4: Medieval Brass War Horn (D2 + A2 resonant fifth)
+            let n4 = (sr * 0.65) as usize;
+            let mut l4 = Vec::with_capacity(n4);
+            let mut r4 = Vec::with_capacity(n4);
+            let mut lp = 0.0f32;
+            for i in 0..n4 {
+                let t = i as f32 / n4 as f32;
+                let env = (t * 8.0).min(1.0) * (1.0 - t).powf(1.2);
+                let saw1 = ((i as f32 * 146.83 / sr) % 1.0) * 2.0 - 1.0;
+                let saw2 = ((i as f32 * 220.0 / sr) % 1.0) * 2.0 - 1.0;
+                lp += ((saw1 * 0.65 + saw2 * 0.45) - lp) * (0.04 + env * 0.10);
+                l4.push((lp * 1.4).tanh() * env * 0.80);
+                r4.push((lp * 1.35).tanh() * env * 0.78);
+            }
+            [
+                ("War Frame Drum", synth_mono_buf(sample_rate, l1)),
+                (
+                    "Tambourine",
+                    SampleBuffer {
+                        left: l2,
+                        right: r2,
+                        sample_rate,
+                    },
+                ),
+                (
+                    "Lute Chord",
+                    SampleBuffer {
+                        left: l3,
+                        right: r3,
+                        sample_rate,
+                    },
+                ),
+                (
+                    "War Horn",
+                    SampleBuffer {
+                        left: l4,
+                        right: r4,
+                        sample_rate,
+                    },
+                ),
+            ]
+        }
+        // 3: DNB / JUNGLE
+        3 => {
+            let n1 = (sr * 0.22) as usize;
+            let mut l1 = Vec::with_capacity(n1);
+            let mut ph = 0.0f32;
+            for i in 0..n1 {
+                let t = i as f32 / n1 as f32;
+                ph += (56.0 + 185.0 * (1.0 - t).powi(7)) / sr;
+                l1.push(((ph * tau).sin() * 1.4).tanh() * (1.0 - t).powf(1.7) * 0.94);
+            }
+            let n2 = (sr * 0.17) as usize;
+            let mut l2 = Vec::with_capacity(n2);
+            let mut r2 = Vec::with_capacity(n2);
+            for i in 0..n2 {
+                let t = i as f32 / n2 as f32;
+                let body = (i as f32 * 215.0 * tau / sr).sin() * (1.0 - t).powi(4);
+                let wire = xorshift_noise(&mut rng) * (1.0 - t).powi(2);
+                let s = ((body * 0.75 + wire * 0.65) * 1.3).tanh() * 0.88;
+                l2.push(s);
+                r2.push(s * 0.92);
+            }
+            let n3 = (sr * 0.36) as usize;
+            let mut l3 = Vec::with_capacity(n3);
+            let mut r3 = Vec::with_capacity(n3);
+            for i in 0..n3 {
+                let t = i as f32 / n3 as f32;
+                let fm = (i as f32 * 1840.0 * tau / sr
+                    + (i as f32 * 3190.0 * tau / sr).sin() * 2.2)
+                    .sin();
+                let env = (1.0 - t).powf(2.4);
+                l3.push(fm * env * 0.55);
+                r3.push(-fm * env * 0.52);
+            }
+            let n4 = (sr * 0.45) as usize;
+            let mut l4 = Vec::with_capacity(n4);
+            let mut r4 = Vec::with_capacity(n4);
+            let mut lp = 0.0f32;
+            for i in 0..n4 {
+                let t = i as f32 / n4 as f32;
+                let s1 = ((i as f32 * 55.0 / sr) % 1.0) * 2.0 - 1.0;
+                let s2 = ((i as f32 * 55.55 / sr) % 1.0) * 2.0 - 1.0;
+                let s3 = ((i as f32 * 54.45 / sr) % 1.0) * 2.0 - 1.0;
+                lp += ((s1 + s2 + s3) * 0.33 - lp) * (0.04 + (1.0 - t) * 0.14);
+                let env = (1.0 - t).powf(1.2);
+                l4.push((lp * 1.8).tanh() * env * 0.85);
+                r4.push(((lp + (s2 - s3) * 0.18) * 1.8).tanh() * env * 0.85);
+            }
+            [
+                ("Tight Sub Kick", synth_mono_buf(sample_rate, l1)),
+                (
+                    "Break Snare",
+                    SampleBuffer {
+                        left: l2,
+                        right: r2,
+                        sample_rate,
+                    },
+                ),
+                (
+                    "Jungle Ride",
+                    SampleBuffer {
+                        left: l3,
+                        right: r3,
+                        sample_rate,
+                    },
+                ),
+                (
+                    "Reese Stab",
+                    SampleBuffer {
+                        left: l4,
+                        right: r4,
+                        sample_rate,
+                    },
+                ),
+            ]
+        }
+        // 4: ACID / RAVE
+        4 => {
+            let n1 = (sr * 0.34) as usize;
+            let mut l1 = Vec::with_capacity(n1);
+            let mut ph = 0.0f32;
+            for i in 0..n1 {
+                let t = i as f32 / n1 as f32;
+                ph += (46.0 + 210.0 * (1.0 - t).powi(6)) / sr;
+                l1.push(((ph * tau).sin() * 2.8).tanh() * (1.0 - t).powf(1.2) * 0.94);
+            }
+            let n2 = (sr * 0.36) as usize;
+            let mut l2 = Vec::with_capacity(n2);
+            let mut r2 = Vec::with_capacity(n2);
+            let freqs = [220.0f32, 261.63, 329.63, 440.0];
+            for i in 0..n2 {
+                let t = i as f32 / n2 as f32;
+                let env = (1.0 - t).powf(1.8);
+                let mut sl = 0.0f32;
+                let mut sr_v = 0.0f32;
+                for (k, &f) in freqs.iter().enumerate() {
+                    let s = ((i as f32 * f / sr) % 1.0) * 2.0 - 1.0;
+                    if k % 2 == 0 {
+                        sl += s;
+                    } else {
+                        sr_v += s;
+                    }
+                }
+                l2.push((sl * 0.45 + sr_v * 0.25).tanh() * env * 0.82);
+                r2.push((sr_v * 0.45 + sl * 0.25).tanh() * env * 0.82);
+            }
+            let n3 = (sr * 0.22) as usize;
+            let mut l3 = Vec::with_capacity(n3);
+            let mut ph3 = 0.0f32;
+            for i in 0..n3 {
+                let t = i as f32 / n3 as f32;
+                ph3 += (90.0 + 1800.0 * (1.0 - t).powi(4)) / sr;
+                l3.push((ph3 * tau).sin() * (1.0 - t).powf(1.4) * 0.85);
+            }
+            let n4 = (sr * 0.28) as usize;
+            let mut l4 = Vec::with_capacity(n4);
+            let mut r4 = Vec::with_capacity(n4);
+            for i in 0..n4 {
+                let t = i as f32 / n4 as f32;
+                let s = (i as f32 * 520.0 * tau / sr).sin() * 0.6
+                    + (i as f32 * 1350.0 * tau / sr).sin() * 0.4;
+                let env = (1.0 - t).powf(1.6);
+                l4.push(s * env * 0.78);
+                r4.push(s * env * 0.78);
+            }
+            [
+                ("Hardcore Kick", synth_mono_buf(sample_rate, l1)),
+                (
+                    "Rave Stab",
+                    SampleBuffer {
+                        left: l2,
+                        right: r2,
+                        sample_rate,
+                    },
+                ),
+                ("Acid Zap", synth_mono_buf(sample_rate, l3)),
+                (
+                    "Formant Hit",
+                    SampleBuffer {
+                        left: l4,
+                        right: r4,
+                        sample_rate,
+                    },
+                ),
+            ]
+        }
+        // 5: DUB / REGGAE
+        _ => {
+            // S1: Classic Dub Siren
+            let n1 = (sr * 0.65) as usize;
+            let mut l1 = Vec::with_capacity(n1);
+            let mut ph = 0.0f32;
+            for i in 0..n1 {
+                let t = i as f32 / n1 as f32;
+                let lfo = (i as f32 * 6.5 * tau / sr).sin();
+                ph += (520.0 + lfo * 240.0) / sr;
+                let sq = if (ph * tau).sin() >= 0.0 { 0.65 } else { -0.65 };
+                l1.push(sq * (1.0 - t).powf(1.1) * 0.68);
+            }
+            // S2: Spring Rimshot
+            let n2 = (sr * 0.14) as usize;
+            let mut l2 = Vec::with_capacity(n2);
+            for i in 0..n2 {
+                let t = i as f32 / n2 as f32;
+                let s = (i as f32 * 440.0 * tau / sr).sin() * 0.55
+                    + (i as f32 * 1680.0 * tau / sr).sin() * 0.45
+                    + xorshift_noise(&mut rng) * 0.25;
+                l2.push((s * 1.4).tanh() * (1.0 - t).powi(4) * 0.85);
+            }
+            // S3: Dub Skank Organ Chord
+            let (l3, r3) =
+                synth_karplus_chord(sr, &[261.63, 311.13, 392.0], 0.28, 0.985, 0xD0B0_0420);
+            // S4: Abyss 38 Hz Sub Drop
+            let n4 = (sr * 0.60) as usize;
+            let mut l4 = Vec::with_capacity(n4);
+            let mut ph4 = 0.0f32;
+            for i in 0..n4 {
+                let t = i as f32 / n4 as f32;
+                ph4 += (38.0 + 75.0 * (1.0 - t).powi(4)) / sr;
+                l4.push(((ph4 * tau).sin() * 1.25).tanh() * (1.0 - t).powf(1.1) * 0.94);
+            }
+            [
+                ("Dub Siren", synth_mono_buf(sample_rate, l1)),
+                ("Spring Rimshot", synth_mono_buf(sample_rate, l2)),
+                (
+                    "Dub Skank",
+                    SampleBuffer {
+                        left: l3,
+                        right: r3,
+                        sample_rate,
+                    },
+                ),
+                ("Abyss Sub Drop", synth_mono_buf(sample_rate, l4)),
+            ]
+        }
+    }
+}
+
 /// Generates a ready-to-play 4-slot stereo sample pack (Sub Impact, Club Clap, Chord Stab, Riser Crash).
 pub fn build_builtin_sample_pack(
     sample_rate: u32,

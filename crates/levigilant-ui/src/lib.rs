@@ -36,8 +36,8 @@ use levigilant_control::{
 };
 use levigilant_engine::{
     AudioCommand, HotReloadCoordinator, MAX_SAMPLE_SLOTS, NodeId, PatchCable, RealtimeCore,
-    ReloadEvent, StereoRecBlock, TelemetryBlock, WasmNode, WavRecorder, build_builtin_sample_pack,
-    decode_wav_file, drain_trash,
+    ReloadEvent, SAMPLE_PACK_NAMES, StereoRecBlock, TelemetryBlock, WasmNode, WavRecorder,
+    build_sample_pack, decode_wav_file, drain_trash,
 };
 use levigilant_kernel::{KernelState, SemanticAction};
 use rtrb::{Consumer, Producer};
@@ -179,10 +179,12 @@ pub struct LeVigilantApp {
     key_transpose: i8, // Transposition harmonique globale (-5..=+6 demi-tons)
     held_midi: Option<u8>,
     user_melody_ui: [u8; 16],
-    // Sampler WAV 4 slots (drag & drop .wav natif + volume dans le Mixer)
+    // Sampler WAV 4 slots (drag & drop .wav + 6 packs natifs + navigateur local samples/)
     sampler_gain: f32,
     sampler_names: [String; MAX_SAMPLE_SLOTS],
     next_sample_slot: usize,
+    active_sample_pack: usize,
+    local_sample_packs: Vec<(String, std::path::PathBuf)>,
     node_muted: [bool; 8],
     solo_node: Option<usize>,
     // Niveaux de mixage des 3 pistes sonores (N1 Lead/Bass, N2 Chords, N3 Drums)
@@ -330,6 +332,8 @@ impl LeVigilantApp {
                 "S4 (Drop .wav)".to_string(),
             ],
             next_sample_slot: 0,
+            active_sample_pack: 0,
+            local_sample_packs: Vec::new(),
             node_muted: [false; 8],
             solo_node: None,
             track_levels: [0.52, 0.55, 0.78], // N1 Lead, N2 Chords, N3 Drums
@@ -349,7 +353,8 @@ impl LeVigilantApp {
             building: false,
         };
         // Charge le pack de 4 samples studio par défaut et génère un morceau frais à chaque ouverture !
-        app.load_builtin_sample_pack();
+        app.load_sample_pack(0);
+        app.scan_local_sample_packs();
         app.generate_fresh_track();
         app
     }
@@ -466,8 +471,10 @@ impl LeVigilantApp {
         self.push_log("[EUCLID] Generated coherent polyrhythm across targeted tracks");
     }
 
-    fn load_builtin_sample_pack(&mut self) {
-        let pack = build_builtin_sample_pack(self.sample_rate);
+    fn load_sample_pack(&mut self, pack_idx: usize) {
+        let idx = pack_idx % SAMPLE_PACK_NAMES.len();
+        self.active_sample_pack = idx;
+        let pack = build_sample_pack(idx, self.sample_rate);
         for (slot, (name, buf)) in pack.into_iter().enumerate() {
             self.sampler_names[slot] = name.to_string();
             let _ = self.cmd_tx.push(AudioCommand::LoadSample {
@@ -475,7 +482,64 @@ impl LeVigilantApp {
                 buffer: Box::new(buf),
             });
         }
-        self.push_log("[SAMPLER] Loaded built-in 4-slot studio pack (S1..S4)");
+        self.push_log(format!(
+            "[SAMPLER] Loaded built-in pack '{}'",
+            SAMPLE_PACK_NAMES[idx]
+        ));
+    }
+
+    fn scan_local_sample_packs(&mut self) {
+        self.local_sample_packs.clear();
+        let root = std::path::Path::new("samples");
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir()
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && !name.starts_with('.')
+                {
+                    self.local_sample_packs.push((name.to_string(), path));
+                }
+            }
+        }
+        self.local_sample_packs.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    fn load_local_wav_pack(&mut self, dir: &std::path::Path, label: &str) {
+        let mut wavs: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+                {
+                    wavs.push(p);
+                }
+            }
+        }
+        wavs.sort();
+        let mut loaded = 0usize;
+        for (slot, path) in wavs.into_iter().take(MAX_SAMPLE_SLOTS).enumerate() {
+            if let Ok(buf) = decode_wav_file(&path) {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("WAV")
+                    .chars()
+                    .take(16)
+                    .collect();
+                self.sampler_names[slot] = name;
+                let _ = self.cmd_tx.push(AudioCommand::LoadSample {
+                    slot,
+                    buffer: Box::new(buf),
+                });
+                loaded += 1;
+            }
+        }
+        self.push_log(format!(
+            "[SAMPLER] Loaded {loaded} WAV(s) from local pack 'samples/{label}'"
+        ));
     }
 
     fn generate_fresh_track(&mut self) {
@@ -1446,6 +1510,25 @@ impl LeVigilantApp {
                 value: v,
             });
         }
+        // Auto-appairage cohérent du Pack de Samples + nuances par style
+        let target_pack = if p.name.contains("Lo-Fi") {
+            1
+        } else {
+            p.category.default_sample_pack()
+        };
+        if target_pack != self.active_sample_pack {
+            self.load_sample_pack(target_pack);
+        }
+        if p.name.contains("Lo-Fi") {
+            self.fx_rack[2] = 0.24; // Grain 12-bit subtil
+            self.sync_fx_rack();
+        } else if p.name.contains("Medieval") {
+            self.drone_enabled = true;
+            self.drone_level = 0.34;
+            self.drone_mode = 1; // Fifth Drone modal
+            self.sync_drone();
+        }
+
         self.push_log(format!("[PRESET] {} / {}", p.category.label(), p.name));
         self.anchor = Some(self.capture_snapshot());
     }
@@ -4305,7 +4388,7 @@ impl eframe::App for LeVigilantApp {
                                                 .on_hover_text("Recharger le pack 4 samples intégrés")
                                                 .clicked()
                                             {
-                                                self.load_builtin_sample_pack();
+                                                self.load_sample_pack(self.active_sample_pack);
                                             }
                                         });
                                         ui.horizontal(|ui| {
@@ -4352,6 +4435,94 @@ impl eframe::App for LeVigilantApp {
                                                 }
                                             }
                                         });
+                                        ui.add_space(4.0);
+                                        // Sélecteur 1-clic des 6 Packs natifs (100% GPLv3)
+                                        let mut pack_req: Option<usize> = None;
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new("PACKS:")
+                                                    .monospace()
+                                                    .size(9.0)
+                                                    .color(AMBER_GOLD),
+                                            );
+                                            for (pi, pname) in SAMPLE_PACK_NAMES.iter().enumerate() {
+                                                let active = self.active_sample_pack == pi;
+                                                if ui
+                                                    .selectable_label(
+                                                        active,
+                                                        RichText::new(*pname)
+                                                            .monospace()
+                                                            .size(9.0)
+                                                            .color(if active {
+                                                                NEON_CYAN
+                                                            } else {
+                                                                TEXT_MUTED
+                                                            }),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    pack_req = Some(pi);
+                                                }
+                                            }
+                                        });
+                                        if let Some(pi) = pack_req {
+                                            self.load_sample_pack(pi);
+                                        }
+
+                                        // Navigateur de dossiers locaux `./samples/<pack>/*.wav` (CC0 / packs perso)
+                                        let mut local_req: Option<(String, std::path::PathBuf)> =
+                                            None;
+                                        let mut rescan_req = false;
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new("LOCAL samples/:")
+                                                    .monospace()
+                                                    .size(9.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            if self.local_sample_packs.is_empty() {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "(vide - lance scripts/fetch_cc0_packs.sh ou depose des .wav)",
+                                                    )
+                                                    .monospace()
+                                                    .size(8.5)
+                                                    .color(TEXT_MUTED),
+                                                );
+                                            } else {
+                                                for (lname, lpath) in &self.local_sample_packs {
+                                                    if ui
+                                                        .small_button(
+                                                            RichText::new(lname)
+                                                                .monospace()
+                                                                .size(9.0)
+                                                                .color(NEON_MINT),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        local_req =
+                                                            Some((lname.clone(), lpath.clone()));
+                                                    }
+                                                }
+                                            }
+                                            if ui
+                                                .small_button(
+                                                    RichText::new("RESCAN")
+                                                        .monospace()
+                                                        .size(8.5)
+                                                        .color(AMBER_GOLD),
+                                                )
+                                                .clicked()
+                                            {
+                                                rescan_req = true;
+                                            }
+                                        });
+                                        if rescan_req {
+                                            self.scan_local_sample_packs();
+                                        }
+                                        if let Some((lname, lpath)) = local_req {
+                                            self.load_local_wav_pack(&lpath, &lname);
+                                        }
                                     });
                                     if let Some(s) = trig_sample {
                                         let _ = self.cmd_tx.push(AudioCommand::TriggerSample {

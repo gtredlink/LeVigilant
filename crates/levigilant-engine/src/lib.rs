@@ -22,7 +22,8 @@ pub use hot_reload::{
 pub use realtime::{AudioCommand, PatchCable, RealtimeCore, TelemetryBlock};
 pub use recorder::{StereoRecBlock, WavRecorder};
 pub use sampler::{
-    MAX_SAMPLE_SLOTS, SampleBuffer, SamplerCore, build_builtin_sample_pack, decode_wav_file,
+    MAX_SAMPLE_SLOTS, SAMPLE_PACK_NAMES, SampleBuffer, SamplerCore, build_builtin_sample_pack,
+    build_sample_pack, decode_wav_file,
 };
 pub use wasm_node::WasmNode;
 

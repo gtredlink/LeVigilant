@@ -10,5 +10,6 @@
 HANDOFF_LOCAL.md
 recordings/
 
-# Local Sound Lab user presets
+# Local Sound Lab user presets & local WAV sample packs
 user_presets.json
+samples/

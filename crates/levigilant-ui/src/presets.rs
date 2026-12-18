@@ -42,10 +42,11 @@ pub enum PresetCategory {
     SciFiAmbient,
     AcidRave,
     HouseGroove,
+    LoFiMedieval,
 }
 
 impl PresetCategory {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::BassHouse,
         Self::AnalogFm1,
         Self::DrumAndBass,
@@ -56,7 +57,23 @@ impl PresetCategory {
         Self::SciFiAmbient,
         Self::AcidRave,
         Self::HouseGroove,
+        Self::LoFiMedieval,
     ];
+
+    pub fn default_sample_pack(self) -> usize {
+        match self {
+            Self::BassHouse
+            | Self::Techno
+            | Self::HouseGroove
+            | Self::RockPostPunk
+            | Self::MetalCore => 0,
+            Self::AnalogFm1 => 1,
+            Self::LoFiMedieval => 2,
+            Self::DrumAndBass => 3,
+            Self::AcidRave => 4,
+            Self::DubAndBass | Self::SciFiAmbient => 5,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -70,6 +87,7 @@ impl PresetCategory {
             Self::SciFiAmbient => "SCI-FI / AMBIENT",
             Self::AcidRave => "ACID & RAVE",
             Self::HouseGroove => "HOUSE & GROOVE",
+            Self::LoFiMedieval => "LO-FI / MEDIEVAL",
         }
     }
 }
@@ -722,6 +740,67 @@ pub const PRESETS: &[MusicalPreset] = &[
         lead_params: [0.54, 0.62, 0.66, 0.84],
         chord_params: [0.68, 0.64, 0.68, 0.64],
         fx_params: [0.84, 0.34, 0.46, 0.60],
+    },
+    // ==================== 11. LO-FI / MEDIEVAL ====================
+    MusicalPreset {
+        category: PresetCategory::LoFiMedieval,
+        name: "Medieval War Tavern",
+        subtitle: "Plucked lute modal riff, resonant war drums & dark fifth drone",
+        bpm: 108.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 5,  // Dm9 modal
+        lead_engine: 4, // FM Pluck / Lute vibe
+        drum_kit: 3,    // Deep Perc
+        kick_mask: steps(&[0, 3, 8, 11]),
+        snare_mask: steps(&[4, 12, 14]),
+        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
+        mix: [0.82, 0.60, 0.90],
+        macros: [0.64, 0.68, 0.44, 0.36],
+        lead_params: [0.46, 0.68, 0.48, 0.86],
+        chord_params: [0.58, 0.52, 0.55, 0.48],
+        fx_params: [0.80, 0.24, 0.38, 0.56],
+    },
+    MusicalPreset {
+        category: PresetCategory::LoFiMedieval,
+        name: "Lo-Fi 12-Bit Dusty",
+        subtitle: "Dusty swung boom-bap groove, warm Moog sub & Rhodes chords",
+        bpm: 88.0,
+        auto_arrange: false,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 0,  // Cm9 jazzy
+        lead_engine: 6, // Moog Ladder warm sub
+        drum_kit: 0,    // Warm 909/808
+        kick_mask: steps(&[0, 7, 10]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
+        mix: [0.78, 0.72, 0.88],
+        macros: [0.52, 0.58, 0.28, 0.34],
+        lead_params: [0.36, 0.52, 0.62, 0.86],
+        chord_params: [0.72, 0.64, 0.56, 0.62],
+        fx_params: [0.72, 0.22, 0.32, 0.48],
+    },
+    MusicalPreset {
+        category: PresetCategory::Techno,
+        name: "909 Warehouse Sub",
+        subtitle: "Deep 45 Hz 909 sub kick, hypnotic Moog bassline & dub space",
+        bpm: 132.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 1,  // Phrygian Techno
+        lead_engine: 6, // Moog Ladder sub
+        drum_kit: 0,    // 909 Techno
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[2, 6, 10, 14, 15]),
+        mix: [0.82, 0.50, 0.96],
+        macros: [0.78, 0.72, 0.52, 0.40],
+        lead_params: [0.48, 0.56, 0.54, 0.90],
+        chord_params: [0.44, 0.54, 0.52, 0.76],
+        fx_params: [0.82, 0.32, 0.42, 0.52],
     },
 ];
 
