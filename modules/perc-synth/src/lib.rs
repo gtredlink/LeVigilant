@@ -37,6 +37,7 @@ struct CombatDrumState {
     tom_pitch: f32,
     hat_hp_prev: f32,
     snare_hp_prev: f32,
+    sub_rumble_lp: f32,
     rng: u32,
 
     kick_lvl: f32,
@@ -65,6 +66,7 @@ static mut STATE: CombatDrumState = CombatDrumState {
     tom_pitch: 180.0,
     hat_hp_prev: 0.0,
     snare_hp_prev: 0.0,
+    sub_rumble_lp: 0.0,
     rng: 0x517C_C1B7,
     kick_lvl: 0.90,
     snare_lvl: 0.88,
@@ -232,11 +234,28 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             } else {
                 fast_sin(st.kick_ph * TAU)
             };
-            let kick_raw = (kick_osc * st.kick_env * 1.28
-                + fast_sin(st.kick_ph * TAU * 2.0) * st.kick_pitch_env * 0.24
-                + kick_click * 0.30)
+            // Séparation Pro Sound-System : attaque saturée + corps Sub Sinusoïdal PUR (jamais écrasé par soft_clip !)
+            let punch_raw = (kick_osc * st.kick_pitch_env * 0.95
+                + fast_sin(st.kick_ph * TAU * 2.0) * st.kick_pitch_env * 0.30
+                + kick_click * 0.32)
                 * st.kick_lvl;
-            let mut kick_s = soft_clip(kick_raw * kick_drive);
+            let kick_attack = soft_clip(punch_raw * kick_drive);
+            let sub_gain = match st.kit {
+                0 => 1.15, // 909 TECHNO : vrai poids sub 45 Hz
+                3 => 1.25, // DUB / TRIBAL : sub abyssal 42 Hz
+                4 => 1.32, // 808 SUB : sub 40 Hz massif
+                5 => 1.22, // HARDTEK / GABBER : sub énorme sous la disto
+                1 => 0.92, // DNB BREAK : sub serré
+                _ => 0.88,
+            };
+            let pure_sub = fast_sin(st.kick_ph * TAU) * st.kick_env * st.kick_lvl * sub_gain;
+            // Techno Sub-Rumble (~65 Hz) sur les kits électroniques/sub
+            let rumble_amt = match st.kit {
+                0 | 3 | 4 | 5 => 0.42,
+                _ => 0.14,
+            };
+            st.sub_rumble_lp += (pure_sub - st.sub_rumble_lp) * 0.0095;
+            let mut kick_s = kick_attack * 0.72 + pure_sub * 0.85 + st.sub_rumble_lp * rumble_amt;
             if st.kit == 6 {
                 // Quantification 12-bit Lo-Fi
                 kick_s = ((kick_s * 18.0) as i32 as f32) / 18.0;
@@ -327,13 +346,22 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             let crash_s = hp_hat * st.crash_env * 0.42 * st.hat_lvl;
             st.crash_env *= 0.99972;
 
-            let drive = 1.15 + st.punch * 0.55 + st.energy * 0.20;
-            let out_l = soft_clip(
-                (kick_s + snare_l + hat_s * 1.10 + tom_s * 1.15 + crash_s) * drive * 0.72,
-            );
-            let out_r = soft_clip(
-                (kick_s + snare_r + hat_s * 0.85 + tom_s * 0.80 - crash_s * 0.95) * drive * 0.72,
-            );
+            // Mix final haute dynamique : laisse passer le 45 Hz sans l'écraser jusqu'à 0.85, puis soft-knee au-delà
+            let knee = |x: f32| -> f32 {
+                let ax = if x < 0.0 { -x } else { x };
+                if ax <= 0.85 {
+                    x
+                } else {
+                    let s = if x < 0.0 { -1.0 } else { 1.0 };
+                    let over = ax - 0.85;
+                    s * (0.85 + 0.14 * (over / (0.14 + over)))
+                }
+            };
+            let top_drive = 1.0 + st.punch * 0.35 + st.energy * 0.15;
+            let top_l = (snare_l + hat_s * 1.05 + tom_s * 1.10 + crash_s) * top_drive * 0.68;
+            let top_r = (snare_r + hat_s * 0.85 + tom_s * 0.80 - crash_s * 0.92) * top_drive * 0.68;
+            let out_l = knee(kick_s + top_l);
+            let out_r = knee(kick_s + top_r);
 
             OUTPUT_BUF[i] = out_l;
             OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = out_r;
