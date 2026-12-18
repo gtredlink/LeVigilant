@@ -1967,6 +1967,7 @@ impl eframe::App for LeVigilantApp {
             ui.add_space(5.0);
             ui.horizontal(|ui| {
                 draw_submarine_badge(ui, self.last_telem.beat_phase, self.kernel.playing);
+                ui.add_space(6.0);
 
                 ui.label(
                     RichText::new("LE VIGILANT")

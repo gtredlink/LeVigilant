@@ -63,20 +63,20 @@ pub fn apply_cyber_theme(ctx: &egui::Context) {
 
 /// Dessine le logo vectoriel du sous-marin SNLE LeVigilant avec onde sonar pulsée au BPM.
 pub fn draw_submarine_badge(ui: &mut egui::Ui, beat_phase: f32, playing: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 26.0), Sense::hover());
     let painter = ui.painter_at(rect);
-    let c = rect.center();
+    let c = Pos2::new(rect.left() + 21.0, rect.center().y + 1.0);
 
-    // Onde sonar pulsée au rythme du beat
+    // Onde sonar pulsée au rythme du beat (entièrement contenue dans le rect)
     let pulse = if playing {
         (1.0 - beat_phase).powf(2.0)
     } else {
         0.15
     };
     let ring_alpha = (30.0 + pulse * 140.0) as u8;
-    let ring_r = 7.0 + beat_phase * 11.0;
+    let ring_r = 4.5 + beat_phase * 7.5;
     painter.circle_stroke(
-        Pos2::new(c.x + 12.0, c.y),
+        Pos2::new(c.x + 15.0, c.y),
         ring_r,
         Stroke::new(
             1.0,
