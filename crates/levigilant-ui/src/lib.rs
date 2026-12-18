@@ -13,7 +13,9 @@ mod widgets;
 use crate::presets::{
     DRUM_KITS, LEAD_ENGINES, PRESETS, PresetCategory, STYLE_NAMES, presets_in_category,
 };
-use crate::sound_lab::{MutateRng, SceneSnapshot, UserSound, load_user_sounds, save_user_sounds};
+use crate::sound_lab::{
+    MutateRng, SceneSnapshot, UserSound, euclidean_mask, load_user_sounds, save_user_sounds,
+};
 
 use std::collections::VecDeque;
 use std::process::Command;
@@ -44,7 +46,7 @@ use crate::widgets::{
     ALERT_RED, AMBER_GOLD, BORDER_SUBTLE, NEON_CYAN, NEON_MAGENTA, NEON_MINT, PANEL_DARK,
     ScopeView, TEXT_MUTED, apply_cyber_theme, compute_spectrum_32, draw_cable_connector,
     draw_gate_matrix, draw_loudness_curve, draw_phosphor_scope, draw_rotary_encoder,
-    draw_spectrum_32, draw_step_counter_16,
+    draw_spectrum_32, draw_step_counter_16, draw_submarine_badge,
 };
 
 const SCOPE_HISTORY: usize = 1024;
@@ -156,6 +158,10 @@ pub struct LeVigilantApp {
     dj_filter: f32,
     tape_stop_held: bool,
     sample_masks: [u16; MAX_SAMPLE_SLOTS],
+    // Mode Euclidien par piste : [0=KICK, 1=SNARE, 2=HATS, 3=LEAD, 4=SAMPLER S1]
+    euclid_open: bool,
+    euclid_hits: [u8; 5],
+    euclid_rot: [u8; 5],
     // MIDI USB / Virtual (FM-1 ready) + Clavier Live + Enregistrement mélodique quantifié
     midi_rx: mpsc::Receiver<MidiEvent>,
     midi_tx_clone: mpsc::Sender<MidiEvent>,
@@ -294,6 +300,9 @@ impl LeVigilantApp {
             dj_filter: 0.0,
             tape_stop_held: false,
             sample_masks: [0; MAX_SAMPLE_SLOTS],
+            euclid_open: false,
+            euclid_hits: [4, 2, 8, 7, 3],
+            euclid_rot: [0, 4, 2, 0, 0],
             midi_rx,
             midi_tx_clone: midi_tx,
             _midi_conn: midi_conn,
@@ -335,6 +344,51 @@ impl LeVigilantApp {
         app.load_builtin_sample_pack();
         app.generate_fresh_track();
         app
+    }
+
+    fn apply_euclid_track(&mut self, track_idx: usize) {
+        let len = if self.meter_7_8 { 14u8 } else { 16u8 };
+        let hits = self.euclid_hits[track_idx].min(len);
+        let rot = self.euclid_rot[track_idx] % len;
+        let mask = euclidean_mask(hits, len, rot);
+
+        match track_idx {
+            0 => {
+                self.kick_mask = mask;
+                self.sync_sequencer_and_engines();
+            }
+            1 => {
+                self.snare_mask = mask;
+                self.sync_sequencer_and_engines();
+            }
+            2 => {
+                self.hat_mask = mask;
+                self.sync_sequencer_and_engines();
+            }
+            3 => {
+                let scale = self.scale_notes_12();
+                self.clear_user_melody();
+                const DEGS: [usize; 8] = [0, 2, 4, 7, 5, 4, 2, 0];
+                let mut note_i = 0usize;
+                for s in 0..(len as usize) {
+                    if (mask & (1u16 << s)) != 0 {
+                        let midi = scale[DEGS[note_i % DEGS.len()]];
+                        note_i += 1;
+                        self.user_melody_ui[s] = midi;
+                        let packed = (s * 128 + midi as usize) as f32 / 2048.0;
+                        self.dispatch_command(ControlCommand::SetNodeParam {
+                            node: NodeId(0),
+                            param: 14,
+                            value: packed.clamp(0.001, 0.998),
+                        });
+                    }
+                }
+            }
+            4 => {
+                self.sample_masks[0] = mask;
+            }
+            _ => {}
+        }
     }
 
     fn load_builtin_sample_pack(&mut self) {
@@ -1912,19 +1966,7 @@ impl eframe::App for LeVigilantApp {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(5.0);
             ui.horizontal(|ui| {
-                let (led_rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
-                let pulse = (1.0 - self.last_telem.beat_phase).powf(2.5);
-                let led_col = if self.kernel.playing {
-                    Color32::from_rgba_unmultiplied(
-                        NEON_MINT.r(),
-                        NEON_MINT.g(),
-                        NEON_MINT.b(),
-                        (80.0 + pulse * 175.0) as u8,
-                    )
-                } else {
-                    Color32::from_rgb(55, 68, 82)
-                };
-                ui.painter().circle_filled(led_rect.center(), 5.0, led_col);
+                draw_submarine_badge(ui, self.last_telem.beat_phase, self.kernel.playing);
 
                 ui.label(
                     RichText::new("LE VIGILANT")
@@ -2727,6 +2769,27 @@ impl eframe::App for LeVigilantApp {
                                                     }
                                                 }
                                             });
+
+                                        if ui
+                                            .selectable_label(
+                                                self.euclid_open,
+                                                RichText::new("EUCLID")
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(10.0)
+                                                    .color(if self.euclid_open {
+                                                        NEON_CYAN
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    }),
+                                            )
+                                            .on_hover_text(
+                                                "Générateur de polyrythmes Euclidiens par piste (Hits & Rotation)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.euclid_open = !self.euclid_open;
+                                        }
                                     });
 
                                     ui.add_space(10.0);
@@ -2833,6 +2896,81 @@ impl eframe::App for LeVigilantApp {
                                             changed = true;
                                         }
                                     });
+
+                                    let mut euclid_apply: Option<usize> = None;
+                                    if self.euclid_open {
+                                        ui.add_space(6.0);
+                                        let len_u8 = step_count as u8;
+                                        let e_tracks = [
+                                            (0usize, "KICK ", NEON_MAGENTA),
+                                            (1, "SNARE", AMBER_GOLD),
+                                            (2, "HATS ", NEON_CYAN),
+                                            (3, "LEAD ", NEON_MINT),
+                                            (4, "SMPL1", Color32::from_rgb(160, 140, 255)),
+                                        ];
+                                        egui::Frame::NONE
+                                            .fill(Color32::from_rgb(12, 18, 26))
+                                            .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                                            .corner_radius(3.0)
+                                            .inner_margin(egui::Margin::symmetric(8, 5))
+                                            .show(ui, |ui| {
+                                                for (t_idx, name, col) in e_tracks {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(name)
+                                                                .monospace()
+                                                                .strong()
+                                                                .size(9.5)
+                                                                .color(col),
+                                                        );
+                                                        let h = self.euclid_hits[t_idx].min(len_u8);
+                                                        let r = self.euclid_rot[t_idx] % len_u8;
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "E({h:>2},{len_u8}) +{r:<2}"
+                                                            ))
+                                                            .monospace()
+                                                            .size(9.5)
+                                                            .color(Color32::WHITE),
+                                                        );
+                                                        if ui.small_button("H-").clicked() {
+                                                            self.euclid_hits[t_idx] =
+                                                                h.saturating_sub(1);
+                                                            euclid_apply = Some(t_idx);
+                                                        }
+                                                        if ui.small_button("H+").clicked() {
+                                                            self.euclid_hits[t_idx] =
+                                                                (h + 1).min(len_u8);
+                                                            euclid_apply = Some(t_idx);
+                                                        }
+                                                        if ui.small_button("R-").clicked() {
+                                                            self.euclid_rot[t_idx] =
+                                                                (r + len_u8 - 1) % len_u8;
+                                                            euclid_apply = Some(t_idx);
+                                                        }
+                                                        if ui.small_button("R+").clicked() {
+                                                            self.euclid_rot[t_idx] =
+                                                                (r + 1) % len_u8;
+                                                            euclid_apply = Some(t_idx);
+                                                        }
+                                                        if ui
+                                                            .small_button(
+                                                                RichText::new("SET")
+                                                                    .monospace()
+                                                                    .size(9.0)
+                                                                    .color(col),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            euclid_apply = Some(t_idx);
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                    }
+                                    if let Some(t_idx) = euclid_apply {
+                                        self.apply_euclid_track(t_idx);
+                                    }
 
                                     ui.add_space(8.0);
                                     // Mini-console Live Pattern (style Strudel)

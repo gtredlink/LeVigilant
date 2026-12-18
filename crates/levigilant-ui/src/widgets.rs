@@ -50,6 +50,83 @@ pub fn apply_cyber_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+/// Dessine le logo vectoriel du sous-marin SNLE LeVigilant avec onde sonar pulsée au BPM.
+pub fn draw_submarine_badge(ui: &mut egui::Ui, beat_phase: f32, playing: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let c = rect.center();
+
+    // Onde sonar pulsée au rythme du beat
+    let pulse = if playing {
+        (1.0 - beat_phase).powf(2.0)
+    } else {
+        0.15
+    };
+    let ring_alpha = (30.0 + pulse * 140.0) as u8;
+    let ring_r = 7.0 + beat_phase * 11.0;
+    painter.circle_stroke(
+        Pos2::new(c.x + 12.0, c.y),
+        ring_r,
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(59, 245, 192, ring_alpha),
+        ),
+    );
+
+    let hull_col = if playing { NEON_MINT } else { TEXT_MUTED };
+    let accent = if playing { NEON_CYAN } else { BORDER_SUBTLE };
+
+    // Coque fuselée du sous-marin (profil latéral SNLE)
+    let hull = Rect::from_center_size(Pos2::new(c.x - 1.0, c.y + 2.0), Vec2::new(28.0, 8.5));
+    painter.rect_filled(hull, 4.2, Color32::from_rgb(13, 24, 34));
+    painter.rect_stroke(
+        hull,
+        4.2,
+        Stroke::new(1.4, hull_col),
+        egui::StrokeKind::Inside,
+    );
+
+    // Massif (kiosque) + périscope
+    let sail = Rect::from_min_size(Pos2::new(c.x - 3.0, c.y - 7.5), Vec2::new(8.0, 6.0));
+    painter.rect_filled(sail, 1.5, Color32::from_rgb(16, 30, 42));
+    painter.rect_stroke(
+        sail,
+        1.5,
+        Stroke::new(1.2, hull_col),
+        egui::StrokeKind::Inside,
+    );
+    // Périscope
+    painter.line_segment(
+        [
+            Pos2::new(c.x + 1.5, c.y - 7.5),
+            Pos2::new(c.x + 1.5, c.y - 10.0),
+        ],
+        Stroke::new(1.2, AMBER_GOLD),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x + 1.5, c.y - 10.0),
+            Pos2::new(c.x + 3.8, c.y - 10.0),
+        ],
+        Stroke::new(1.2, AMBER_GOLD),
+    );
+
+    // Gouvernail / empennage arrière
+    painter.line_segment(
+        [
+            Pos2::new(c.x - 15.0, c.y - 2.0),
+            Pos2::new(c.x - 15.0, c.y + 6.0),
+        ],
+        Stroke::new(1.5, accent),
+    );
+    // Hublot sonar proue lumineux
+    painter.circle_filled(
+        Pos2::new(c.x + 9.5, c.y + 2.0),
+        1.7,
+        Color32::from_rgba_unmultiplied(82, 185, 255, (120.0 + pulse * 135.0) as u8),
+    );
+}
+
 /// Dessine un encodeur rotatif vectoriel (drag vertical, molette, double-clic = reset).
 /// Retourne `true` si la valeur a changé.
 pub fn draw_rotary_encoder(
@@ -226,8 +303,13 @@ pub fn draw_phosphor_scope(ui: &mut egui::Ui, view: ScopeView<'_>) {
         egui::StrokeKind::Inside,
     );
 
-    // Graticule discret
+    // Graticule discret + réticule Sonar concentrique SNLE
     let grid_col = Color32::from_rgb(19, 28, 37);
+    let sonar_col = Color32::from_rgba_unmultiplied(59, 245, 192, 18);
+    let sc = rect.center();
+    for r in [24.0f32, 46.0, 66.0] {
+        painter.circle_stroke(sc, r, Stroke::new(1.0, sonar_col));
+    }
     for i in 1..4 {
         let y = rect.top() + rect.height() * (i as f32 / 4.0);
         painter.line_segment(

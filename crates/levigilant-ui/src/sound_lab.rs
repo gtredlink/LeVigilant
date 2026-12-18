@@ -94,3 +94,47 @@ impl MutateRng {
         ((self.next_u64() >> 40) as f32) / 16_777_216.0
     }
 }
+
+/// Computes a Bjorklund / Euclidean rhythm bitmask of `hits` evenly distributed across `len` steps
+/// (8..=16), rotated by `rot` steps.
+pub fn euclidean_mask(hits: u8, len: u8, rot: u8) -> u16 {
+    let steps = (len as usize).clamp(1, 16);
+    let k = (hits as usize).min(steps);
+    if k == 0 {
+        return 0;
+    }
+    let mut mask = 0u16;
+    for i in 0..steps {
+        // Bresenham / Euclidean pulse distribution: fires whenever floor(i*k/n) advances
+        if (i * k) % steps < k {
+            let pos = (i + rot as usize) % steps;
+            mask |= 1u16 << pos;
+        }
+    }
+    mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn euclidean_mask_produces_classic_rhythms() {
+        // E(4, 16) = steps 0, 4, 8, 12
+        assert_eq!(
+            euclidean_mask(4, 16, 0),
+            (1 << 0) | (1 << 4) | (1 << 8) | (1 << 12)
+        );
+        // E(4, 16) rotated by +2 = offbeats 2, 6, 10, 14
+        assert_eq!(
+            euclidean_mask(4, 16, 2),
+            (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14)
+        );
+        // E(5, 16) has exactly 5 hits
+        assert_eq!(euclidean_mask(5, 16, 0).count_ones(), 5);
+        // E(0, 16) = 0
+        assert_eq!(euclidean_mask(0, 16, 0), 0);
+        // E(7, 14) in 7/8 has 7 hits
+        assert_eq!(euclidean_mask(7, 14, 0).count_ones(), 7);
+    }
+}
