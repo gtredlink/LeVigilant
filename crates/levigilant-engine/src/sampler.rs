@@ -626,7 +626,7 @@ pub fn build_sample_pack(
                 l4.push(((ph4 * tau).sin() * 1.25).tanh() * (1.0 - t).powf(1.1) * 0.94);
             }
             [
-                ("Dub Siren", synth_mono_buf(sample_rate, l1)),
+                ("Abyss Sub Drop", synth_mono_buf(sample_rate, l4)),
                 ("Spring Rimshot", synth_mono_buf(sample_rate, l2)),
                 (
                     "Dub Skank",
@@ -636,7 +636,7 @@ pub fn build_sample_pack(
                         sample_rate,
                     },
                 ),
-                ("Abyss Sub Drop", synth_mono_buf(sample_rate, l4)),
+                ("Dub Siren", synth_mono_buf(sample_rate, l1)),
             ]
         }
     }

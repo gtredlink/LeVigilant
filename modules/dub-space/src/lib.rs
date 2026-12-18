@@ -319,31 +319,22 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             let in_r = INPUT_BUF[DEFAULT_BLOCK_SIZE + i];
             let cv = INPUT_BUF[2 * DEFAULT_BLOCK_SIZE + i].clamp(0.0, 1.0);
 
-            let cut_norm = (st.sm_cutoff + cv * 0.32 + energy_lift).clamp(0.06, 0.94);
-            let f = (cut_norm * cut_norm * 0.85).clamp(0.008, 0.78);
+            let cut_norm = (st.sm_cutoff + cv * 0.24 + energy_lift).clamp(0.14, 0.96);
+            let f = (cut_norm * cut_norm * 0.85).clamp(0.018, 0.82);
 
-            // 1. SVF Stéréo
+            // 1. SVF Stéréo Mastering (TOUJOURS Low-Pass pleine bande : ne coupe JAMAIS les sub-basses via MORPH !)
+            //    `morph` ajoute de la brillance / présence douce dans le haut-médium (jamais de High-Pass destructeur).
             let hp_l = in_l - st.lp_l - q * st.bp_l;
             st.bp_l = (st.bp_l + f * hp_l).clamp(-2.5, 2.5);
             st.lp_l = (st.lp_l + f * st.bp_l).clamp(-2.5, 2.5);
-            let filt_l = if morph < 0.5 {
-                let t = morph * 2.0;
-                st.lp_l * (1.0 - t) + st.bp_l * t
-            } else {
-                let t = (morph - 0.5) * 2.0;
-                st.bp_l * (1.0 - t) + hp_l * t
-            };
+            let air_l = st.bp_l * (morph * 0.16);
+            let filt_l = st.lp_l + air_l;
 
             let hp_r = in_r - st.lp_r - q * st.bp_r;
             st.bp_r = (st.bp_r + f * hp_r).clamp(-2.5, 2.5);
             st.lp_r = (st.lp_r + f * st.bp_r).clamp(-2.5, 2.5);
-            let filt_r = if morph < 0.5 {
-                let t = morph * 2.0;
-                st.lp_r * (1.0 - t) + st.bp_r * t
-            } else {
-                let t = (morph - 0.5) * 2.0;
-                st.bp_r * (1.0 - t) + hp_r * t
-            };
+            let air_r = st.bp_r * (morph * 0.16);
+            let filt_r = st.lp_r + air_r;
 
             // 2. Filtre passe-haut (~180 Hz) sur le send Delay/Reverb :
             // le bas du spectre (Kick + Sub) reste sec, tendu et centré !

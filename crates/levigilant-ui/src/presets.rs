@@ -481,7 +481,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     },
     MusicalPreset {
         category: PresetCategory::Techno,
-        name: "Hypnotic Minimal",
+        name: "Minimalist Micro-Loop",
         subtitle: "FM metallic plucks, rolling 909 pulse & resonant dub space",
         bpm: 128.0,
         auto_arrange: true,
@@ -501,7 +501,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     },
     MusicalPreset {
         category: PresetCategory::Techno,
-        name: "Dub Techno",
+        name: "Basic Dub Chords",
         subtitle: "Deep 909 kick, warm chord stabs & cavernous ping-pong echo",
         bpm: 122.0,
         auto_arrange: true,
@@ -664,7 +664,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     },
     MusicalPreset {
         category: PresetCategory::AcidRave,
-        name: "90s Warehouse",
+        name: "90s Rave Stabs",
         subtitle: "Fast rave 909 energy, wide euphoric chords & sharp acid",
         bpm: 144.0,
         auto_arrange: true,
@@ -745,7 +745,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     },
     MusicalPreset {
         category: PresetCategory::HouseGroove,
-        name: "Melodic Techno",
+        name: "Melodic Sunset House",
         subtitle: "Soaring Dystopic brass lead, wide Dm9 chords & 909 pulse",
         bpm: 126.0,
         auto_arrange: true,
@@ -848,7 +848,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     // ==================== 13. EXTRA TECHNO ====================
     MusicalPreset {
         category: PresetCategory::Techno,
-        name: "909 Warehouse Sub",
+        name: "Industrial 909 Rumble",
         subtitle: "Deep 45 Hz 909 sub kick, hypnotic Moog bassline & dub space",
         bpm: 132.0,
         auto_arrange: true,
@@ -868,7 +868,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     },
     MusicalPreset {
         category: PresetCategory::Techno,
-        name: "Berlin Hypnotic 909",
+        name: "Schranz Peak 136",
         subtitle: "Relentless 136 BPM rolling sub, dark FM-1 bleeps & 909 ride",
         bpm: 136.0,
         auto_arrange: true,
@@ -888,7 +888,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     },
     MusicalPreset {
         category: PresetCategory::Techno,
-        name: "Detroit Dub Techno",
+        name: "Detroit Chord Machine",
         subtitle: "Deep 128 BPM chord stabs, ping-pong dub delay & warm 909",
         bpm: 128.0,
         auto_arrange: true,
@@ -909,7 +909,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     // ==================== 14. HARDTEK / TRIBE ====================
     MusicalPreset {
         category: PresetCategory::HardtekTribe,
-        name: "Hardtek Tribe 180",
+        name: "Tribe Tekno 178",
         subtitle: "Pounding 178 BPM Tribe kick, screaming Acid 303 & rave pump",
         bpm: 178.0,
         auto_arrange: true,
@@ -929,7 +929,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     },
     MusicalPreset {
         category: PresetCategory::HardtekTribe,
-        name: "Frenchcore Tribecore",
+        name: "Frenchcore Hammer",
         subtitle: "Heavy distorted offbeat bass, relentless kick & hardcore stab",
         bpm: 174.0,
         auto_arrange: true,
@@ -949,7 +949,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     },
     MusicalPreset {
         category: PresetCategory::HardtekTribe,
-        name: "Mental Acid Tekno",
+        name: "Mental Spiral 152",
         subtitle: "152 BPM hypnotic Acid 303 spiral, deep kick & trippy delay",
         bpm: 152.0,
         auto_arrange: true,
@@ -1052,7 +1052,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     // ==================== 17. EXTRA VARIETY PACK (10 PRESETS) ====================
     MusicalPreset {
         category: PresetCategory::Techno,
-        name: "Minimal Hypnotic 808",
+        name: "808 Deep Pulse",
         subtitle: "126 BPM stripped-back 808 sub pulse, plucked FM motif & subtle space",
         bpm: 126.0,
         auto_arrange: true,
@@ -1192,7 +1192,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     },
     MusicalPreset {
         category: PresetCategory::DubAndBass,
-        name: "Stepper Dub 140",
+        name: "Half-Time Sub 140",
         subtitle: "140 BPM UK sound-system stepper, heavy Moog sub & tape dub echo",
         bpm: 140.0,
         auto_arrange: true,
@@ -1232,7 +1232,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     },
     MusicalPreset {
         category: PresetCategory::DrumAndBass,
-        name: "Liquid Funk Soul",
+        name: "Soulful Roller 174",
         subtitle: "174 BPM rolling liquid break, soulful FM-1 keys & warm sub bass",
         bpm: 174.0,
         auto_arrange: true,
@@ -1259,4 +1259,231 @@ pub fn presets_in_category(
         .iter()
         .enumerate()
         .filter(move |(_, p)| p.category == category)
+}
+
+#[cfg(test)]
+mod mastering_audit {
+    use super::*;
+    use levigilant_abi::{DEFAULT_BLOCK_SIZE, MAX_PARAMS};
+    use levigilant_engine::{
+        AudioCommand, HotReloadCoordinator, NodeId, NodeWatchSpec, PatchCable, RealtimeCore,
+    };
+    use rtrb::RingBuffer;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    fn cable(
+        from_node: NodeId,
+        from_ch: usize,
+        to_node: NodeId,
+        to_ch: usize,
+        gain: f32,
+    ) -> PatchCable {
+        PatchCable {
+            from_node: from_node.0 as usize,
+            from_ch,
+            to_node: to_node.0 as usize,
+            to_ch,
+            gain,
+        }
+    }
+
+    fn write_wav_16bit_stereo(path: &std::path::Path, sr: u32, left: &[f32], right: &[f32]) {
+        let n = left.len().min(right.len());
+        let data_bytes = (n * 4) as u32;
+        let mut f = std::fs::File::create(path).expect("create wav");
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+        f.write_all(b"WAVEfmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap();
+        f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+        f.write_all(&2u16.to_le_bytes()).unwrap(); // Stereo
+        f.write_all(&sr.to_le_bytes()).unwrap();
+        f.write_all(&(sr * 4).to_le_bytes()).unwrap();
+        f.write_all(&4u16.to_le_bytes()).unwrap();
+        f.write_all(&16u16.to_le_bytes()).unwrap();
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_bytes.to_le_bytes()).unwrap();
+        for i in 0..n {
+            let l = (left[i].clamp(-1.0, 1.0) * 32767.0) as i16;
+            let r = (right[i].clamp(-1.0, 1.0) * 32767.0) as i16;
+            f.write_all(&l.to_le_bytes()).unwrap();
+            f.write_all(&r.to_le_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn render_mastering_audit_wavs() {
+        let out_dir = PathBuf::from("/tmp/levigilant_audit");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/wasm32-unknown-unknown/release");
+        let sr = 48_000u32;
+        let render_secs = 4;
+        let total_frames = (sr as usize) * render_secs;
+
+        let mut p_clock_init = [0.0; MAX_PARAMS];
+        p_clock_init[0] = 0.65;
+        p_clock_init[1] = 0.15;
+        p_clock_init[2] = 0.30;
+        p_clock_init[3] = 0.40;
+        let mut p_perc_init = [0.0; MAX_PARAMS];
+        p_perc_init[0] = 0.88;
+        p_perc_init[1] = 0.68;
+        p_perc_init[2] = 0.52;
+        p_perc_init[3] = 0.72;
+        let specs = vec![
+            NodeWatchSpec {
+                node: NodeId(0),
+                package_name: "clock-logic".to_string(),
+                wasm_path: wasm_dir.join("clock_logic.wasm"),
+                initial_params: p_clock_init,
+            },
+            NodeWatchSpec {
+                node: NodeId(1),
+                package_name: "fm-voice".to_string(),
+                wasm_path: wasm_dir.join("fm_voice.wasm"),
+                initial_params: [0.0; MAX_PARAMS],
+            },
+            NodeWatchSpec {
+                node: NodeId(2),
+                package_name: "chord-pad".to_string(),
+                wasm_path: wasm_dir.join("chord_pad.wasm"),
+                initial_params: [0.0; MAX_PARAMS],
+            },
+            NodeWatchSpec {
+                node: NodeId(3),
+                package_name: "perc-synth".to_string(),
+                wasm_path: wasm_dir.join("perc_synth.wasm"),
+                initial_params: p_perc_init,
+            },
+            NodeWatchSpec {
+                node: NodeId(4),
+                package_name: "dub-space".to_string(),
+                wasm_path: wasm_dir.join("dub_space.wasm"),
+                initial_params: [0.0; MAX_PARAMS],
+            },
+        ];
+
+        for (cat_i, &cat) in PresetCategory::ALL.iter().enumerate() {
+            let Some((_, p)) = presets_in_category(cat).next() else {
+                continue;
+            };
+            let (mut cmd_tx, cmd_rx) = RingBuffer::new(256);
+            let (telem_tx, _telem_rx) = RingBuffer::new(64);
+            let (trash_tx, _trash_rx) = RingBuffer::new(16);
+
+            let mut core = RealtimeCore::new(cmd_rx, trash_tx, telem_tx, 64);
+            core.set_sample_rate(sr as f32);
+            let mut coord =
+                HotReloadCoordinator::new(specs.clone(), sr as f32, DEFAULT_BLOCK_SIZE).unwrap();
+            let evs = coord.load_all(&mut cmd_tx);
+            if cat_i == 0 {
+                println!("load_all events: {evs:?}");
+            }
+
+            let _ = cmd_tx.push(AudioCommand::SetOutputNode(NodeId(4)));
+            for c in [
+                cable(NodeId(1), 0, NodeId(4), 0, p.mix[0]),
+                cable(NodeId(1), 1, NodeId(4), 1, p.mix[0]),
+                cable(NodeId(2), 0, NodeId(4), 0, p.mix[1]),
+                cable(NodeId(2), 1, NodeId(4), 1, p.mix[1]),
+                cable(NodeId(3), 0, NodeId(4), 0, p.mix[2]),
+                cable(NodeId(3), 1, NodeId(4), 1, p.mix[2]),
+            ] {
+                let _ = cmd_tx.push(AudioCommand::SetCable(c));
+            }
+            let _ = cmd_tx.push(AudioCommand::SetPlaying(true));
+            let _ = cmd_tx.push(AudioCommand::SetBpm(p.bpm));
+            let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                node: NodeId(0),
+                index: 8,
+                value: p.kick_mask as f32 / 65535.0,
+            });
+            let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                node: NodeId(0),
+                index: 9,
+                value: p.snare_mask as f32 / 65535.0,
+            });
+            let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                node: NodeId(0),
+                index: 10,
+                value: p.hat_mask as f32 / 65535.0,
+            });
+            let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                node: NodeId(0),
+                index: 11,
+                value: p.style_mode as f32 / 6.0,
+            });
+            let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                node: NodeId(0),
+                index: 12,
+                value: if p.meter_7_8 { 1.0 } else { 0.0 },
+            });
+            let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                node: NodeId(1),
+                index: 8,
+                value: p.lead_engine as f32 / 7.0,
+            });
+            let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                node: NodeId(2),
+                index: 8,
+                value: p.style_mode as f32 / 6.0,
+            });
+            let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                node: NodeId(3),
+                index: 8,
+                value: p.drum_kit as f32 / 7.0,
+            });
+            let _ = cmd_tx.push(AudioCommand::SetNodeMuted {
+                node: NodeId(3),
+                muted: p.mute_drums,
+            });
+            for (i, &v) in p.macros.iter().enumerate() {
+                let _ = cmd_tx.push(AudioCommand::SetMacro {
+                    index: i as u8,
+                    value: v,
+                });
+            }
+            for (i, &v) in p.lead_params.iter().enumerate() {
+                let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                    node: NodeId(1),
+                    index: i as u32,
+                    value: v,
+                });
+            }
+            for (i, &v) in p.chord_params.iter().enumerate() {
+                let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                    node: NodeId(2),
+                    index: i as u32,
+                    value: v,
+                });
+            }
+            for (i, &v) in p.fx_params.iter().enumerate() {
+                let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                    node: NodeId(4),
+                    index: i as u32,
+                    value: v,
+                });
+            }
+
+            let mut out_l = vec![0.0f32; total_frames];
+            let mut out_r = vec![0.0f32; total_frames];
+            let mut off = 0;
+            while off < total_frames {
+                let chunk = (total_frames - off).min(DEFAULT_BLOCK_SIZE);
+                core.render_stereo_block(
+                    &mut out_l[off..off + chunk],
+                    &mut out_r[off..off + chunk],
+                );
+                off += chunk;
+            }
+
+            let safe_name = p.name.replace([' ', '/', '&'], "_");
+            let wav_path = out_dir.join(format!("{cat_i:02}_{safe_name}.wav"));
+            write_wav_16bit_stereo(&wav_path, sr, &out_l, &out_r);
+            println!("Rendered {}", wav_path.display());
+        }
+    }
 }
