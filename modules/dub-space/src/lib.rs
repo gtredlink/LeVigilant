@@ -66,10 +66,13 @@ struct DubState {
     damp_l: f32,
     damp_r: f32,
 
-    // Passe-haut 180 Hz sur le send Delay/Reverb + Sub-Bass Low-Shelf mono (< 105 Hz)
+    // Passe-haut 180 Hz sur le send Delay/Reverb + Sub-Bass Low-Shelf mono (< 105 Hz) + Widener M/S (< 140 Hz mono)
     send_hp_l: f32,
     send_hp_r: f32,
     sub_lp: f32,
+    ms_low_l: f32,
+    ms_low_r: f32,
+    haas_pos: usize,
     rev_idx: [usize; 4],
     rev_damp: [f32; 4],
 
@@ -133,6 +136,9 @@ static mut STATE: DubState = DubState {
     send_hp_l: 0.0,
     send_hp_r: 0.0,
     sub_lp: 0.0,
+    ms_low_l: 0.0,
+    ms_low_r: 0.0,
+    haas_pos: 0,
     rev_idx: [0; 4],
     rev_damp: [0.0; 4],
     drone_ph: [0.0, 0.19, 0.47, 0.73],
@@ -183,6 +189,7 @@ static mut CHORUS_L: [f32; CHORUS_LEN] = [0.0; CHORUS_LEN];
 static mut CHORUS_R: [f32; CHORUS_LEN] = [0.0; CHORUS_LEN];
 static mut STUTTER_L: [f32; STUTTER_LEN] = [0.0; STUTTER_LEN];
 static mut STUTTER_R: [f32; STUTTER_LEN] = [0.0; STUTTER_LEN];
+static mut HAAS_R: [f32; 32] = [0.0; 32];
 static mut REV_0: [f32; REV_LEN_0] = [0.0; REV_LEN_0];
 static mut REV_1: [f32; REV_LEN_1] = [0.0; REV_LEN_1];
 static mut REV_2: [f32; REV_LEN_2] = [0.0; REV_LEN_2];
@@ -555,8 +562,37 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                 st.stutter_wpos = (st.stutter_wpos + 1) & STUTTER_MASK;
             }
 
-            OUTPUT_BUF[i] = soft_clip(out_l);
-            OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = soft_clip(out_r);
+            // 6. Élargisseur de scène sonore Mastering (Mid/Side + Micro-Haas > 140 Hz, Basses < 140 Hz 100 % mono centrées !)
+            st.ms_low_l += (out_l - st.ms_low_l) * 0.018;
+            st.ms_low_r += (out_r - st.ms_low_r) * 0.018;
+            let low_mono = 0.5 * (st.ms_low_l + st.ms_low_r);
+            let hi_l = out_l - st.ms_low_l;
+            let hi_r = out_r - st.ms_low_r;
+
+            // Léger micro-décalage Haas (~0.31 ms) sur 26% des hauts-médiums pour aérer les synthés mono sans effet de peigne
+            HAAS_R[st.haas_pos] = hi_r;
+            let hi_r_haas = hi_r * 0.74 + HAAS_R[st.haas_pos.wrapping_sub(15) & 31] * 0.26;
+            st.haas_pos = (st.haas_pos + 1) & 31;
+
+            // Matrice Mid/Side : élargit le Side (×1.52) sur le haut du spectre uniquement
+            let mid = 0.5 * (hi_l + hi_r_haas);
+            let side = 0.5 * (hi_l - hi_r_haas) * 1.52;
+            let wide_l = low_mono + mid + side;
+            let wide_r = low_mono + mid - side;
+
+            // Limiteur soft-knee transparent jusqu'à 0.85 (préserve toute l'assise sub-basse)
+            let knee = |x: f32| -> f32 {
+                let ax = if x < 0.0 { -x } else { x };
+                if ax <= 0.85 {
+                    x
+                } else {
+                    let s = if x < 0.0 { -1.0 } else { 1.0 };
+                    let over = ax - 0.85;
+                    s * (0.85 + 0.14 * (over / (0.14 + over)))
+                }
+            };
+            OUTPUT_BUF[i] = knee(wide_l);
+            OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = knee(wide_r);
         }
     }
 }
