@@ -66,9 +66,10 @@ struct DubState {
     damp_l: f32,
     damp_r: f32,
 
-    // Passe-haut 180 Hz sur le send Delay/Reverb pour garder le Kick & Sub 100 % secs et punchy
+    // Passe-haut 180 Hz sur le send Delay/Reverb + Sub-Bass Low-Shelf mono (< 105 Hz)
     send_hp_l: f32,
     send_hp_r: f32,
+    sub_lp: f32,
     rev_idx: [usize; 4],
     rev_damp: [f32; 4],
 
@@ -131,6 +132,7 @@ static mut STATE: DubState = DubState {
     damp_r: 0.0,
     send_hp_l: 0.0,
     send_hp_r: 0.0,
+    sub_lp: 0.0,
     rev_idx: [0; 4],
     rev_damp: [0.0; 4],
     drone_ph: [0.0, 0.19, 0.47, 0.73],
@@ -441,6 +443,13 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
 
             let mut out_l = post_dly_l + rev_out_l * rev_wet + drone_l;
             let mut out_r = post_dly_r + rev_out_r * rev_wet + drone_r;
+
+            // 4b. Sub-Bass Low-Shelf Mono (< 105 Hz, style Pultec) : assise profonde et tendue au centre
+            let mono_dry = 0.5 * (filt_l + filt_r);
+            st.sub_lp += (mono_dry - st.sub_lp) * 0.0135;
+            let sub_warm = soft_clip(st.sub_lp * 1.45) * 0.44;
+            out_l += sub_warm;
+            out_r += sub_warm;
 
             // 5. Rack FX Stéréo étendu (Drive, Stereo BBD Chorus interpolé, Lo-Fi Crush, Club Pump, Stutter sans clic)
             if st.sm_drive > 0.002 {

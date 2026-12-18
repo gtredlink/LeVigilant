@@ -23,6 +23,7 @@ struct CombatDrumState {
     sample_rate: f32,
     prev_trig: f32,
     kick_env: f32,
+    kick_pitch_env: f32,
     kick_ph: f32,
     snare_env: f32,
     snare_gate_cnt: u32,
@@ -43,12 +44,14 @@ struct CombatDrumState {
     hat_lvl: f32,
     punch: f32,
     energy: f32,
+    kit: usize,
 }
 
 static mut STATE: CombatDrumState = CombatDrumState {
     sample_rate: 48_000.0,
     prev_trig: 0.0,
     kick_env: 0.0,
+    kick_pitch_env: 0.0,
     kick_ph: 0.0,
     snare_env: 0.0,
     snare_gate_cnt: 0,
@@ -68,6 +71,7 @@ static mut STATE: CombatDrumState = CombatDrumState {
     hat_lvl: 0.58,
     punch: 0.78,
     energy: 0.85,
+    kit: 0,
 };
 
 static mut INPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
@@ -131,6 +135,7 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
             2 => st.hat_lvl = v,
             3 => st.punch = v,
             4 => st.energy = v,
+            8 => st.kit = ((v * 3.0 + 0.5) as usize).min(3),
             _ => {}
         }
     }
@@ -164,9 +169,11 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
                     // Crash + Kick
                     st.crash_env = 1.0;
                     st.kick_env = 1.0;
+                    st.kick_pitch_env = 1.0;
                     st.kick_ph = 0.0;
                 } else if trig > 0.90 {
                     st.kick_env = 1.0;
+                    st.kick_pitch_env = 1.0;
                     st.kick_ph = 0.0;
                 } else if trig > 0.72 {
                     // Big 80s Gated Snare
@@ -195,20 +202,35 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
                 }
             }
 
-            // 1. Afterburner Kick (50 Hz + sweep punchy 190 Hz -> 48 Hz)
-            let kick_hz = 48.0 + st.kick_env * st.kick_env * (140.0 + st.punch * 70.0);
+            // 1. Club / 808 / 909 Kick à double enveloppe (pitch punch rapide + vrai corps sub 42-52 Hz)
+            let base_sub_hz = match st.kit {
+                0 => 45.0, // 909 Techno : sub profond 45 Hz
+                1 => 52.0, // DnB Break : punch serré 52 Hz
+                2 => 54.0, // Rock Kit : grosse caisse tendue
+                _ => 42.0, // Dub Perc : sub abyssal 42 Hz
+            };
+            let kick_hz =
+                base_sub_hz + st.kick_pitch_env * st.kick_pitch_env * (165.0 + st.punch * 65.0);
             st.kick_ph += kick_hz / sr;
             if st.kick_ph >= 1.0 {
                 st.kick_ph -= 1.0;
             }
-            let kick_click = if st.kick_env > 0.88 {
-                (st.kick_env - 0.88) * 5.0 * next_noise(st)
+            let kick_click = if st.kick_pitch_env > 0.82 {
+                (st.kick_pitch_env - 0.82) * 3.8 * next_noise(st)
             } else {
                 0.0
             };
-            let kick_s =
-                (fast_sin(st.kick_ph * TAU) * st.kick_env + kick_click * 0.35) * st.kick_lvl;
-            st.kick_env *= 0.9987;
+            let kick_raw = (fast_sin(st.kick_ph * TAU) * st.kick_env * 1.28
+                + fast_sin(st.kick_ph * TAU * 2.0) * st.kick_pitch_env * 0.24
+                + kick_click * 0.30)
+                * st.kick_lvl;
+            let kick_s = soft_clip(kick_raw * 1.38);
+            st.kick_pitch_env *= 0.9968;
+            let kick_decay = match st.kit {
+                1 | 2 => 0.99918, // DnB / Rock : tendu et percutant
+                _ => 0.99945,     // Techno / Dub / House : vrai poids sub 808/909 (~240 ms)
+            };
+            st.kick_env *= kick_decay;
 
             // 2. 80s Gated-Reverb Snare (corps 195 Hz + burst bruit saturé coupé net par gate !)
             let n1 = next_noise(st);

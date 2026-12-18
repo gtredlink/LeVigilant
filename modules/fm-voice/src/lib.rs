@@ -26,6 +26,8 @@ struct VoiceState {
     ph2: f32,
     ph3: f32,
     ph_lfo: f32,
+    // Phase-locked analog sub-octave sine (-1 oct, 34..100 Hz) pour assise profonde
+    sub_ph: f32,
     freq_smooth: f32,
     env: f32,
     prev_gate: f32,
@@ -62,6 +64,7 @@ static mut STATE: VoiceState = VoiceState {
     ph2: 0.0,
     ph3: 0.0,
     ph_lfo: 0.0,
+    sub_ph: 0.0,
     freq_smooth: 65.41,
     env: 0.0,
     prev_gate: 0.0,
@@ -600,7 +603,26 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                 }
             };
 
-            let out = soft_sat(sample * st.s_p3 * 0.88);
+            // Sous-oscillateur sinusoïdal analogique (-1 octave, 34..105 Hz) pour une vraie profondeur sub
+            let mut sub_hz = st.freq_smooth * 0.5;
+            while sub_hz > 105.0 {
+                sub_hz *= 0.5;
+            }
+            if sub_hz < 34.0 {
+                sub_hz *= 2.0;
+            }
+            st.sub_ph += sub_hz / sr;
+            if st.sub_ph >= 1.0 {
+                st.sub_ph -= 1.0;
+            }
+            let sub_weight = match engine {
+                1 | 5 | 6 => 0.38, // Reese, Bass House Wub, Moog Ladder : sub massif
+                0 | 3 | 7 => 0.30, // Acid 303, Dystopic Brass, FM-1
+                _ => 0.20,         // Rock Guitar, FM Pluck : assise contrôlée
+            };
+            let sub_sig = fast_sin(st.sub_ph * TAU) * st.env * sub_weight;
+
+            let out = soft_sat((sample + sub_sig) * st.s_p3 * 0.92);
             OUTPUT_BUF[i] = out;
             OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = out;
         }

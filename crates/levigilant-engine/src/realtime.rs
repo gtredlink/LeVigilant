@@ -278,26 +278,34 @@ impl MasterPerformFx {
         let mut l = in_l;
         let mut r = in_r;
 
-        // 1. DJ Filter bipolaire : < 0 = High-Pass Sweep, > 0 = Low-Pass Sweep
-        if self.dj_smooth > 0.015 {
+        // 1. DJ Filter bipolaire continu (zéro discontinuité/grésillement au passage par 0.0 !)
+        if self.dj_smooth > 0.001 {
             let amt = self.dj_smooth.clamp(0.0, 1.0);
             let cut_hz = 16_000.0 * (1.0 - amt * 0.96).powi(3) + 90.0;
             let fc = (core::f32::consts::TAU * cut_hz / sample_rate).clamp(0.008, 0.85);
             self.lp_l += fc * (l - self.lp_l);
             self.lp_r += fc * (r - self.lp_r);
-            l = self.lp_l;
-            r = self.lp_r;
-        } else if self.dj_smooth < -0.015 {
+            let wet = (amt * 10.0).min(1.0);
+            l = l * (1.0 - wet) + self.lp_l * wet;
+            r = r * (1.0 - wet) + self.lp_r * wet;
+            self.hp_l *= 0.995;
+            self.hp_r *= 0.995;
+        } else if self.dj_smooth < -0.001 {
             let amt = (-self.dj_smooth).clamp(0.0, 1.0);
             let cut_hz = 40.0 + amt * amt * 5200.0;
             let fc = (core::f32::consts::TAU * cut_hz / sample_rate).clamp(0.004, 0.72);
             self.hp_l += fc * (l - self.hp_l);
             self.hp_r += fc * (r - self.hp_r);
-            l -= self.hp_l;
-            r -= self.hp_r;
+            let wet = (amt * 10.0).min(1.0);
+            l -= self.hp_l * wet;
+            r -= self.hp_r * wet;
+            self.lp_l = l;
+            self.lp_r = r;
         } else {
             self.lp_l = l;
             self.lp_r = r;
+            self.hp_l *= 0.995;
+            self.hp_r *= 0.995;
         }
 
         // 2. Vinyl Brake / Tape Stop (ralentit la lecture jusqu'à 0 en ~450 ms)

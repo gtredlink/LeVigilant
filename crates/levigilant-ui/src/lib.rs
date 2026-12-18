@@ -863,9 +863,7 @@ impl LeVigilantApp {
                         index: 2,
                         value: (0.45 + progress * 0.50).clamp(0.0, 0.96),
                     });
-                    let stut = if elapsed_bars == 3 && step == 15 {
-                        0.0 // Micro-respiration juste avant l'impact du DROP !
-                    } else if elapsed_bars == 3 && step >= 12 {
+                    let stut = if elapsed_bars == 3 && step >= 12 {
                         0.9
                     } else if elapsed_bars == 3 && step >= 8 {
                         0.5
@@ -880,15 +878,9 @@ impl LeVigilantApp {
                             value: stut,
                         });
                     }
-                    if elapsed_bars == 3 && step == 15 {
-                        let _ = self.cmd_tx.push(AudioCommand::FadeTo {
-                            target: 0.18,
-                            ms: 60.0,
-                        });
-                    }
                 }
                 4..=7 => {
-                    // PHASE 3 — DROP IMPACT (4 mesures) : retour brutal des sub-basses (HPF = 0) + boost Kick/Drums/Bass temporaire !
+                    // PHASE 3 — DROP IMPACT (4 mesures) : retour propre et continu des sub-basses (HPF = 0) + boost Kick/Drums/Bass temporaire !
                     if !drop_fired {
                         self.breakdown_cycle = Some((start_bar, saved_snap.clone(), true));
                         self.stutter_held = 0.0;
@@ -899,10 +891,6 @@ impl LeVigilantApp {
                         });
                         self.dj_filter = 0.0;
                         let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(0.0));
-                        let _ = self.cmd_tx.push(AudioCommand::FadeTo {
-                            target: 1.0,
-                            ms: 25.0,
-                        });
                         self.restore_snapshot(&saved_snap);
                         self.dispatch_command(ControlCommand::SetNodeMuted {
                             node: NodeId(3),
@@ -919,7 +907,7 @@ impl LeVigilantApp {
                             param: 3,
                             value: 1.0,
                         });
-                        // Boost temporaire du Lead/Basse (+14% gain, filtre ouvert)
+                        // Boost temporaire du Lead/Basse (+12% gain plafonné anti-clip, filtre ouvert)
                         let base_lead_flt = saved_snap.node_params[1][1];
                         let base_lead_gain = saved_snap.node_params[1][3];
                         self.dispatch_command(ControlCommand::SetNodeParam {
@@ -930,20 +918,20 @@ impl LeVigilantApp {
                         self.dispatch_command(ControlCommand::SetNodeParam {
                             node: NodeId(1),
                             param: 3,
-                            value: (base_lead_gain + 0.14).min(0.98),
+                            value: (base_lead_gain + 0.12).min(0.94),
                         });
-                        // Punch master temporaire (Drive chaud + Club Pump + Energy)
+                        // Punch master temporaire maîtrisé (zéro saturation/grésillement)
                         self.dispatch_command(ControlCommand::SetNodeParam {
                             node: NodeId(4),
                             param: 0,
-                            value: 0.94,
+                            value: 0.92,
                         });
                         self.dispatch_command(ControlCommand::SetMacro {
                             index: 0,
-                            value: 0.92,
+                            value: 0.90,
                         });
-                        self.fx_rack[0] = (self.fx_rack[0] + 0.18).min(0.75);
-                        self.fx_rack[3] = self.fx_rack[3].max(0.42);
+                        self.fx_rack[0] = (self.fx_rack[0] + 0.10).min(0.65);
+                        self.fx_rack[3] = self.fx_rack[3].max(0.38);
                         self.sync_fx_rack();
                         self.push_log("[LIVE ENGINE] DROP IMPACT! (4-bar heavy Kick & Bass boost)");
                     }
@@ -4572,6 +4560,53 @@ impl eframe::App for LeVigilantApp {
                             self.undo_last();
                         }
                     });
+                    // Minuterie d'Auto-Mutation directement sous MUTATE (OFF / 2B / 4B / 8B / 16B + compte à rebours)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("AUTO-MUT")
+                                .monospace()
+                                .strong()
+                                .size(9.5)
+                                .color(if self.auto_mutate_bars > 0 {
+                                    NEON_MINT
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                        );
+                        for (bars, lbl) in
+                            [(0u64, "OFF"), (2, "2B"), (4, "4B"), (8, "8B"), (16, "16B")]
+                        {
+                            let active = self.auto_mutate_bars == bars;
+                            if ui
+                                .selectable_label(
+                                    active,
+                                    RichText::new(lbl).monospace().size(9.0).color(if active {
+                                        if bars == 0 { TEXT_MUTED } else { NEON_MINT }
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                                )
+                                .on_hover_text(if bars == 0 {
+                                    "Désactive l'auto-mutation"
+                                } else {
+                                    "Mute automatiquement les pistes ciblées à cet intervalle de mesures"
+                                })
+                                .clicked()
+                            {
+                                self.auto_mutate_bars = bars;
+                            }
+                        }
+                        if self.auto_mutate_bars > 0 {
+                            let rem = self.auto_mutate_bars
+                                - (self.last_telem.bar_index % self.auto_mutate_bars);
+                            ui.label(
+                                RichText::new(format!("NEXT:{rem}B"))
+                                    .monospace()
+                                    .size(9.0)
+                                    .color(AMBER_GOLD),
+                            );
+                        }
+                    });
 
                     ui.add_space(10.0);
                     // RACK FX CRÉATIF & PERFORM FX (Drive, Chorus, Crush, Pump, Stutter 1/8 & 1/16)
@@ -4791,36 +4826,6 @@ impl eframe::App for LeVigilantApp {
                             .clicked()
                         {
                             self.auto_drop_enabled = !self.auto_drop_enabled;
-                        }
-
-                        let auto_lbl = if self.auto_mutate_bars == 0 {
-                            "AUTO-MUT: OFF".to_string()
-                        } else {
-                            let rem = self.auto_mutate_bars
-                                - (self.last_telem.bar_index % self.auto_mutate_bars);
-                            format!("AUTO-MUT: {}B ({rem})", self.auto_mutate_bars)
-                        };
-                        if ui
-                            .selectable_label(
-                                self.auto_mutate_bars > 0,
-                                RichText::new(auto_lbl)
-                                    .monospace()
-                                    .size(9.5)
-                                    .color(if self.auto_mutate_bars > 0 {
-                                        NEON_MINT
-                                    } else {
-                                        TEXT_MUTED
-                                    }),
-                            )
-                            .on_hover_text("Clique pour cycler la minuterie d'Auto-Mutation : OFF -> 4B -> 8B -> 16B")
-                            .clicked()
-                        {
-                            self.auto_mutate_bars = match self.auto_mutate_bars {
-                                0 => 4,
-                                4 => 8,
-                                8 => 16,
-                                _ => 0,
-                            };
                         }
                     });
 
