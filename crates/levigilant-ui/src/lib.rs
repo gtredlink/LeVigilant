@@ -1624,11 +1624,12 @@ impl LeVigilantApp {
                 value: v,
             });
         }
-        // Auto-appairage cohérent : charge les vrais WAV CC0 locaux (`samples/...`) s'ils sont présents,
-        // sinon le Pack natif correspondant, et séquence automatiquement les slots sur les presets dédiés !
+        // Auto-appairage cohérent par catégorie : charge les vrais WAV locaux (`samples/...`) s'ils existent,
+        // sinon le Pack natif correspondant, + nuances FX signature de chaque style !
         self.sample_masks = [0; MAX_SAMPLE_SLOTS];
-        let local_auto: Option<(&str, [u16; 4])> = if p.name.contains("Medieval") {
-            Some((
+        self.fx_rack = [0.0; 4];
+        let local_auto: Option<(&str, [u16; 4])> = match p.category {
+            PresetCategory::MedievalFolk => Some((
                 "VCSL-Medieval",
                 [
                     (1 << 0) | (1 << 8),                         // S1: Frame Drum
@@ -1636,19 +1637,17 @@ impl LeVigilantApp {
                     (1 << 0) | (1 << 10),                        // S3: Folk Harp Low
                     (1 << 4) | (1 << 12),                        // S4: Folk Harp High
                 ],
-            ))
-        } else if p.name.contains("Lo-Fi") {
-            Some((
+            )),
+            PresetCategory::LoFiBoomBap => Some((
                 "AkaiMPC60",
                 [
-                    (1 << 0) | (1 << 7) | (1 << 10), // S1: MPC60 Kick
-                    (1 << 4) | (1 << 12),            // S2: MPC60 Snare
+                    (1 << 0) | (1 << 7) | (1 << 10), // S1: MPC60 Kick 12-bit
+                    (1 << 4) | (1 << 12),            // S2: MPC60 Snare 12-bit
                     (1 << 2) | (1 << 6) | (1 << 14), // S3: MPC60 Closed Hat
                     1 << 15,                         // S4: MPC60 Open Hat
                 ],
-            ))
-        } else if p.name.contains("909 Warehouse") {
-            Some((
+            )),
+            PresetCategory::Techno | PresetCategory::EdmFestival => Some((
                 "TR-909",
                 [
                     0,
@@ -1656,9 +1655,8 @@ impl LeVigilantApp {
                     (1 << 4) | (1 << 12),                        // S3: 909 Clap
                     (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14), // S4: 909 Open Hat
                 ],
-            ))
-        } else {
-            None
+            )),
+            _ => None,
         };
 
         let mut loaded_local = false;
@@ -1671,11 +1669,7 @@ impl LeVigilantApp {
             }
         }
         if !loaded_local {
-            let target_pack = if p.name.contains("Lo-Fi") {
-                1
-            } else {
-                p.category.default_sample_pack()
-            };
+            let target_pack = p.category.default_sample_pack();
             if target_pack != self.active_sample_pack {
                 self.load_sample_pack(target_pack);
             }
@@ -1684,19 +1678,35 @@ impl LeVigilantApp {
             }
         }
 
-        if p.name.contains("Lo-Fi") {
-            self.fx_rack[2] = 0.24; // Grain 12-bit subtil
-            self.sync_fx_rack();
-        } else if p.name.contains("Medieval") {
-            self.drone_enabled = true;
-            self.drone_level = 0.34;
-            self.drone_mode = 1; // Fifth Drone modal
-            self.sync_drone();
-            // Laisse les vrais tambours & harpe acoustiques CC0 respirer au premier plan
-            self.set_track_mix_level(2, 0.35);
-            self.sampler_gain = 1.0;
-            let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.0));
+        match p.category {
+            PresetCategory::LoFiBoomBap => {
+                self.fx_rack[2] = 0.22; // Grain 12-bit subtil
+                self.sampler_gain = 0.96;
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.96));
+            }
+            PresetCategory::MedievalFolk => {
+                self.drone_enabled = true;
+                self.drone_level = 0.34;
+                self.drone_mode = 1; // Fifth Drone modal
+                self.sync_drone();
+                self.sampler_gain = 1.0;
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.0));
+            }
+            PresetCategory::HardtekTribe => {
+                self.fx_rack[0] = 0.42; // Drive Tribe saturé
+                self.fx_rack[3] = 0.48; // Club Pump fort
+            }
+            PresetCategory::EdmFestival => {
+                self.fx_rack[1] = 0.28; // Stereo Chorus large
+                self.fx_rack[3] = 0.56; // Sidechain Pump festival
+            }
+            PresetCategory::IdmGlitch => {
+                self.fx_rack[2] = 0.16; // Micro-grain glitch
+                self.fx_rack[1] = 0.24; // Chorus spatial
+            }
+            _ => {}
         }
+        self.sync_fx_rack();
 
         self.push_log(format!("[PRESET] {} / {}", p.category.label(), p.name));
         self.anchor = Some(self.capture_snapshot());

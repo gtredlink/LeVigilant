@@ -32,62 +32,75 @@ pub const STYLE_NAMES: [&str; 7] = [
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum PresetCategory {
-    BassHouse,
-    AnalogFm1,
-    DrumAndBass,
-    MetalCore,
-    RockPostPunk,
     Techno,
-    DubAndBass,
-    SciFiAmbient,
+    HardtekTribe,
     AcidRave,
+    BassHouse,
+    EdmFestival,
     HouseGroove,
-    LoFiMedieval,
+    DrumAndBass,
+    IdmGlitch,
+    LoFiBoomBap,
+    DubAndBass,
+    AnalogFm1,
+    SciFiAmbient,
+    MedievalFolk,
+    RockPostPunk,
+    MetalCore,
 }
 
 impl PresetCategory {
-    pub const ALL: [Self; 11] = [
-        Self::BassHouse,
-        Self::AnalogFm1,
-        Self::DrumAndBass,
-        Self::MetalCore,
-        Self::RockPostPunk,
+    pub const ALL: [Self; 15] = [
         Self::Techno,
-        Self::DubAndBass,
-        Self::SciFiAmbient,
+        Self::HardtekTribe,
         Self::AcidRave,
+        Self::BassHouse,
+        Self::EdmFestival,
         Self::HouseGroove,
-        Self::LoFiMedieval,
+        Self::DrumAndBass,
+        Self::IdmGlitch,
+        Self::LoFiBoomBap,
+        Self::DubAndBass,
+        Self::AnalogFm1,
+        Self::SciFiAmbient,
+        Self::MedievalFolk,
+        Self::RockPostPunk,
+        Self::MetalCore,
     ];
 
     pub fn default_sample_pack(self) -> usize {
         match self {
-            Self::BassHouse
-            | Self::Techno
+            Self::Techno
+            | Self::BassHouse
+            | Self::EdmFestival
             | Self::HouseGroove
             | Self::RockPostPunk
-            | Self::MetalCore => 0,
-            Self::AnalogFm1 => 1,
-            Self::LoFiMedieval => 2,
-            Self::DrumAndBass => 3,
-            Self::AcidRave => 4,
-            Self::DubAndBass | Self::SciFiAmbient => 5,
+            | Self::MetalCore => 0, // 808/909
+            Self::LoFiBoomBap | Self::AnalogFm1 => 1, // LO-FI 12B
+            Self::MedievalFolk => 2,                  // MEDIEVAL
+            Self::DrumAndBass | Self::IdmGlitch => 3, // DNB
+            Self::HardtekTribe | Self::AcidRave => 4, // RAVE
+            Self::DubAndBass | Self::SciFiAmbient => 5, // DUB
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::BassHouse => "BASS HOUSE",
-            Self::AnalogFm1 => "ANALOG / FM-1",
-            Self::DrumAndBass => "DRUM & BASS",
-            Self::MetalCore => "METAL / CORE",
-            Self::RockPostPunk => "ROCK / POST-PUNK",
             Self::Techno => "TECHNO",
-            Self::DubAndBass => "DUB & BASS",
-            Self::SciFiAmbient => "SCI-FI / AMBIENT",
+            Self::HardtekTribe => "HARDTEK / TRIBE",
             Self::AcidRave => "ACID & RAVE",
+            Self::BassHouse => "BASS HOUSE",
+            Self::EdmFestival => "EDM / FESTIVAL",
             Self::HouseGroove => "HOUSE & GROOVE",
-            Self::LoFiMedieval => "LO-FI / MEDIEVAL",
+            Self::DrumAndBass => "DRUM & BASS",
+            Self::IdmGlitch => "IDM / GLITCH",
+            Self::LoFiBoomBap => "LO-FI / BOOM-BAP",
+            Self::DubAndBass => "DUB & BASS",
+            Self::AnalogFm1 => "ANALOG / FM-1",
+            Self::SciFiAmbient => "SCI-FI / AMBIENT",
+            Self::MedievalFolk => "MEDIEVAL / FOLK",
+            Self::RockPostPunk => "ROCK / POST-PUNK",
+            Self::MetalCore => "METAL / CORE",
         }
     }
 }
@@ -741,47 +754,89 @@ pub const PRESETS: &[MusicalPreset] = &[
         chord_params: [0.68, 0.64, 0.68, 0.64],
         fx_params: [0.84, 0.34, 0.46, 0.60],
     },
-    // ==================== 11. LO-FI / MEDIEVAL ====================
+    // ==================== 11. LO-FI / BOOM-BAP ====================
     MusicalPreset {
-        category: PresetCategory::LoFiMedieval,
-        name: "Medieval War Tavern",
-        subtitle: "Plucked lute modal riff, resonant war drums & dark fifth drone",
-        bpm: 108.0,
-        auto_arrange: true,
-        mute_drums: false,
-        meter_7_8: false,
-        style_mode: 5,  // Dm9 modal
-        lead_engine: 4, // FM Pluck / Lute vibe
-        drum_kit: 3,    // Deep Perc
-        kick_mask: steps(&[0, 3, 8, 11]),
-        snare_mask: steps(&[4, 12, 14]),
-        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
-        mix: [0.82, 0.60, 0.90],
-        macros: [0.64, 0.68, 0.44, 0.36],
-        lead_params: [0.46, 0.68, 0.48, 0.86],
-        chord_params: [0.58, 0.52, 0.55, 0.48],
-        fx_params: [0.80, 0.24, 0.38, 0.56],
-    },
-    MusicalPreset {
-        category: PresetCategory::LoFiMedieval,
+        category: PresetCategory::LoFiBoomBap,
         name: "Lo-Fi 12-Bit Dusty",
-        subtitle: "Dusty swung boom-bap groove, warm Moog sub & Rhodes chords",
+        subtitle: "MPC60 12-bit boom-bap kit, warm Moog sub & dusty chords",
         bpm: 88.0,
         auto_arrange: false,
         mute_drums: false,
         meter_7_8: false,
         style_mode: 0,  // Cm9 jazzy
         lead_engine: 6, // Moog Ladder warm sub
-        drum_kit: 0,    // Warm 909/808
+        drum_kit: 0,
         kick_mask: steps(&[0, 7, 10]),
         snare_mask: steps(&[4, 12]),
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
-        mix: [0.78, 0.72, 0.88],
+        mix: [0.78, 0.72, 0.55],
         macros: [0.52, 0.58, 0.28, 0.34],
         lead_params: [0.36, 0.52, 0.62, 0.86],
         chord_params: [0.72, 0.64, 0.56, 0.62],
         fx_params: [0.72, 0.22, 0.32, 0.48],
     },
+    MusicalPreset {
+        category: PresetCategory::LoFiBoomBap,
+        name: "Midnight Rhodes 12-Bit",
+        subtitle: "Swung MPC60 drums, FM-1 electric piano & deep vinyl warmth",
+        bpm: 84.0,
+        auto_arrange: false,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 5,  // Dm9 soulful
+        lead_engine: 7, // FM-1 Mini 4-Op EP
+        drum_kit: 0,
+        kick_mask: steps(&[0, 9, 10]),
+        snare_mask: steps(&[4, 12, 15]),
+        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
+        mix: [0.76, 0.78, 0.48],
+        macros: [0.46, 0.52, 0.22, 0.40],
+        lead_params: [0.22, 0.58, 0.66, 0.84],
+        chord_params: [0.76, 0.70, 0.54, 0.58],
+        fx_params: [0.68, 0.20, 0.38, 0.56],
+    },
+    // ==================== 12. MEDIEVAL / FOLK ====================
+    MusicalPreset {
+        category: PresetCategory::MedievalFolk,
+        name: "Medieval War Tavern",
+        subtitle: "Real CC0 Frame Drum, Darbuka & Folk Harp + modal fifth drone",
+        bpm: 108.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 5,  // Dm9 modal
+        lead_engine: 4, // Plucked Lute vibe
+        drum_kit: 3,
+        kick_mask: steps(&[0, 3, 8, 11]),
+        snare_mask: steps(&[4, 12, 14]),
+        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
+        mix: [0.80, 0.60, 0.35],
+        macros: [0.62, 0.66, 0.42, 0.36],
+        lead_params: [0.46, 0.68, 0.48, 0.86],
+        chord_params: [0.58, 0.52, 0.55, 0.48],
+        fx_params: [0.80, 0.24, 0.38, 0.58],
+    },
+    MusicalPreset {
+        category: PresetCategory::MedievalFolk,
+        name: "Bardic Harp & Drum",
+        subtitle: "7/8 folk rhythm with acoustic harp, frame drum & warm brass",
+        bpm: 114.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: true,
+        style_mode: 2,  // Em-C-G-D folk
+        lead_engine: 4, // Plucked harp/lute
+        drum_kit: 3,
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[6, 10]),
+        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12]),
+        mix: [0.78, 0.66, 0.32],
+        macros: [0.56, 0.62, 0.36, 0.32],
+        lead_params: [0.38, 0.72, 0.56, 0.84],
+        chord_params: [0.64, 0.60, 0.52, 0.42],
+        fx_params: [0.78, 0.22, 0.42, 0.64],
+    },
+    // ==================== 13. EXTRA TECHNO ====================
     MusicalPreset {
         category: PresetCategory::Techno,
         name: "909 Warehouse Sub",
@@ -801,6 +856,189 @@ pub const PRESETS: &[MusicalPreset] = &[
         lead_params: [0.48, 0.56, 0.54, 0.90],
         chord_params: [0.44, 0.54, 0.52, 0.76],
         fx_params: [0.82, 0.32, 0.42, 0.52],
+    },
+    MusicalPreset {
+        category: PresetCategory::Techno,
+        name: "Berlin Hypnotic 909",
+        subtitle: "Relentless 136 BPM rolling sub, dark FM-1 bleeps & 909 ride",
+        bpm: 136.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 1,
+        lead_engine: 7, // FM-1 Metallic Techno
+        drum_kit: 0,
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: 0xFFFF,
+        mix: [0.80, 0.42, 0.98],
+        macros: [0.82, 0.78, 0.58, 0.46],
+        lead_params: [0.64, 0.60, 0.42, 0.88],
+        chord_params: [0.38, 0.50, 0.48, 0.80],
+        fx_params: [0.80, 0.38, 0.48, 0.54],
+    },
+    MusicalPreset {
+        category: PresetCategory::Techno,
+        name: "Detroit Dub Techno",
+        subtitle: "Deep 128 BPM chord stabs, ping-pong dub delay & warm 909",
+        bpm: 128.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 3,  // Dub Cm
+        lead_engine: 6, // Moog sub
+        drum_kit: 0,
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[2, 6, 10, 14]),
+        mix: [0.76, 0.74, 0.92],
+        macros: [0.64, 0.60, 0.36, 0.48],
+        lead_params: [0.32, 0.44, 0.56, 0.88],
+        chord_params: [0.74, 0.68, 0.58, 0.72],
+        fx_params: [0.76, 0.34, 0.66, 0.68],
+    },
+    // ==================== 14. HARDTEK / TRIBE ====================
+    MusicalPreset {
+        category: PresetCategory::HardtekTribe,
+        name: "Hardtek Tribe 180",
+        subtitle: "Pounding 178 BPM Tribe kick, screaming Acid 303 & rave pump",
+        bpm: 178.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 1,  // Phrygian
+        lead_engine: 0, // Acid 303
+        drum_kit: 0,    // 909 Hard
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[4, 12, 15]),
+        hat_mask: steps(&[2, 6, 10, 14]),
+        mix: [0.86, 0.40, 1.0],
+        macros: [0.92, 0.84, 0.76, 0.50],
+        lead_params: [0.82, 0.74, 0.46, 0.94],
+        chord_params: [0.36, 0.48, 0.50, 0.86],
+        fx_params: [0.88, 0.44, 0.36, 0.34],
+    },
+    MusicalPreset {
+        category: PresetCategory::HardtekTribe,
+        name: "Frenchcore Tribecore",
+        subtitle: "Heavy distorted offbeat bass, relentless kick & hardcore stab",
+        bpm: 174.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 6,  // Dark Drop-C
+        lead_engine: 1, // Reese / Hardcore Bass
+        drum_kit: 0,
+        kick_mask: steps(&[0, 4, 8, 12, 14]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[2, 6, 10, 14]),
+        mix: [0.88, 0.44, 1.0],
+        macros: [0.94, 0.88, 0.80, 0.56],
+        lead_params: [0.84, 0.72, 0.52, 0.94],
+        chord_params: [0.40, 0.50, 0.54, 0.88],
+        fx_params: [0.90, 0.40, 0.30, 0.28],
+    },
+    MusicalPreset {
+        category: PresetCategory::HardtekTribe,
+        name: "Mental Acid Tekno",
+        subtitle: "152 BPM hypnotic Acid 303 spiral, deep kick & trippy delay",
+        bpm: 152.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 1,
+        lead_engine: 0, // Acid 303
+        drum_kit: 0,
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[6, 12]),
+        hat_mask: steps(&[2, 6, 10, 14, 15]),
+        mix: [0.84, 0.48, 0.96],
+        macros: [0.84, 0.80, 0.72, 0.58],
+        lead_params: [0.78, 0.68, 0.50, 0.90],
+        chord_params: [0.46, 0.56, 0.54, 0.78],
+        fx_params: [0.84, 0.46, 0.56, 0.48],
+    },
+    // ==================== 15. IDM / GLITCH ====================
+    MusicalPreset {
+        category: PresetCategory::IdmGlitch,
+        name: "IDM Broken 7/8",
+        subtitle: "Odd 7/8 crystalline FM-1 melody, chopped breakbeat & glitch",
+        bpm: 138.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: true,
+        style_mode: 4,  // Dystopic Lydian
+        lead_engine: 7, // FM-1 Mini 4-Op
+        drum_kit: 1,    // DnB Break
+        kick_mask: steps(&[0, 5, 9, 13]),
+        snare_mask: steps(&[3, 7, 11]),
+        hat_mask: steps(&[0, 1, 3, 5, 6, 8, 10, 12, 13]),
+        mix: [0.82, 0.64, 0.90],
+        macros: [0.68, 0.82, 0.64, 0.58],
+        lead_params: [0.62, 0.70, 0.44, 0.86],
+        chord_params: [0.60, 0.72, 0.58, 0.52],
+        fx_params: [0.84, 0.36, 0.52, 0.60],
+    },
+    MusicalPreset {
+        category: PresetCategory::IdmGlitch,
+        name: "Ambient Glitch Acid",
+        subtitle: "Liquid 303 braindance, micro-syncopated percussion & wide FDN",
+        bpm: 124.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 4,
+        lead_engine: 0, // Acid 303 liquid
+        drum_kit: 1,
+        kick_mask: steps(&[0, 6, 11]),
+        snare_mask: steps(&[4, 9, 14]),
+        hat_mask: steps(&[1, 3, 6, 7, 10, 13, 15]),
+        mix: [0.78, 0.72, 0.82],
+        macros: [0.58, 0.74, 0.52, 0.62],
+        lead_params: [0.56, 0.64, 0.58, 0.84],
+        chord_params: [0.70, 0.74, 0.62, 0.48],
+        fx_params: [0.82, 0.38, 0.58, 0.72],
+    },
+    // ==================== 16. EDM / FESTIVAL ====================
+    MusicalPreset {
+        category: PresetCategory::EdmFestival,
+        name: "Big Room Festival",
+        subtitle: "Anthemic 128 BPM brass lead, huge 909 sub kick & club pump",
+        bpm: 128.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 5,  // Dm9 uplifting
+        lead_engine: 3, // Dystopic Brass / Anthemic lead
+        drum_kit: 0,    // 909
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[2, 6, 10, 14]),
+        mix: [0.86, 0.76, 0.98],
+        macros: [0.88, 0.74, 0.56, 0.48],
+        lead_params: [0.68, 0.78, 0.62, 0.92],
+        chord_params: [0.76, 0.72, 0.70, 0.84],
+        fx_params: [0.90, 0.28, 0.42, 0.54],
+    },
+    MusicalPreset {
+        category: PresetCategory::EdmFestival,
+        name: "Future Bass Melodic",
+        subtitle: "140 BPM half-time bounce, lush wide chords & punchy FM pluck",
+        bpm: 140.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 0,  // Cm9 emotional
+        lead_engine: 4, // FM Pluck
+        drum_kit: 0,
+        kick_mask: steps(&[0, 6, 10]),
+        snare_mask: steps(&[8]), // Half-time snare on beat 3!
+        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14, 15]),
+        mix: [0.82, 0.84, 0.92],
+        macros: [0.78, 0.70, 0.48, 0.54],
+        lead_params: [0.54, 0.76, 0.52, 0.88],
+        chord_params: [0.84, 0.78, 0.72, 0.86],
+        fx_params: [0.88, 0.26, 0.44, 0.60],
     },
 ];
 
