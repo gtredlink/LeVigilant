@@ -1079,7 +1079,9 @@ impl LeVigilantApp {
                         index: 2,
                         value: (0.45 + progress * 0.50).clamp(0.0, 0.96),
                     });
-                    let stut = if elapsed_bars == 3 && step >= 12 {
+                    let stut = if elapsed_bars == 3 && step >= 14 {
+                        0.0
+                    } else if elapsed_bars == 3 && step >= 12 {
                         0.9
                     } else if elapsed_bars == 3 && step >= 8 {
                         0.5
@@ -1094,9 +1096,16 @@ impl LeVigilantApp {
                             value: stut,
                         });
                     }
+                    // Vide d'air dramatique sur les 2 derniers pas (pas 14-15) : coupe la basse/lead pendant que la reverb flotte !
+                    if elapsed_bars == 3 && step >= 14 && !self.node_muted[1] {
+                        self.dispatch_command(ControlCommand::SetNodeMuted {
+                            node: NodeId(1),
+                            muted: true,
+                        });
+                    }
                 }
                 4..=7 => {
-                    // PHASE 3 — DROP IMPACT (4 mesures) : retour propre et continu des sub-basses (HPF = 0) + boost Kick/Drums/Bass temporaire !
+                    // PHASE 3 — DROP IMPACT (4 mesures) : impact Sub + retour massif Kick/Drums/Bass + reverb sèche et tendue !
                     if !drop_fired {
                         self.breakdown_cycle = Some((start_bar, saved_snap.clone(), true));
                         self.stutter_held = 0.0;
@@ -1109,10 +1118,28 @@ impl LeVigilantApp {
                         let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(0.0));
                         self.restore_snapshot(&saved_snap);
                         self.dispatch_command(ControlCommand::SetNodeMuted {
+                            node: NodeId(1),
+                            muted: false,
+                        });
+                        self.dispatch_command(ControlCommand::SetNodeMuted {
                             node: NodeId(3),
                             muted: false,
                         });
-                        // Boost temporaire des percussions basses (Kick/Sub P0=1.0, Drum Level P3=1.0)
+                        // Coup d'impact physique Sub-Drop (S1) pile sur le temps 1 du Drop !
+                        let _ = self
+                            .cmd_tx
+                            .push(AudioCommand::TriggerSample { slot: 0, gain: 1.0 });
+                        if self.active_sample_pack == 0 {
+                            let _ = self.cmd_tx.push(AudioCommand::TriggerSample {
+                                slot: 3,
+                                gain: 0.55,
+                            });
+                        }
+                        // Boost réel des bus de mixage (câbles DAG) : Drums à 100 % et Lead/Basse +16 % !
+                        let base_lead_mix = saved_snap.track_levels[0];
+                        self.set_track_mix_level(0, (base_lead_mix + 0.16).min(0.98));
+                        self.set_track_mix_level(2, 1.0);
+                        // Boost Kick/Sub P0=1.0, Punch P3=1.0
                         self.dispatch_command(ControlCommand::SetNodeParam {
                             node: NodeId(3),
                             param: 0,
@@ -1123,33 +1150,39 @@ impl LeVigilantApp {
                             param: 3,
                             value: 1.0,
                         });
-                        // Boost temporaire du Lead/Basse (+12% gain plafonné anti-clip, filtre ouvert)
+                        // Lead/Basse plus ouvert et présent
                         let base_lead_flt = saved_snap.node_params[1][1];
                         let base_lead_gain = saved_snap.node_params[1][3];
                         self.dispatch_command(ControlCommand::SetNodeParam {
                             node: NodeId(1),
                             param: 1,
-                            value: (base_lead_flt + 0.12).min(0.92),
+                            value: (base_lead_flt + 0.14).min(0.94),
                         });
                         self.dispatch_command(ControlCommand::SetNodeParam {
                             node: NodeId(1),
                             param: 3,
-                            value: (base_lead_gain + 0.12).min(0.94),
+                            value: (base_lead_gain + 0.12).min(0.95),
                         });
-                        // Punch master temporaire maîtrisé (zéro saturation/grésillement)
+                        // Reverb plus sèche pendant le Drop pour un impact sec, serré et frontal !
+                        let base_rev = saved_snap.node_params[4][3];
                         self.dispatch_command(ControlCommand::SetNodeParam {
                             node: NodeId(4),
                             param: 0,
-                            value: 0.92,
+                            value: 0.94,
+                        });
+                        self.dispatch_command(ControlCommand::SetNodeParam {
+                            node: NodeId(4),
+                            param: 3,
+                            value: (base_rev - 0.14).max(0.16),
                         });
                         self.dispatch_command(ControlCommand::SetMacro {
                             index: 0,
-                            value: 0.90,
+                            value: 0.94,
                         });
-                        self.fx_rack[0] = (self.fx_rack[0] + 0.10).min(0.65);
-                        self.fx_rack[3] = self.fx_rack[3].max(0.38);
+                        self.fx_rack[0] = (self.fx_rack[0] + 0.12).min(0.68);
+                        self.fx_rack[3] = self.fx_rack[3].max(0.44);
                         self.sync_fx_rack();
-                        self.push_log("[LIVE ENGINE] DROP IMPACT! (4-bar heavy Kick & Bass boost)");
+                        self.push_log("[LIVE ENGINE] DROP IMPACT! (Sub hit + Drums 100% + Bass boost for 4 bars)");
                     }
                 }
                 _ => {
@@ -1158,6 +1191,10 @@ impl LeVigilantApp {
                     self.dj_filter = 0.0;
                     let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(0.0));
                     self.restore_snapshot(&saved_snap);
+                    self.dispatch_command(ControlCommand::SetNodeMuted {
+                        node: NodeId(1),
+                        muted: false,
+                    });
                     self.dispatch_command(ControlCommand::SetNodeMuted {
                         node: NodeId(3),
                         muted: false,
