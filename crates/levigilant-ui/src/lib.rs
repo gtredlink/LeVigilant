@@ -162,8 +162,9 @@ pub struct LeVigilantApp {
     euclid_open: bool,
     euclid_hits: [u8; 8],
     euclid_rot: [u8; 8],
-    // Transition douce quantifiée au temps 1 pour le bouton NEW RIFF : (notes[16], nom, filtre Lead sauvegardé)
+    // Transition douce quantifiée au temps 1 pour NEW RIFF et GEN TRACK
     pending_riff: Option<([u8; 16], &'static str, f32)>,
+    pending_gen_track: Option<(f32, f32)>, // (saved_master_cutoff, saved_master_reverb)
     // MIDI USB / Virtual (FM-1 ready) + Clavier Live + Enregistrement mélodique quantifié
     midi_rx: mpsc::Receiver<MidiEvent>,
     midi_tx_clone: mpsc::Sender<MidiEvent>,
@@ -306,6 +307,7 @@ impl LeVigilantApp {
             euclid_hits: [4, 2, 8, 7, 3, 2, 5, 3],
             euclid_rot: [0, 4, 2, 0, 0, 3, 1, 6],
             pending_riff: None,
+            pending_gen_track: None,
             midi_rx,
             midi_tx_clone: midi_tx,
             _midi_conn: midi_conn,
@@ -902,10 +904,37 @@ impl LeVigilantApp {
                     value: dip,
                 });
             }
+            // Transition douce du bouton GEN TRACK : fade filtre Master + queue Reverb sur les 3 derniers pas avant le temps 1
+            if let Some((saved_cut, saved_rev)) = self.pending_gen_track
+                && cur_step >= step_count.saturating_sub(3)
+            {
+                let rem = step_count.saturating_sub(cur_step); // 3, 2, 1
+                let factor = match rem {
+                    3 => 0.72,
+                    2 => 0.50,
+                    _ => 0.34,
+                };
+                self.dispatch_command(ControlCommand::SetNodeParam {
+                    node: NodeId(4),
+                    param: 0,
+                    value: (saved_cut * factor).clamp(0.22, 0.92),
+                });
+                self.dispatch_command(ControlCommand::SetNodeParam {
+                    node: NodeId(4),
+                    param: 3,
+                    value: (saved_rev + 0.22).min(0.84),
+                });
+            }
         }
 
         if cur_bar > self.last_handled_bar {
             self.last_handled_bar = cur_bar;
+
+            // Déclenchement propre du GEN TRACK exactement sur le temps 1 de la mesure !
+            if self.pending_gen_track.take().is_some() {
+                self.pending_riff = None;
+                self.generate_fresh_track();
+            }
 
             // Déclenchement propre du NEW RIFF exactement sur le temps 1 de la mesure !
             if let Some((notes, arch_name, saved_flt)) = self.pending_riff.take() {
@@ -1486,6 +1515,57 @@ impl LeVigilantApp {
         }
     }
 
+    fn mutate_melody_notes(&mut self, amount: f32) {
+        let amt = amount.clamp(0.05, 1.0);
+        if amt >= 0.92 || self.user_melody_ui.iter().all(|&m| m < 24) {
+            self.roll_new_seed();
+            return;
+        }
+        let scale = self.scale_notes_12();
+        let step_count = if self.meter_7_8 { 14 } else { 16 };
+        let mut rng = MutateRng::from_clock(self.last_telem.bar_index + 313 + (amt * 100.0) as u64);
+        let edits = ((step_count as f32) * amt)
+            .round()
+            .clamp(1.0, step_count as f32) as usize;
+        let mut notes = self.user_melody_ui;
+        const STRONG_DEGS: [usize; 8] = [0, 0, 2, 3, 4, 5, 7, 9];
+        const BEAT1_DEGS: [usize; 4] = [0, 0, 2, 4];
+
+        for _ in 0..edits {
+            let s = (rng.next_u64() as usize) % step_count;
+            let cur = notes[s];
+            if s == 0 {
+                // Temps 1 : reste ancré sur tonique / tierce / quinte
+                let deg = BEAT1_DEGS[(rng.next_u64() as usize) % BEAT1_DEGS.len()];
+                notes[0] = scale[deg];
+            } else if cur >= 24 && (s % 2 == 1) && rng.next_f32() < 0.25 {
+                // Respiration rythmique : silence occasionnel sur un pas faible
+                notes[s] = 0;
+            } else if cur >= 24 && amt < 0.55 {
+                // Mutation douce : décalage de ±1 ou ±2 degrés dans la gamme active
+                let cur_idx = scale
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, m)| m.abs_diff(cur))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let step_delta: i32 = match (rng.next_u64() % 4) as usize {
+                    0 => -2,
+                    1 => -1,
+                    2 => 1,
+                    _ => 2,
+                };
+                let next_idx = (cur_idx as i32 + step_delta).clamp(0, 11) as usize;
+                notes[s] = scale[next_idx];
+            } else {
+                // Mutation expressive : nouveau degré musical de la gamme
+                let deg = STRONG_DEGS[(rng.next_u64() as usize) % STRONG_DEGS.len()];
+                notes[s] = scale[deg];
+            }
+        }
+        self.commit_riff_notes(notes, "Mutated Notes");
+    }
+
     fn mutate_single_track(&mut self, node_idx: usize, amount: f32) {
         let amt = amount.clamp(0.05, 1.0);
         let anchor = self
@@ -1493,96 +1573,85 @@ impl LeVigilantApp {
             .clone()
             .unwrap_or_else(|| self.capture_snapshot());
         let mut rng = MutateRng::from_clock(node_idx as u64 + 17 + self.last_telem.bar_index);
-        // Respiration élastique AUTOUR DE L'ANCHOR (façon Sillon : zéro dérive même après 20 mutations !)
+        let step_count = if self.meter_7_8 { 14 } else { 16 };
+        // Respiration élastique AUTOUR DE L'ANCHOR (uniquement si CHRD ou FX est ciblé explicitement)
         let elastic = |rng: &mut MutateRng, base: f32, lo: f32, hi: f32, span: f32| -> f32 {
             let delta = (rng.next_f32() * 2.0 - 1.0) * amt * span;
             (base + delta).clamp(lo, hi)
         };
 
         match node_idx {
-            0 => {
-                if amt >= 0.72 || self.user_melody_ui.iter().all(|&m| m < 24) {
-                    self.roll_new_seed();
-                    return;
-                }
-                let scale = self.scale_notes_12();
-                let step_count = if self.meter_7_8 { 14 } else { 16 };
-                let edits = ((amt * 5.0) as usize).clamp(1, 4);
-                for _ in 0..edits {
-                    let s = (rng.next_u64() as usize) % step_count;
-                    const STRONG_DEGS: [usize; 8] = [0, 0, 2, 3, 4, 5, 7, 9];
-                    let deg = STRONG_DEGS[(rng.next_u64() as usize) % STRONG_DEGS.len()];
-                    let midi = scale[deg];
-                    self.user_melody_ui[s] = midi;
-                    let packed = (s * 128 + midi as usize) as f32 / 2048.0;
-                    self.dispatch_command(ControlCommand::SetNodeParam {
-                        node: NodeId(0),
-                        param: 14,
-                        value: packed.clamp(0.001, 0.998),
-                    });
+            0 | 1 => {
+                // SEQ ou LEAD : mute les NOTES de la mélodie proportionnellement au % !
+                self.mutate_melody_notes(amt);
+                // Si des slots Sampler (S1..S4) sont actifs et que SEQ est ciblé, mute aussi 1..3 pas
+                if node_idx == 0 {
+                    let s_edits = ((amt * 4.0).round() as usize).clamp(1, 3);
+                    for slot in 0..MAX_SAMPLE_SLOTS {
+                        if self.sample_masks[slot] != 0 {
+                            let mut m = self.sample_masks[slot];
+                            for _ in 0..s_edits {
+                                let bit = 1u16 << ((rng.next_u64() as usize) % step_count);
+                                m ^= bit;
+                            }
+                            self.sample_masks[slot] = m;
+                        }
+                    }
                 }
             }
             3 => {
-                // DRUMS (Sillon Anchor-Bounded) : repart TOUJOURS des masques de l'Anchor !
+                // DRUMS : mute les PERCUSSIONS (Kick, Snare, Hats) autour de l'Anchor selon le % !
                 let mut k = anchor.kick_mask;
                 let mut s = anchor.snare_mask;
                 let mut h = anchor.hat_mask;
 
                 if self.meter_7_8 {
-                    if rng.next_f32() < amt {
-                        k ^= 1 << 2;
+                    let k_flips = ((amt * 3.0).round() as usize).clamp(1, 3);
+                    const K7: [u8; 5] = [2, 4, 6, 9, 11];
+                    for _ in 0..k_flips {
+                        k ^= 1u16 << K7[(rng.next_u64() as usize) % K7.len()];
                     }
                     k |= 1;
+                    let h_flips = ((amt * 6.0).round() as usize).clamp(1, 6);
+                    for _ in 0..h_flips {
+                        h ^= 1u16 << ((rng.next_u64() as usize) % 14);
+                    }
                 } else {
-                    const KICK_SYNC: [u8; 4] = [2, 6, 10, 14];
-                    let k_pick = KICK_SYNC[(rng.next_u64() as usize) % KICK_SYNC.len()];
-                    if rng.next_f32() < amt * 0.85 {
-                        k ^= 1u16 << k_pick;
+                    // Kick : garde le temps 1 solide, ajoute/retire des syncopes proportionnelles au %
+                    const KICK_SYNC: [u8; 6] = [2, 3, 6, 10, 11, 14];
+                    let k_flips = ((amt * 3.2).round() as usize).clamp(1, 3);
+                    for _ in 0..k_flips {
+                        let pick = KICK_SYNC[(rng.next_u64() as usize) % KICK_SYNC.len()];
+                        k ^= 1u16 << pick;
                     }
                     k |= 1;
-                    if amt >= 0.50 && rng.next_f32() < 0.5 {
-                        s ^= 1 << 15;
+
+                    // Snare : ghost notes sur les faibles à bas %, syncopes breakbeat à haut %
+                    const SNARE_GHOSTS: [u8; 6] = [7, 9, 11, 15, 6, 14];
+                    let s_flips = ((amt * 3.0).round() as usize).clamp(1, 3);
+                    for _ in 0..s_flips {
+                        let pool = if amt < 0.55 { 4 } else { 6 };
+                        let pick = SNARE_GHOSTS[(rng.next_u64() as usize) % pool];
+                        s ^= 1u16 << pick;
                     }
-                    const HAT_GROOVES: [u16; 4] = [
-                        (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14),
-                        0x5555,
-                        0xFFFF,
-                        (1 << 2) | (1 << 5) | (1 << 6) | (1 << 10) | (1 << 14) | (1 << 15),
-                    ];
-                    if rng.next_f32() < amt {
-                        h = HAT_GROOVES[(rng.next_u64() as usize) % HAT_GROOVES.len()];
+
+                    // Hi-Hats : variations de pas proportionnelles au %
+                    let h_flips = ((amt * 8.0).round() as usize).clamp(1, 8);
+                    for _ in 0..h_flips {
+                        let step = (rng.next_u64() as usize) % 16;
+                        h ^= 1u16 << step;
                     }
                 }
                 self.kick_mask = k;
                 self.snare_mask = s;
                 self.hat_mask = h;
                 self.sync_sequencer_and_engines();
-
-                let bounds = [(0.75, 1.0), (0.75, 1.0), (0.45, 0.85), (0.55, 0.95)];
-                for (p, &(lo, hi)) in bounds.iter().enumerate() {
-                    let nv = elastic(&mut rng, anchor.node_params[3][p], lo, hi, 0.25);
-                    self.dispatch_command(ControlCommand::SetNodeParam {
-                        node: NodeId(3),
-                        param: p as u32,
-                        value: nv,
-                    });
-                }
-            }
-            1 => {
-                let bounds = [(0.15, 0.88), (0.30, 0.84), (0.32, 0.82), (0.78, 0.98)];
-                for (p, &(lo, hi)) in bounds.iter().enumerate() {
-                    let nv = elastic(&mut rng, anchor.node_params[1][p], lo, hi, 0.32);
-                    self.dispatch_command(ControlCommand::SetNodeParam {
-                        node: NodeId(1),
-                        param: p as u32,
-                        value: nv,
-                    });
-                }
             }
             2 => {
+                // CHORDS : variation harmonique (uniquement si CHRD est ciblé individuellement)
                 let bounds = [(0.30, 0.76), (0.35, 0.78), (0.32, 0.76), (0.28, 0.78)];
                 for (p, &(lo, hi)) in bounds.iter().enumerate() {
-                    let nv = elastic(&mut rng, anchor.node_params[2][p], lo, hi, 0.30);
+                    let nv = elastic(&mut rng, anchor.node_params[2][p], lo, hi, 0.28);
                     self.dispatch_command(ControlCommand::SetNodeParam {
                         node: NodeId(2),
                         param: p as u32,
@@ -1591,9 +1660,10 @@ impl LeVigilantApp {
                 }
             }
             4 => {
+                // FX SPACE : uniquement si FX est ciblé explicitement par l'utilisateur !
                 let bounds = [(0.70, 0.95), (0.12, 0.44), (0.10, 0.54), (0.16, 0.58)];
                 for (p, &(lo, hi)) in bounds.iter().enumerate() {
-                    let nv = elastic(&mut rng, anchor.node_params[4][p], lo, hi, 0.28);
+                    let nv = elastic(&mut rng, anchor.node_params[4][p], lo, hi, 0.25);
                     self.dispatch_command(ControlCommand::SetNodeParam {
                         node: NodeId(4),
                         param: p as u32,
@@ -1616,9 +1686,23 @@ impl LeVigilantApp {
         }
         self.push_undo();
         let amt = self.mutate_amount;
-        for n in 0..5 {
-            if self.target_tracks[n] {
-                self.mutate_single_track(n, amt);
+        // En mode TARGET = ALL : on mute uniquement NOTES (mélodie) + PERCUSSIONS (drums) sans toucher aux FX !
+        // Les FX / Chords ne sont mutés que si l'utilisateur cible explicitement FX ou CHRD.
+        if self.target_tracks.iter().all(|&t| t) {
+            self.mutate_single_track(0, amt);
+            self.mutate_single_track(3, amt);
+        } else {
+            let mut mutated_melody = false;
+            for n in 0..5 {
+                if self.target_tracks[n] {
+                    if (n == 0 || n == 1) && mutated_melody {
+                        continue;
+                    }
+                    if n == 0 || n == 1 {
+                        mutated_melody = true;
+                    }
+                    self.mutate_single_track(n, amt);
+                }
             }
         }
     }
@@ -1776,6 +1860,18 @@ impl LeVigilantApp {
         self.pending_riff = None;
         let (notes, arch_name) = self.build_new_riff();
         self.commit_riff_notes(notes, arch_name);
+    }
+
+    fn queue_gen_track(&mut self) {
+        if !self.kernel.playing || self.pending_gen_track.take().is_some() {
+            self.pending_riff = None;
+            self.generate_fresh_track();
+            return;
+        }
+        let saved_cut = self.bank.pages[4].slots[0].value;
+        let saved_rev = self.bank.pages[4].slots[3].value;
+        self.pending_gen_track = Some((saved_cut, saved_rev));
+        self.push_log("[GEN TRACK] Armed smooth transition -> drops on beat 1");
     }
 
     fn queue_new_riff(&mut self) {
@@ -2196,19 +2292,20 @@ impl eframe::App for LeVigilantApp {
                     {
                         self.queue_new_riff();
                     }
+                    let gen_armed = self.pending_gen_track.is_some();
                     if ui
                         .button(
-                            RichText::new("GEN TRACK")
+                            RichText::new(if gen_armed { "GEN > B1" } else { "GEN TRACK" })
                                 .monospace()
                                 .strong()
-                                .color(NEON_CYAN),
+                                .color(if gen_armed { AMBER_GOLD } else { NEON_CYAN }),
                         )
                         .on_hover_text(
-                            "Générer un nouveau morceau complet frais (preset + riff + anchor)",
+                            "Transition douce : arme un nouveau morceau qui rentre pile sur le temps 1 (2e clic = immédiat)",
                         )
                         .clicked()
                     {
-                        self.generate_fresh_track();
+                        self.queue_gen_track();
                     }
                 });
             });
