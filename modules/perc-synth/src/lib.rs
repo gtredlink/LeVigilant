@@ -204,16 +204,16 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
                 }
             }
 
-            // 1. Kick multi-kits (8 kits distincts : 909, DnB, Rock, Dub, 808 Sub, Hardtek, Lo-Fi 12-bit, IDM Glitch)
+            // 1. Kick multi-kits (8 kits distincts : vraie assise basse 50-58 Hz + 2e harmonique psychoacoustique 100-115 Hz !)
             let (base_sub_hz, pitch_span, kick_decay, kick_drive) = match st.kit {
-                0 => (45.0, 165.0, 0.99945, 1.40), // 0: 909 TECHNO
-                1 => (54.0, 190.0, 0.99916, 1.45), // 1: DNB BREAK
-                2 => (56.0, 145.0, 0.99915, 1.30), // 2: ROCK KIT
-                3 => (42.0, 130.0, 0.99952, 1.35), // 3: DUB / TRIBAL
-                4 => (40.0, 115.0, 0.99968, 1.28), // 4: 808 SUB (longue traîne 40 Hz)
-                5 => (48.0, 235.0, 0.99950, 3.60), // 5: HARDTEK / GABBER (saturation massive)
-                6 => (50.0, 140.0, 0.99930, 1.55), // 6: LO-FI 12-BIT (grain quantifié)
-                _ => (62.0, 260.0, 0.99885, 1.65), // 7: IDM GLITCH (micro-kick FM)
+                0 => (52.0, 175.0, 0.99956, 1.55), // 0: 909 TECHNO : gros corps 52 Hz + punch
+                1 => (56.0, 195.0, 0.99924, 1.55), // 1: DNB BREAK : punch serré 56 Hz
+                2 => (58.0, 145.0, 0.99922, 1.35), // 2: ROCK KIT : grosse caisse tendue
+                3 => (48.0, 135.0, 0.99962, 1.45), // 3: DUB / TRIBAL : sub lourd 48 Hz
+                4 => (46.0, 115.0, 0.99976, 1.35), // 4: 808 SUB : longue traîne 46 Hz
+                5 => (52.0, 245.0, 0.99960, 3.80), // 5: HARDTEK / GABBER : kick tribe massif
+                6 => (54.0, 145.0, 0.99940, 1.60), // 6: LO-FI 12-BIT : chaud & rond
+                _ => (62.0, 260.0, 0.99895, 1.65), // 7: IDM GLITCH
             };
             let kick_hz = base_sub_hz
                 + st.kick_pitch_env * st.kick_pitch_env * (pitch_span + st.punch * 65.0);
@@ -227,35 +227,40 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
                 0.0
             };
             let kick_osc = if st.kit == 7 {
-                // IDM Glitch : FM métallique sur l'attaque
                 fast_sin(
                     st.kick_ph * TAU + fast_sin(st.kick_ph * TAU * 3.17) * st.kick_pitch_env * 2.4,
                 )
             } else {
                 fast_sin(st.kick_ph * TAU)
             };
-            // Séparation Pro Sound-System : attaque saturée + corps Sub Sinusoïdal PUR (jamais écrasé par soft_clip !)
+            // Enveloppe « sustainée » de corps Kick (reste pleine sur les 1res 80 ms comme un kick compressé club !)
+            let body_env = (st.kick_env * 1.45).min(1.0);
             let punch_raw = (kick_osc * st.kick_pitch_env * 0.95
-                + fast_sin(st.kick_ph * TAU * 2.0) * st.kick_pitch_env * 0.30
-                + kick_click * 0.32)
+                + fast_sin(st.kick_ph * TAU * 2.0) * st.kick_pitch_env * 0.34
+                + kick_click * 0.30)
                 * st.kick_lvl;
             let kick_attack = soft_clip(punch_raw * kick_drive);
             let sub_gain = match st.kit {
-                0 => 1.15, // 909 TECHNO : vrai poids sub 45 Hz
-                3 => 1.25, // DUB / TRIBAL : sub abyssal 42 Hz
-                4 => 1.32, // 808 SUB : sub 40 Hz massif
-                5 => 1.22, // HARDTEK / GABBER : sub énorme sous la disto
-                1 => 0.92, // DNB BREAK : sub serré
-                _ => 0.88,
+                0 => 1.32, // 909 TECHNO
+                3 => 1.38, // DUB / TRIBAL
+                4 => 1.45, // 808 SUB
+                5 => 1.38, // HARDTEK / GABBER
+                1 => 1.08, // DNB BREAK
+                _ => 1.05,
             };
-            let pure_sub = fast_sin(st.kick_ph * TAU) * st.kick_env * st.kick_lvl * sub_gain;
+            // Fondamentale 48-56 Hz + 2e harmonique chaude (96-112 Hz, effet MaxxBass) pour sentir la basse sur TOUTE écoute !
+            let pure_sub = (fast_sin(st.kick_ph * TAU) * 0.82
+                + fast_sin(st.kick_ph * TAU * 2.0) * 0.28)
+                * body_env
+                * st.kick_lvl
+                * sub_gain;
             // Techno Sub-Rumble (~65 Hz) sur les kits électroniques/sub
             let rumble_amt = match st.kit {
-                0 | 3 | 4 | 5 => 0.42,
-                _ => 0.14,
+                0 | 3 | 4 | 5 => 0.48,
+                _ => 0.18,
             };
             st.sub_rumble_lp += (pure_sub - st.sub_rumble_lp) * 0.0095;
-            let mut kick_s = kick_attack * 0.72 + pure_sub * 0.85 + st.sub_rumble_lp * rumble_amt;
+            let mut kick_s = kick_attack * 0.65 + pure_sub * 0.96 + st.sub_rumble_lp * rumble_amt;
             if st.kit == 6 {
                 // Quantification 12-bit Lo-Fi
                 kick_s = ((kick_s * 18.0) as i32 as f32) / 18.0;
