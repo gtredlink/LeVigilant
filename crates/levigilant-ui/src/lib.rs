@@ -74,8 +74,9 @@ enum MainViewTab {
     PlayPads, // Clavier / 16 Pads Maschine + MIDI (FM-1) + Rec Mélodie quantifié
     Drums,    // Step Sequencer 16/14 pas cliquable + Sélecteur de Moteurs
     SoundLab, // Création, édition, audition & sauvegarde de sons utilisateur (JSON)
-    Presets,  // Navigateur de Presets (8 catégories x 3 sous-presets)
+    Presets,  // Navigateur de Presets (15 catégories / 52 presets)
     Mixer,    // Vrai Mixer musical (Lead, Chords, Drums)
+    Strudel,  // Miroir Strudel.cc temps réel + édition bidirectionnelle
     Gates,    // Matrice de Gates + Courbe Loudness
     DevCode,  // Visible uniquement en mode DEV
 }
@@ -196,6 +197,9 @@ pub struct LeVigilantApp {
     cables: Vec<PatchCable>,
     code_buffer: String,
     code_loaded_for: usize,
+    strudel_code: String,
+    strudel_live_sync: bool,
+    strudel_copied_timer: f32,
 
     scope_buf: VecDeque<f32>,
     gate_history: VecDeque<[f32; 4]>,
@@ -348,6 +352,9 @@ impl LeVigilantApp {
             cables: RealtimeCore::default_cables(),
             code_buffer: String::new(),
             code_loaded_for: usize::MAX,
+            strudel_code: String::new(),
+            strudel_live_sync: true,
+            strudel_copied_timer: 0.0,
             scope_buf,
             gate_history,
             lufs_history,
@@ -364,6 +371,7 @@ impl LeVigilantApp {
         app.load_sample_pack(0);
         app.scan_local_sample_packs();
         app.generate_fresh_track();
+        app.strudel_code = app.generate_strudel_code();
         app
     }
 
@@ -1632,6 +1640,523 @@ impl LeVigilantApp {
             }
         }
         self.sync_sequencer_and_engines();
+    }
+
+    fn strudel_note_name(midi: u8) -> String {
+        const NAMES: [&str; 12] = [
+            "c", "c#", "d", "eb", "e", "f", "f#", "g", "ab", "a", "bb", "b",
+        ];
+        let oct = (midi as i32 / 12) - 1;
+        format!("{}{}", NAMES[(midi % 12) as usize], oct)
+    }
+
+    fn mask_to_strudel_struct(mask: u16, steps: usize) -> String {
+        (0..steps.min(16))
+            .map(|i| if (mask & (1u16 << i)) != 0 { "x" } else { "~" })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn generate_strudel_code(&self) -> String {
+        let steps = if self.meter_7_8 { 14 } else { 16 };
+        let bpm = self.kernel.bpm.round() as i32;
+        let preset_name = self
+            .active_preset_idx
+            .and_then(|i| PRESETS.get(i))
+            .map(|p| format!("{} [{}]", p.name, p.category.label()))
+            .unwrap_or_else(|| "Custom Patch".to_string());
+        let style_label = STYLE_NAMES
+            .get(self.style_mode)
+            .copied()
+            .unwrap_or("DnB Cm9");
+        let engine_label = LEAD_ENGINES
+            .get(self.lead_engine)
+            .copied()
+            .unwrap_or("REESE BASS");
+        let kit_label = DRUM_KITS
+            .get(self.drum_kit)
+            .copied()
+            .unwrap_or("909 TECHNO");
+        let meter_str = if self.meter_7_8 { "7/8" } else { "4/4" };
+        let cps_expr = if self.meter_7_8 {
+            format!("{bpm}/60/3.5")
+        } else {
+            format!("{bpm}/60/4")
+        };
+
+        let mut out = String::with_capacity(1400);
+        out.push_str(&format!(
+            "// LeVigilant -> Strudel.cc Live Mirror\n\
+             // Track : {preset_name} | {bpm} BPM ({meter_str}) | Key {:+} st | {style_label}\n\
+             // Voice : {engine_label} | Kit: {kit_label}\n\
+             setcps({cps_expr})\n\n\
+             stack(\n",
+            self.key_transpose
+        ));
+
+        // 1. DRUMS (bd / sd / hh + classic machine bank + swing)
+        let bank = match self.drum_kit {
+            0 | 5 => "RolandTR909",
+            1 | 6 => "AkaiMPC60",
+            2 => "LinnDrum",
+            3 | 4 => "RolandTR808",
+            _ => "RolandTR707",
+        };
+        let drum_bus = self.track_levels[2].clamp(0.0, 1.0);
+        let k_gain = (0.35 + self.bank.pages[3].slots[0].value * 0.65) * drum_bus;
+        let s_gain = (0.30 + self.bank.pages[3].slots[1].value * 0.60) * drum_bus;
+        let h_gain = (0.18 + self.bank.pages[3].slots[2].value * 0.42) * drum_bus;
+        let swing = self.bank.pages[0].slots[1].value;
+        let swing_str = if swing > 0.05 {
+            format!(".swingBy({:.2}, 4)", (swing * 0.34).clamp(0.02, 0.34))
+        } else {
+            String::new()
+        };
+        let drum_mute = if self.node_muted[3] {
+            ".gain(0) // MUTED"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "  // === DRUMS ({kit_label}) ===\n\
+             \x20 stack(\n\
+             \x20   s(\"bd\").struct(\"{}\").gain({:.2}),\n\
+             \x20   s(\"sd\").struct(\"{}\").gain({:.2}),\n\
+             \x20   s(\"hh\").struct(\"{}\").gain({:.2})\n\
+             \x20 ).bank(\"{bank}\"){swing_str}{drum_mute},\n\n",
+            Self::mask_to_strudel_struct(self.kick_mask, steps),
+            k_gain,
+            Self::mask_to_strudel_struct(self.snare_mask, steps),
+            s_gain,
+            Self::mask_to_strudel_struct(self.hat_mask, steps),
+            h_gain,
+        ));
+
+        // 2. SAMPLER WAV TRACKS (S1..S4 when active)
+        let mut any_sample = false;
+        for slot in 0..MAX_SAMPLE_SLOTS {
+            let mask = self.sample_masks[slot];
+            if mask == 0 {
+                continue;
+            }
+            if !any_sample {
+                out.push_str("  // === SAMPLER WAV LAYERS ===\n");
+                any_sample = true;
+            }
+            let lower = self.sampler_names[slot].to_ascii_lowercase();
+            let s_tok = if lower.contains("kick") || lower.contains("bd") || lower.contains("sub") {
+                "bd"
+            } else if lower.contains("snare") || lower.contains("sd") {
+                "sd"
+            } else if lower.contains("clap") || lower.contains("cp") {
+                "cp"
+            } else if lower.contains("hat") || lower.contains("hh") || lower.contains("cym") {
+                "oh"
+            } else if lower.contains("rim") {
+                "rim"
+            } else {
+                "perc"
+            };
+            let smpl_gain = (self.sampler_gain * 0.78).clamp(0.05, 1.0);
+            out.push_str(&format!(
+                "  s(\"{s_tok}\").bank(\"{bank}\").struct(\"{}\").gain({smpl_gain:.2}), // S{}: {}\n",
+                Self::mask_to_strudel_struct(mask, steps),
+                slot + 1,
+                self.sampler_names[slot]
+            ));
+        }
+        if any_sample {
+            out.push('\n');
+        }
+
+        // 3. LEAD / BASS MELODY
+        let has_user_mel = self.user_melody_ui.iter().any(|&n| n >= 24);
+        let tr = self.key_transpose as i32;
+        let lead_tokens: Vec<String> = if has_user_mel {
+            (0..steps)
+                .map(|i| {
+                    let m = self.user_melody_ui[i];
+                    if m >= 24 {
+                        Self::strudel_note_name(m)
+                    } else {
+                        "~".to_string()
+                    }
+                })
+                .collect()
+        } else {
+            // Derive a faithful 16/14-step riff matching the active clock-logic style + transpose
+            let base_pat: [Option<i32>; 16] = match self.style_mode {
+                1 => [
+                    Some(36),
+                    None,
+                    Some(36),
+                    Some(37),
+                    None,
+                    Some(36),
+                    Some(43),
+                    None,
+                    Some(36),
+                    None,
+                    Some(39),
+                    None,
+                    Some(37),
+                    None,
+                    Some(36),
+                    None,
+                ],
+                2 => [
+                    Some(40),
+                    None,
+                    Some(40),
+                    None,
+                    Some(47),
+                    None,
+                    Some(40),
+                    Some(43),
+                    Some(45),
+                    None,
+                    Some(43),
+                    None,
+                    Some(42),
+                    None,
+                    Some(40),
+                    None,
+                ],
+                3 => [
+                    Some(36),
+                    None,
+                    None,
+                    Some(39),
+                    None,
+                    None,
+                    Some(43),
+                    None,
+                    None,
+                    Some(41),
+                    None,
+                    None,
+                    Some(39),
+                    None,
+                    Some(34),
+                    None,
+                ],
+                4 => [
+                    Some(41),
+                    None,
+                    None,
+                    None,
+                    Some(48),
+                    None,
+                    None,
+                    Some(52),
+                    Some(50),
+                    None,
+                    None,
+                    None,
+                    Some(47),
+                    None,
+                    None,
+                    None,
+                ],
+                5 => [
+                    Some(38),
+                    None,
+                    None,
+                    Some(41),
+                    None,
+                    Some(45),
+                    None,
+                    None,
+                    Some(38),
+                    None,
+                    Some(48),
+                    None,
+                    Some(45),
+                    None,
+                    Some(41),
+                    None,
+                ],
+                6 => {
+                    // Metal Drop-C: lock chugs directly to active kick_mask just like clock-logic
+                    let mut p = [None; 16];
+                    for (i, slot) in p.iter_mut().enumerate() {
+                        if (self.kick_mask & (1u16 << i)) != 0 {
+                            *slot = Some(match i {
+                                6 | 7 => 37,   // Db2 Phrygian crunch
+                                12 | 13 => 39, // Eb2 tension
+                                14 | 15 => 37,
+                                _ => 36, // C2 Drop-C palm mute chug
+                            });
+                        }
+                    }
+                    p
+                }
+                _ => [
+                    Some(36),
+                    None,
+                    None,
+                    Some(39),
+                    None,
+                    None,
+                    Some(43),
+                    None,
+                    None,
+                    None,
+                    Some(46),
+                    None,
+                    Some(43),
+                    None,
+                    Some(39),
+                    None,
+                ],
+            };
+            (0..steps)
+                .map(|i| match base_pat[i] {
+                    Some(m) => Self::strudel_note_name((m + tr).clamp(24, 96) as u8),
+                    None => "~".to_string(),
+                })
+                .collect()
+        };
+        let lead_flt =
+            (180.0 + self.bank.pages[1].slots[1].value.powf(2.0) * 5800.0).round() as i32;
+        let lead_dec = 0.12 + self.bank.pages[1].slots[2].value * 0.45;
+        let lead_gain = (self.track_levels[0] * (0.45 + self.bank.pages[1].slots[3].value * 0.55))
+            .clamp(0.05, 1.0);
+        let voice_chain = match self.lead_engine {
+            0 => format!(".s(\"sawtooth\").lpf({lead_flt}).lpq(8).lpenv(3).decay({lead_dec:.2})"),
+            1 => format!(".s(\"supersaw\").detune(0.35).lpf({lead_flt}).decay({lead_dec:.2})"),
+            2 => format!(
+                ".s(\"sawtooth\").lpf({lead_flt}).distort(0.75).decay({:.2})",
+                lead_dec.min(0.24)
+            ),
+            3 => format!(".s(\"supersaw\").attack(0.08).release(0.45).lpf({lead_flt})"),
+            4 => format!(".s(\"triangle\").fm(3.5).fmh(2).lpf({lead_flt}).decay({lead_dec:.2})"),
+            5 => format!(".s(\"sawtooth\").lpf(sine.range(180,{lead_flt}).fast(2)).lpq(5)"),
+            6 => format!(".s(\"sawtooth\").lpf({lead_flt}).lpq(6).lpenv(2.5).decay({lead_dec:.2})"),
+            _ => format!(".s(\"sine\").fm(4.2).fmh(3).lpf({lead_flt}).decay({lead_dec:.2})"),
+        };
+        let arp_chain = if self.arp_mode > 0 {
+            let arp_lbl = ARP_MODES.get(self.arp_mode).copied().unwrap_or("ARP");
+            format!(".off(1/16, x => x.add(7)) /* ARP: {arp_lbl} */")
+        } else {
+            String::new()
+        };
+        let lead_mute = if self.node_muted[1] {
+            ".gain(0) // MUTED"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "  // === LEAD / BASS ({engine_label}) ===\n\
+             \x20 note(\"{}\")\n\
+             \x20   {voice_chain}{arp_chain}.gain({lead_gain:.2}){lead_mute},\n\n",
+            lead_tokens.join(" ")
+        ));
+
+        // 4. CHORDS PAD (exact 4-bar voicings matching chord-pad + key_transpose)
+        let chord_midis: [[i32; 4]; 4] = match self.style_mode {
+            1 => [
+                [48, 49, 55, 60],
+                [48, 51, 55, 61],
+                [49, 55, 56, 60],
+                [48, 51, 55, 58],
+            ],
+            2 => [
+                [52, 59, 64, 71],
+                [48, 55, 60, 67],
+                [55, 62, 67, 59],
+                [50, 57, 62, 69],
+            ],
+            3 => [
+                [48, 51, 55, 58],
+                [46, 50, 53, 58],
+                [44, 48, 51, 56],
+                [43, 46, 50, 55],
+            ],
+            4 => [
+                [53, 57, 59, 64],
+                [55, 59, 62, 67],
+                [57, 60, 64, 67],
+                [53, 57, 60, 64],
+            ],
+            5 => [
+                [50, 53, 57, 64],
+                [55, 58, 62, 65],
+                [58, 62, 65, 69],
+                [57, 61, 64, 67],
+            ],
+            6 => [
+                [48, 55, 60, 67],
+                [49, 56, 61, 68],
+                [46, 53, 58, 65],
+                [44, 51, 56, 63],
+            ],
+            _ => [
+                [48, 51, 55, 62],
+                [53, 56, 60, 67],
+                [56, 60, 63, 67],
+                [55, 58, 62, 65],
+            ],
+        };
+        let chord_seq = chord_midis
+            .iter()
+            .map(|c| {
+                let notes = c
+                    .iter()
+                    .map(|&m| Self::strudel_note_name((m + tr).clamp(36, 84) as u8))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("[{notes}]")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ch_flt = (320.0 + self.bank.pages[2].slots[2].value.powf(2.0) * 4200.0).round() as i32;
+        let ch_gain =
+            (self.track_levels[1] * self.bank.pages[2].slots[0].value * 0.72).clamp(0.05, 0.85);
+        let ch_mute = if self.node_muted[2] {
+            ".gain(0) // MUTED"
+        } else {
+            ""
+        };
+        let ch_comma = if self.drone_enabled { "," } else { "" };
+        out.push_str(&format!(
+            "  // === CHORDS PAD ({style_label}) ===\n\
+             \x20 note(\"<{chord_seq}>\").slow(4)\n\
+             \x20   .s(\"supersaw\").lpf({ch_flt}).attack(0.18).release(0.65).gain({ch_gain:.2}){ch_mute}{ch_comma}\n"
+        ));
+
+        // 5. BACKGROUND DRONE (optional, Sillon-inspired)
+        if self.drone_enabled {
+            let root = (36 + tr).clamp(24, 60) as u8;
+            let fifth = (root as i32 + 7).clamp(24, 72) as u8;
+            let dr_gain = (self.drone_level * 0.45).clamp(0.05, 0.55);
+            out.push_str(&format!(
+                "\n  // === BACKGROUND DRONE ===\n\
+                 \x20 note(\"[{},{}]\").s(\"sine\").lpf(420).gain({dr_gain:.2}).room(0.65)\n",
+                Self::strudel_note_name(root),
+                Self::strudel_note_name(fifth),
+            ));
+        }
+
+        // 6. MASTER FX CHAIN (dub-space + FX Rack)
+        out.push(')');
+        let m_cut = self.bank.pages[4].slots[0].value;
+        let m_del = self.bank.pages[4].slots[1].value;
+        let m_fb = self.bank.pages[4].slots[2].value;
+        let m_rev = self.bank.pages[4].slots[3].value;
+        if m_cut < 0.90 {
+            let hz = (260.0 + m_cut.powf(2.2) * 14000.0).round() as i32;
+            out.push_str(&format!("\n  .lpf({hz})"));
+        }
+        if m_del > 0.04 {
+            out.push_str(&format!(
+                "\n  .delay({:.2}).delayfeedback({:.2})",
+                (m_del * 0.55).clamp(0.05, 0.65),
+                (m_fb * 0.72).clamp(0.10, 0.78)
+            ));
+        }
+        if m_rev > 0.04 {
+            out.push_str(&format!(
+                "\n  .room({:.2})",
+                (m_rev * 0.75).clamp(0.05, 0.85)
+            ));
+        }
+        if self.fx_rack[0] > 0.05 {
+            out.push_str(&format!(
+                "\n  .distort({:.2})",
+                (self.fx_rack[0] * 0.75).clamp(0.05, 0.85)
+            ));
+        }
+        if self.fx_rack[2] > 0.05 {
+            let bits = (14.0 - self.fx_rack[2] * 10.0).round().clamp(4.0, 14.0) as i32;
+            out.push_str(&format!("\n  .crush({bits})"));
+        }
+        out.push('\n');
+        out
+    }
+
+    fn apply_strudel_code(&mut self) {
+        let code = self.strudel_code.clone();
+        let parse_struct_mask = |s: &str| -> u16 {
+            let mut m = 0u16;
+            for (i, tok) in s.split_whitespace().take(16).enumerate() {
+                if matches!(tok, "x" | "X" | "1" | "t" | "true") {
+                    m |= 1u16 << i;
+                }
+            }
+            m
+        };
+        let extract_quoted = |line: &str, key: &str| -> Option<String> {
+            let pos = line.find(key)?;
+            let rest = &line[pos + key.len()..];
+            let end = rest.find('"')?;
+            Some(rest[..end].to_string())
+        };
+
+        let mut applied = 0usize;
+        for raw_line in code.lines() {
+            let line = raw_line.trim();
+            if line.starts_with("//") || line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("setcps(")
+                && let Some(inner) = rest.split(')').next()
+                && let Some(bpm_str) = inner.split('/').next()
+                && let Ok(bpm) = bpm_str.trim().parse::<f32>()
+            {
+                self.dispatch_command(ControlCommand::SetBpm(bpm.clamp(60.0, 200.0)));
+                applied += 1;
+            } else if let Some(rest) = line.strip_prefix("setcpm(")
+                && let Some(inner) = rest.split(')').next()
+                && let Ok(bpm) = inner.trim().parse::<f32>()
+            {
+                self.dispatch_command(ControlCommand::SetBpm(bpm.clamp(60.0, 200.0)));
+                applied += 1;
+            }
+
+            if line.contains("s(\"bd\")") && !line.contains("// S") {
+                if let Some(st) = extract_quoted(line, ".struct(\"") {
+                    self.kick_mask = parse_struct_mask(&st);
+                    applied += 1;
+                }
+            } else if line.contains("s(\"sd\")") && !line.contains("// S") {
+                if let Some(st) = extract_quoted(line, ".struct(\"") {
+                    self.snare_mask = parse_struct_mask(&st);
+                    applied += 1;
+                }
+            } else if line.contains("s(\"hh\")") && !line.contains("// S") {
+                if let Some(st) = extract_quoted(line, ".struct(\"") {
+                    self.hat_mask = parse_struct_mask(&st);
+                    applied += 1;
+                }
+            } else if let Some(notes_str) = extract_quoted(line, "note(\"") {
+                // Only apply single-voice Lead/Bass lines (skip chord progressions `<[...]>`, drone `[c2,g2]`)
+                if !notes_str.contains('<') && !notes_str.contains('[') {
+                    self.clear_user_melody();
+                    for (step, tok) in notes_str.split_whitespace().take(16).enumerate() {
+                        if let Some(midi) = Self::parse_note_token(tok) {
+                            self.user_melody_ui[step] = midi;
+                            let packed = (step * 128 + midi as usize) as f32 / 2048.0;
+                            self.dispatch_command(ControlCommand::SetNodeParam {
+                                node: NodeId(0),
+                                param: 14,
+                                value: packed.clamp(0.001, 0.998),
+                            });
+                        }
+                    }
+                    applied += 1;
+                }
+            }
+        }
+
+        if applied > 0 {
+            self.sync_sequencer_and_engines();
+            self.push_log(format!(
+                "[STRUDEL] Applied {applied} pattern layer(s) to LeVigilant engine"
+            ));
+        } else {
+            self.push_log("[STRUDEL] No recognized setcps / bd / sd / hh / note() lines found");
+        }
     }
 
     fn apply_preset(&mut self, idx: usize) {
@@ -3265,6 +3790,26 @@ impl eframe::App for LeVigilantApp {
                             .clicked()
                         {
                             self.view_tab = MainViewTab::Mixer;
+                        }
+                        if ui
+                            .selectable_label(
+                                self.view_tab == MainViewTab::Strudel,
+                                RichText::new("STRUDEL")
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(if self.view_tab == MainViewTab::Strudel {
+                                        NEON_MINT
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .clicked()
+                        {
+                            self.view_tab = MainViewTab::Strudel;
+                            if self.strudel_live_sync || self.strudel_code.is_empty() {
+                                self.strudel_code = self.generate_strudel_code();
+                            }
                         }
                         if ui
                             .selectable_label(
@@ -5218,6 +5763,149 @@ impl eframe::App for LeVigilantApp {
                             }
                             if let Some(n) = solo_toggle {
                                 self.toggle_solo(n);
+                            }
+                        }
+                        MainViewTab::Strudel => {
+                            if self.strudel_copied_timer > 0.0 {
+                                self.strudel_copied_timer =
+                                    (self.strudel_copied_timer - ctx.input(|i| i.stable_dt)).max(0.0);
+                            }
+                            if self.strudel_live_sync {
+                                self.strudel_code = self.generate_strudel_code();
+                            }
+                            let mut do_apply = false;
+                            let mut do_refresh = false;
+                            let mut do_copy = false;
+                            egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(7, 11, 15))
+                                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(28, 60, 74)))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("STRUDEL.CC // LIVE MIRROR")
+                                                .monospace()
+                                                .strong()
+                                                .size(11.0)
+                                                .color(NEON_MINT),
+                                        );
+                                        ui.separator();
+                                        let sync_col = if self.strudel_live_sync {
+                                            NEON_MINT
+                                        } else {
+                                            AMBER_GOLD
+                                        };
+                                        let sync_lbl = if self.strudel_live_sync {
+                                            "LIVE SYNC: ON"
+                                        } else {
+                                            "LIVE SYNC: EDIT"
+                                        };
+                                        if ui
+                                            .selectable_label(
+                                                self.strudel_live_sync,
+                                                RichText::new(sync_lbl)
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(10.0)
+                                                    .color(sync_col),
+                                            )
+                                            .on_hover_text(
+                                                "ON: suit automatiquement chaque preset, mutation, euclid ou knob.\nEDIT: fige le code pour le modifier et l'injecter via APPLY TO ENGINE.",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.strudel_live_sync = !self.strudel_live_sync;
+                                            if self.strudel_live_sync {
+                                                do_refresh = true;
+                                            }
+                                        }
+                                        let copy_lbl = if self.strudel_copied_timer > 0.0 {
+                                            "COPIED!"
+                                        } else {
+                                            "COPY STRUDEL"
+                                        };
+                                        if ui
+                                            .button(
+                                                RichText::new(copy_lbl)
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(10.0)
+                                                    .color(if self.strudel_copied_timer > 0.0 {
+                                                        NEON_MINT
+                                                    } else {
+                                                        NEON_CYAN
+                                                    }),
+                                            )
+                                            .on_hover_text(
+                                                "Copie le code Strudel pret a coller directement sur https://strudel.cc",
+                                            )
+                                            .clicked()
+                                        {
+                                            do_copy = true;
+                                        }
+                                        if ui
+                                            .button(
+                                                RichText::new("APPLY TO ENGINE")
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(10.0)
+                                                    .color(AMBER_GOLD),
+                                            )
+                                            .on_hover_text(
+                                                "Applique setcps(...), bd/sd/hh struct(...) et note(...) edites dans le moteur LeVigilant",
+                                            )
+                                            .clicked()
+                                        {
+                                            do_apply = true;
+                                        }
+                                        if ui
+                                            .small_button(
+                                                RichText::new("REFRESH")
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_refresh = true;
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(
+                                            "Copie directe vers strudel.cc | Modifiez bd/sd/hh .struct() ou note() puis cliquez APPLY TO ENGINE",
+                                        )
+                                        .monospace()
+                                        .size(9.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                    ui.add_space(4.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("strudel_live_code_scroll")
+                                        .max_height(330.0)
+                                        .show(ui, |ui| {
+                                            let resp = ui.add(
+                                                egui::TextEdit::multiline(&mut self.strudel_code)
+                                                    .code_editor()
+                                                    .font(egui::TextStyle::Monospace)
+                                                    .desired_width(f32::INFINITY)
+                                                    .desired_rows(20),
+                                            );
+                                            if resp.changed() {
+                                                self.strudel_live_sync = false;
+                                            }
+                                        });
+                                });
+                            if do_copy {
+                                ctx.copy_text(self.strudel_code.clone());
+                                self.strudel_copied_timer = 1.6;
+                                self.push_log(
+                                    "[STRUDEL] Code copied to clipboard (ready for strudel.cc)",
+                                );
+                            }
+                            if do_apply {
+                                self.apply_strudel_code();
+                            }
+                            if do_refresh {
+                                self.strudel_code = self.generate_strudel_code();
                             }
                         }
                         MainViewTab::Gates => {
