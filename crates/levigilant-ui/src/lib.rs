@@ -185,6 +185,7 @@ pub struct LeVigilantApp {
     next_sample_slot: usize,
     active_sample_pack: usize,
     local_sample_packs: Vec<(String, std::path::PathBuf)>,
+    local_wav_library: Vec<(String, std::path::PathBuf)>,
     node_muted: [bool; 8],
     solo_node: Option<usize>,
     // Niveaux de mixage des 3 pistes sonores (N1 Lead/Bass, N2 Chords, N3 Drums)
@@ -334,6 +335,7 @@ impl LeVigilantApp {
             next_sample_slot: 0,
             active_sample_pack: 0,
             local_sample_packs: Vec::new(),
+            local_wav_library: Vec::new(),
             node_muted: [false; 8],
             solo_node: None,
             track_levels: [0.52, 0.55, 0.78], // N1 Lead, N2 Chords, N3 Drums
@@ -490,6 +492,7 @@ impl LeVigilantApp {
 
     fn scan_local_sample_packs(&mut self) {
         self.local_sample_packs.clear();
+        self.local_wav_library.clear();
         let root = std::path::Path::new("samples");
         if let Ok(entries) = std::fs::read_dir(root) {
             for entry in entries.flatten() {
@@ -498,11 +501,51 @@ impl LeVigilantApp {
                     && let Some(name) = path.file_name().and_then(|n| n.to_str())
                     && !name.starts_with('.')
                 {
-                    self.local_sample_packs.push((name.to_string(), path));
+                    self.local_sample_packs
+                        .push((name.to_string(), path.clone()));
+                    if let Ok(files) = std::fs::read_dir(&path) {
+                        for f in files.flatten() {
+                            let fp = f.path();
+                            if fp
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+                            {
+                                let stem = fp.file_stem().and_then(|s| s.to_str()).unwrap_or("WAV");
+                                self.local_wav_library
+                                    .push((format!("{name} / {stem}"), fp));
+                            }
+                        }
+                    }
                 }
             }
         }
         self.local_sample_packs.sort_by(|a, b| a.0.cmp(&b.0));
+        self.local_wav_library.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    fn load_single_wav_to_slot(&mut self, slot: usize, path: &std::path::Path) {
+        if slot >= MAX_SAMPLE_SLOTS {
+            return;
+        }
+        if let Ok(buf) = decode_wav_file(path) {
+            let name: String = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("WAV")
+                .chars()
+                .take(15)
+                .collect();
+            self.sampler_names[slot] = name.clone();
+            let _ = self.cmd_tx.push(AudioCommand::LoadSample {
+                slot,
+                buffer: Box::new(buf),
+            });
+            let _ = self
+                .cmd_tx
+                .push(AudioCommand::TriggerSample { slot, gain: 0.90 });
+            self.push_log(format!("[SAMPLER] S{} <- {name}", slot + 1));
+        }
     }
 
     fn load_local_wav_pack(&mut self, dir: &std::path::Path, label: &str) {
@@ -3592,23 +3635,26 @@ impl eframe::App for LeVigilantApp {
 
                                     ui.add_space(10.0);
 
-                                    // Grille Step Sequencer 3 lignes x 16 (ou 14) pads cliquables
+                                    // Grille Step Sequencer 7 pistes parallèles : 3 pistes Synth (KICK/SNARE/HATS) + 4 pistes WAV (S1..S4) avec choix individuel de son !
                                     let rows: [(&str, Color32, &mut u16); 3] = [
-                                        ("KICK ", NEON_MAGENTA, &mut self.kick_mask),
-                                        ("SNARE", AMBER_GOLD, &mut self.snare_mask),
-                                        ("HATS ", NEON_CYAN, &mut self.hat_mask),
+                                        ("SYN KICK ", NEON_MAGENTA, &mut self.kick_mask),
+                                        ("SYN SNARE", AMBER_GOLD, &mut self.snare_mask),
+                                        ("SYN HATS ", NEON_CYAN, &mut self.hat_mask),
                                     ];
 
-                                    let pad_w = ((left_w - 92.0) / step_count as f32 - 3.0)
-                                        .clamp(16.0, 32.0);
+                                    let pad_w = ((left_w - 156.0) / step_count as f32 - 3.0)
+                                        .clamp(14.0, 29.0);
                                     for (label, col, mask) in rows {
                                         ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(label)
-                                                    .monospace()
-                                                    .strong()
-                                                    .size(10.5)
-                                                    .color(col),
+                                            ui.add_sized(
+                                                [128.0, 20.0],
+                                                egui::Label::new(
+                                                    RichText::new(label)
+                                                        .monospace()
+                                                        .strong()
+                                                        .size(9.5)
+                                                        .color(col),
+                                                ),
                                             );
                                             for s in 0..step_count {
                                                 let bit = 1u16 << s;
@@ -3627,14 +3673,101 @@ impl eframe::App for LeVigilantApp {
                                                 };
                                                 let btn = egui::Button::new("")
                                                     .fill(fill)
-                                                    .min_size(Vec2::new(pad_w, 26.0));
+                                                    .min_size(Vec2::new(pad_w, 20.0));
                                                 if ui.add(btn).clicked() {
                                                     *mask ^= bit;
                                                     changed = true;
                                                 }
                                             }
                                         });
-                                        ui.add_space(4.0);
+                                        ui.add_space(2.0);
+                                    }
+
+                                    ui.add_space(4.0);
+                                    // 4 pistes WAV parallèles (S1..S4) avec sélecteur de son individuel (samples/*/*.wav) + audition `>`
+                                    let smpl_colors = [
+                                        Color32::from_rgb(180, 140, 255),
+                                        NEON_MINT,
+                                        Color32::from_rgb(110, 210, 255),
+                                        AMBER_GOLD,
+                                    ];
+                                    let mut wav_pick_req: Option<(usize, std::path::PathBuf)> =
+                                        None;
+                                    let mut smpl_audition: Option<usize> = None;
+                                    for slot in 0..MAX_SAMPLE_SLOTS {
+                                        let col = smpl_colors[slot % smpl_colors.len()];
+                                        let cur_name = self.sampler_names[slot].clone();
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .small_button(
+                                                    RichText::new(">")
+                                                        .monospace()
+                                                        .strong()
+                                                        .size(9.0)
+                                                        .color(col),
+                                                )
+                                                .on_hover_text("Écouter ce sample")
+                                                .clicked()
+                                            {
+                                                smpl_audition = Some(slot);
+                                            }
+                                            egui::ComboBox::from_id_salt(format!(
+                                                "seq_smpl_pick_{slot}"
+                                            ))
+                                            .width(102.0)
+                                            .selected_text(
+                                                RichText::new(format!("S{}: {cur_name}", slot + 1))
+                                                    .monospace()
+                                                    .size(8.5)
+                                                    .color(col),
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                if self.local_wav_library.is_empty() {
+                                                    ui.label("Aucun WAV dans samples/");
+                                                } else {
+                                                    for (label, path) in &self.local_wav_library {
+                                                        if ui.selectable_label(false, label).clicked()
+                                                        {
+                                                            wav_pick_req =
+                                                                Some((slot, path.clone()));
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            let mask = &mut self.sample_masks[slot];
+                                            for s in 0..step_count {
+                                                let bit = 1u16 << s;
+                                                let active = (*mask & bit) != 0;
+                                                let is_playhead = s == cur_step;
+                                                let fill = if active && is_playhead {
+                                                    Color32::WHITE
+                                                } else if active {
+                                                    col
+                                                } else if is_playhead {
+                                                    Color32::from_rgb(38, 52, 68)
+                                                } else if s % 4 == 0 {
+                                                    Color32::from_rgb(20, 29, 39)
+                                                } else {
+                                                    Color32::from_rgb(14, 20, 28)
+                                                };
+                                                let btn = egui::Button::new("")
+                                                    .fill(fill)
+                                                    .min_size(Vec2::new(pad_w, 20.0));
+                                                if ui.add(btn).clicked() {
+                                                    *mask ^= bit;
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(2.0);
+                                    }
+                                    if let Some(slot) = smpl_audition {
+                                        let _ = self.cmd_tx.push(AudioCommand::TriggerSample {
+                                            slot,
+                                            gain: 0.95,
+                                        });
+                                    }
+                                    if let Some((slot, path)) = wav_pick_req {
+                                        self.load_single_wav_to_slot(slot, &path);
                                     }
 
                                     ui.add_space(8.0);
