@@ -18,7 +18,16 @@ pub const LEAD_ENGINES: [&str; 8] = [
     "FM-1 MINI 4-OP",
 ];
 
-pub const DRUM_KITS: [&str; 4] = ["909 TECHNO", "DNB BREAK", "ROCK KIT", "DUB PERC"];
+pub const DRUM_KITS: [&str; 8] = [
+    "909 TECHNO",
+    "DNB BREAK",
+    "ROCK KIT",
+    "DUB / TRIBAL",
+    "808 SUB",
+    "HARDTEK / GABBER",
+    "LO-FI 12-BIT",
+    "IDM GLITCH",
+];
 
 pub const STYLE_NAMES: [&str; 7] = [
     "DnB Cm9",
@@ -342,11 +351,11 @@ pub const PRESETS: &[MusicalPreset] = &[
         kick_mask: steps(&[0, 1, 2, 6, 7, 10, 11, 14]),
         snare_mask: steps(&[8]),
         hat_mask: steps(&[0, 4, 8, 12]),
-        mix: [1.02, 0.72, 1.08],
+        mix: [1.00, 0.24, 0.14],
         macros: [0.96, 0.88, 0.82, 0.50],
         lead_params: [0.96, 0.76, 0.58, 0.96],
-        chord_params: [0.76, 0.42, 0.78, 0.18],
-        fx_params: [0.92, 0.20, 0.08, 0.22],
+        chord_params: [0.30, 0.42, 0.78, 0.18],
+        fx_params: [0.92, 0.20, 0.04, 0.16],
     },
     MusicalPreset {
         category: PresetCategory::MetalCore,
@@ -362,11 +371,11 @@ pub const PRESETS: &[MusicalPreset] = &[
         kick_mask: steps(&[0, 2, 6, 8, 10]),
         snare_mask: steps(&[4, 12]),
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12]),
-        mix: [0.98, 0.68, 1.04],
+        mix: [0.98, 0.24, 0.14],
         macros: [0.92, 0.80, 0.76, 0.46],
         lead_params: [0.92, 0.70, 0.64, 0.94],
-        chord_params: [0.72, 0.46, 0.72, 0.22],
-        fx_params: [0.90, 0.22, 0.12, 0.24],
+        chord_params: [0.30, 0.46, 0.72, 0.22],
+        fx_params: [0.90, 0.22, 0.06, 0.18],
     },
     MusicalPreset {
         category: PresetCategory::MetalCore,
@@ -382,11 +391,11 @@ pub const PRESETS: &[MusicalPreset] = &[
         kick_mask: 0xFFFF, // Full 16th double-kick!
         snare_mask: steps(&[4, 12]),
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
-        mix: [0.96, 0.66, 1.06],
+        mix: [0.96, 0.22, 0.14],
         macros: [0.98, 0.92, 0.86, 0.56],
         lead_params: [0.98, 0.82, 0.54, 0.96],
-        chord_params: [0.74, 0.40, 0.80, 0.15],
-        fx_params: [0.94, 0.22, 0.06, 0.18],
+        chord_params: [0.28, 0.40, 0.80, 0.15],
+        fx_params: [0.94, 0.22, 0.04, 0.15],
     },
     // ==================== ROCK / POST-PUNK ====================
     MusicalPreset {
@@ -403,11 +412,11 @@ pub const PRESETS: &[MusicalPreset] = &[
         kick_mask: steps(&[0, 6, 8]),
         snare_mask: steps(&[4, 12]),
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
-        mix: [0.92, 0.62, 0.96],
+        mix: [0.92, 0.42, 0.22],
         macros: [0.86, 0.72, 0.54, 0.40],
         lead_params: [0.68, 0.72, 0.64, 0.92],
-        chord_params: [0.64, 0.45, 0.74, 0.25],
-        fx_params: [0.90, 0.18, 0.16, 0.28],
+        chord_params: [0.48, 0.45, 0.74, 0.25],
+        fx_params: [0.90, 0.18, 0.12, 0.22],
     },
     MusicalPreset {
         category: PresetCategory::RockPostPunk,
@@ -765,7 +774,7 @@ pub const PRESETS: &[MusicalPreset] = &[
         meter_7_8: false,
         style_mode: 0,  // Cm9 jazzy
         lead_engine: 6, // Moog Ladder warm sub
-        drum_kit: 0,
+        drum_kit: 6,    // LO-FI 12-BIT
         kick_mask: steps(&[0, 7, 10]),
         snare_mask: steps(&[4, 12]),
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
@@ -785,7 +794,7 @@ pub const PRESETS: &[MusicalPreset] = &[
         meter_7_8: false,
         style_mode: 5,  // Dm9 soulful
         lead_engine: 7, // FM-1 Mini 4-Op EP
-        drum_kit: 0,
+        drum_kit: 6,    // LO-FI 12-BIT
         kick_mask: steps(&[0, 9, 10]),
         snare_mask: steps(&[4, 12, 15]),
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
@@ -908,7 +917,7 @@ pub const PRESETS: &[MusicalPreset] = &[
         meter_7_8: false,
         style_mode: 1,  // Phrygian
         lead_engine: 0, // Acid 303
-        drum_kit: 0,    // 909 Hard
+        drum_kit: 5,    // HARDTEK / GABBER
         kick_mask: steps(&[0, 4, 8, 12]),
         snare_mask: steps(&[4, 12, 15]),
         hat_mask: steps(&[2, 6, 10, 14]),
@@ -928,7 +937,7 @@ pub const PRESETS: &[MusicalPreset] = &[
         meter_7_8: false,
         style_mode: 6,  // Dark Drop-C
         lead_engine: 1, // Reese / Hardcore Bass
-        drum_kit: 0,
+        drum_kit: 5,    // HARDTEK / GABBER
         kick_mask: steps(&[0, 4, 8, 12, 14]),
         snare_mask: steps(&[4, 12]),
         hat_mask: steps(&[2, 6, 10, 14]),
@@ -969,7 +978,7 @@ pub const PRESETS: &[MusicalPreset] = &[
         meter_7_8: true,
         style_mode: 4,  // Dystopic Lydian
         lead_engine: 7, // FM-1 Mini 4-Op
-        drum_kit: 1,    // DnB Break
+        drum_kit: 7,    // IDM GLITCH
         kick_mask: steps(&[0, 5, 9, 13]),
         snare_mask: steps(&[3, 7, 11]),
         hat_mask: steps(&[0, 1, 3, 5, 6, 8, 10, 12, 13]),
@@ -989,7 +998,7 @@ pub const PRESETS: &[MusicalPreset] = &[
         meter_7_8: false,
         style_mode: 4,
         lead_engine: 0, // Acid 303 liquid
-        drum_kit: 1,
+        drum_kit: 7,    // IDM GLITCH
         kick_mask: steps(&[0, 6, 11]),
         snare_mask: steps(&[4, 9, 14]),
         hat_mask: steps(&[1, 3, 6, 7, 10, 13, 15]),
@@ -1030,7 +1039,7 @@ pub const PRESETS: &[MusicalPreset] = &[
         meter_7_8: false,
         style_mode: 0,  // Cm9 emotional
         lead_engine: 4, // FM Pluck
-        drum_kit: 0,
+        drum_kit: 4,    // 808 SUB
         kick_mask: steps(&[0, 6, 10]),
         snare_mask: steps(&[8]), // Half-time snare on beat 3!
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14, 15]),

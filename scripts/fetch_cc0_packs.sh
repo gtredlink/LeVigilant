@@ -57,6 +57,18 @@ fetch_wav "$VCSL/Membranophones/Struck%20Membranophones/Darbuka/Darbuka_1_hit_vl
 fetch_wav "$VCSL/Chordophones/Composite%20Chordophones/Folk%20Harp/EWHarp_Normal_A%232_v2_RR1.wav" "$SAMPLES_DIR/VCSL-Medieval/03_FolkHarp_Low.wav"
 fetch_wav "$VCSL/Chordophones/Composite%20Chordophones/Folk%20Harp/EWHarp_Normal_A%233_v2_RR1.wav" "$SAMPLES_DIR/VCSL-Medieval/04_FolkHarp_High.wav"
 
+echo "=== 6. Studio Acoustic Metal & Rock Kits (AVL Drumkits via oramics/sampled — Open) ==="
+AVL="https://raw.githubusercontent.com/oramics/sampled/master/DRUMS/avl-drumkits-1.1"
+fetch_wav "$AVL/36-Pearl22Kick-5.wav"            "$SAMPLES_DIR/AVL-Metal/01_Pearl22Kick.wav"
+fetch_wav "$AVL/38-PorkpieSnare-5.wav"           "$SAMPLES_DIR/AVL-Metal/02_PorkpieSnare.wav"
+fetch_wav "$AVL/46-SabianRockHatSemiOpen-5.wav"  "$SAMPLES_DIR/AVL-Metal/03_SabianHatOpen.wav"
+fetch_wav "$AVL/49-SabianAA16Crash-5.wav"        "$SAMPLES_DIR/AVL-Metal/04_SabianCrash.wav"
+
+fetch_wav "$AVL/36-Ludwig26Kick-5.wav"           "$SAMPLES_DIR/AVL-Rock/01_Ludwig26Kick.wav"
+fetch_wav "$AVL/38-PearlSnare-5.wav"             "$SAMPLES_DIR/AVL-Rock/02_PearlSnare.wav"
+fetch_wav "$AVL/42-SabianRockHatClosed-5.wav"    "$SAMPLES_DIR/AVL-Rock/03_SabianHatClosed.wav"
+fetch_wav "$AVL/49-ZildjianA20Crash-5.wav"       "$SAMPLES_DIR/AVL-Rock/04_ZildjianCrash.wav"
+
 echo ""
 echo "Done! Click RESCAN in LeVigilant (MIXER -> SAMPLER -> LOCAL samples/) to load any downloaded pack."
 echo "You can also drop any of your own .wav folders into: $SAMPLES_DIR/<PackName>/"

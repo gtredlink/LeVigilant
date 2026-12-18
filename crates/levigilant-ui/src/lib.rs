@@ -745,7 +745,7 @@ impl LeVigilantApp {
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(3),
             param: 8,
-            value: self.drum_kit as f32 / 3.0,
+            value: self.drum_kit as f32 / 7.0,
         });
         self.sync_drone();
         self.refresh_pattern_line();
@@ -873,7 +873,7 @@ impl LeVigilantApp {
             ],
             // N3 DRUMS
             3 => [
-                ("KIT", self.drum_kit as f32 / 3.0, 0.0),
+                ("KIT", self.drum_kit as f32 / 7.0, 0.0),
                 ("SWING", self.bank.pages[0].slots[1].value, 0.15),
                 ("SMPL VOL", self.sampler_gain, 0.85),
                 ("PUMP", self.fx_rack[3], 0.0),
@@ -950,7 +950,7 @@ impl LeVigilantApp {
             }
             // N3 DRUMS : KIT, SWING, SMPL VOL, PUMP
             (3, 0) => {
-                let k = ((v * 3.0).round() as usize).min(3);
+                let k = ((v * 7.0).round() as usize).min(7);
                 if k != self.drum_kit {
                     self.drum_kit = k;
                     self.sync_sequencer_and_engines();
@@ -1629,6 +1629,24 @@ impl LeVigilantApp {
         self.sample_masks = [0; MAX_SAMPLE_SLOTS];
         self.fx_rack = [0.0; 4];
         let local_auto: Option<(&str, [u16; 4])> = match p.category {
+            PresetCategory::MetalCore => Some((
+                "AVL-Metal",
+                [
+                    p.kick_mask,         // S1: Studio Pearl 22" Kick (synced to preset!)
+                    p.snare_mask,        // S2: Studio PorkPie Snare (synced!)
+                    p.hat_mask,          // S3: Sabian Rock Semi-Open Hat (synced!)
+                    (1 << 0) | (1 << 8), // S4: Sabian AA 16" Crash on heavy beats
+                ],
+            )),
+            PresetCategory::RockPostPunk => Some((
+                "AVL-Rock",
+                [
+                    p.kick_mask,  // S1: Studio Ludwig 26" Kick
+                    p.snare_mask, // S2: Studio Pearl Snare
+                    p.hat_mask,   // S3: Sabian Rock Closed Hat
+                    1 << 0,       // S4: Zildjian A 20" Crash on beat 1
+                ],
+            )),
             PresetCategory::MedievalFolk => Some((
                 "VCSL-Medieval",
                 [
@@ -1679,10 +1697,31 @@ impl LeVigilantApp {
         }
 
         match p.category {
+            PresetCategory::MetalCore => {
+                self.fx_rack[0] = 0.36; // Saturation ampli sèche & mordante
+                self.sampler_gain = 1.0;
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.0));
+            }
+            PresetCategory::RockPostPunk => {
+                self.fx_rack[0] = 0.24; // Drive analogique rock
+                self.sampler_gain = 0.96;
+                let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.96));
+            }
             PresetCategory::LoFiBoomBap => {
                 self.fx_rack[2] = 0.22; // Grain 12-bit subtil
                 self.sampler_gain = 0.96;
                 let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.96));
+                // Swing MPC façon J Dilla / Nujabes
+                self.bank.pages[0].slots[1].value = 0.48;
+                self.dispatch_command(ControlCommand::SetNodeParam {
+                    node: NodeId(0),
+                    param: 1,
+                    value: 0.48,
+                });
+            }
+            PresetCategory::BassHouse => {
+                self.fx_rack[0] = 0.22; // Chaleur basse club
+                self.fx_rack[3] = 0.46; // Club Pump tendu
             }
             PresetCategory::MedievalFolk => {
                 self.drone_enabled = true;
@@ -1693,8 +1732,8 @@ impl LeVigilantApp {
                 let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.0));
             }
             PresetCategory::HardtekTribe => {
-                self.fx_rack[0] = 0.42; // Drive Tribe saturé
-                self.fx_rack[3] = 0.48; // Club Pump fort
+                self.fx_rack[0] = 0.45; // Drive Tribe saturé
+                self.fx_rack[3] = 0.50; // Club Pump fort
             }
             PresetCategory::EdmFestival => {
                 self.fx_rack[1] = 0.28; // Stereo Chorus large
