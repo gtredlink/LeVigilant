@@ -154,7 +154,8 @@ pub struct LeVigilantApp {
     last_sample_step: u8,
     last_riff_archetype: usize,
     auto_drop_enabled: bool,
-    breakdown_cycle: Option<(u64, SceneSnapshot)>,
+    // (start_bar, saved_snapshot, drop_impact_fired)
+    breakdown_cycle: Option<(u64, SceneSnapshot, bool)>,
     dj_filter: f32,
     tape_stop_held: bool,
     sample_masks: [u16; MAX_SAMPLE_SLOTS],
@@ -801,25 +802,27 @@ impl LeVigilantApp {
         }
         let snap = self.capture_snapshot();
         let start_bar = self.last_telem.bar_index;
-        self.breakdown_cycle = Some((start_bar, snap));
-        // Phase 1 (BREAK) : coupe les drums en douceur, ouvre reverb + chorus, filtre velouté
+        self.breakdown_cycle = Some((start_bar, snap, false));
+        // Phase 1 (BREAK) : coupe TOUTES les percussions (perc-synth + Sampler), ouvre le High-Pass DJ (vide le bas) + Reverb/Chorus
         self.dispatch_command(ControlCommand::SetNodeMuted {
             node: NodeId(3),
             muted: true,
         });
+        self.dj_filter = -0.34;
+        let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(self.dj_filter));
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(4),
             param: 0,
-            value: 0.42,
+            value: 0.44,
         });
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(4),
             param: 3,
-            value: 0.82,
+            value: 0.78,
         });
-        self.fx_rack[1] = (self.fx_rack[1] + 0.45).min(0.85);
+        self.fx_rack[1] = (self.fx_rack[1] + 0.35).min(0.80);
         self.sync_fx_rack();
-        self.push_log("[LIVE ENGINE] BREAKDOWN -> BUILD -> DROP launched (4 bars)");
+        self.push_log("[LIVE ENGINE] BREAK (drums cut + HPF) -> BUILD -> DROP IMPACT (4+4 bars)");
     }
 
     fn update_live_automation(&mut self) {
@@ -827,31 +830,42 @@ impl LeVigilantApp {
             return;
         }
         let cur_bar = self.last_telem.bar_index;
+        let mut mute_sampler_for_break = false;
 
-        if let Some((start_bar, ref saved_snap)) = self.breakdown_cycle.clone() {
+        if let Some((start_bar, saved_snap, drop_fired)) = self.breakdown_cycle.clone() {
             let elapsed_bars = cur_bar.saturating_sub(start_bar);
             let step = self.last_telem.step_16;
             match elapsed_bars {
                 0 | 1 => {
+                    // PHASE 1 — BREAK : percussions coupées, HPF DJ monte doucement (-0.34 -> -0.48), espace aérien
+                    mute_sampler_for_break = true;
                     let progress = ((elapsed_bars as f32) * 16.0 + step as f32) / 32.0;
+                    self.dj_filter = -(0.34 + progress * 0.14);
+                    let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(self.dj_filter));
                     self.dispatch_command(ControlCommand::SetNodeParam {
                         node: NodeId(4),
                         param: 0,
-                        value: 0.38 + progress * 0.25,
+                        value: 0.42 + progress * 0.20,
                     });
                 }
                 2 | 3 => {
+                    // PHASE 2 — BUILD : HPF DJ monte jusqu'à -0.62, filtre & tension grimpent, stutter 1/8 -> 1/16, puis respiration sur le pas 15
+                    mute_sampler_for_break = true;
                     let progress = (((elapsed_bars - 2) as f32) * 16.0 + step as f32) / 32.0;
+                    self.dj_filter = -(0.48 + progress * 0.14);
+                    let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(self.dj_filter));
                     self.dispatch_command(ControlCommand::SetNodeParam {
                         node: NodeId(4),
                         param: 0,
-                        value: 0.58 + progress * 0.36,
+                        value: 0.60 + progress * 0.34,
                     });
                     self.dispatch_command(ControlCommand::SetMacro {
                         index: 2,
-                        value: (0.45 + progress * 0.52).clamp(0.0, 0.98),
+                        value: (0.45 + progress * 0.50).clamp(0.0, 0.96),
                     });
-                    let stut = if elapsed_bars == 3 && step >= 12 {
+                    let stut = if elapsed_bars == 3 && step == 15 {
+                        0.0 // Micro-respiration juste avant l'impact du DROP !
+                    } else if elapsed_bars == 3 && step >= 12 {
                         0.9
                     } else if elapsed_bars == 3 && step >= 8 {
                         0.5
@@ -866,32 +880,85 @@ impl LeVigilantApp {
                             value: stut,
                         });
                     }
+                    if elapsed_bars == 3 && step == 15 {
+                        let _ = self.cmd_tx.push(AudioCommand::FadeTo {
+                            target: 0.18,
+                            ms: 60.0,
+                        });
+                    }
+                }
+                4..=7 => {
+                    // PHASE 3 — DROP IMPACT (4 mesures) : retour brutal des sub-basses (HPF = 0) + boost Kick/Drums/Bass temporaire !
+                    if !drop_fired {
+                        self.breakdown_cycle = Some((start_bar, saved_snap.clone(), true));
+                        self.stutter_held = 0.0;
+                        self.dispatch_command(ControlCommand::SetNodeParam {
+                            node: NodeId(4),
+                            param: 15,
+                            value: 0.0,
+                        });
+                        self.dj_filter = 0.0;
+                        let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(0.0));
+                        let _ = self.cmd_tx.push(AudioCommand::FadeTo {
+                            target: 1.0,
+                            ms: 25.0,
+                        });
+                        self.restore_snapshot(&saved_snap);
+                        self.dispatch_command(ControlCommand::SetNodeMuted {
+                            node: NodeId(3),
+                            muted: false,
+                        });
+                        // Boost temporaire des percussions basses (Kick/Sub P0=1.0, Drum Level P3=1.0)
+                        self.dispatch_command(ControlCommand::SetNodeParam {
+                            node: NodeId(3),
+                            param: 0,
+                            value: 1.0,
+                        });
+                        self.dispatch_command(ControlCommand::SetNodeParam {
+                            node: NodeId(3),
+                            param: 3,
+                            value: 1.0,
+                        });
+                        // Boost temporaire du Lead/Basse (+14% gain, filtre ouvert)
+                        let base_lead_flt = saved_snap.node_params[1][1];
+                        let base_lead_gain = saved_snap.node_params[1][3];
+                        self.dispatch_command(ControlCommand::SetNodeParam {
+                            node: NodeId(1),
+                            param: 1,
+                            value: (base_lead_flt + 0.12).min(0.92),
+                        });
+                        self.dispatch_command(ControlCommand::SetNodeParam {
+                            node: NodeId(1),
+                            param: 3,
+                            value: (base_lead_gain + 0.14).min(0.98),
+                        });
+                        // Punch master temporaire (Drive chaud + Club Pump + Energy)
+                        self.dispatch_command(ControlCommand::SetNodeParam {
+                            node: NodeId(4),
+                            param: 0,
+                            value: 0.94,
+                        });
+                        self.dispatch_command(ControlCommand::SetMacro {
+                            index: 0,
+                            value: 0.92,
+                        });
+                        self.fx_rack[0] = (self.fx_rack[0] + 0.18).min(0.75);
+                        self.fx_rack[3] = self.fx_rack[3].max(0.42);
+                        self.sync_fx_rack();
+                        self.push_log("[LIVE ENGINE] DROP IMPACT! (4-bar heavy Kick & Bass boost)");
+                    }
                 }
                 _ => {
+                    // PHASE 4 — SETTLE : retour tout en douceur au mix d'origine après les 4 mesures d'impact
                     self.breakdown_cycle = None;
-                    self.stutter_held = 0.0;
-                    self.dispatch_command(ControlCommand::SetNodeParam {
-                        node: NodeId(4),
-                        param: 15,
-                        value: 0.0,
-                    });
-                    self.restore_snapshot(saved_snap);
+                    self.dj_filter = 0.0;
+                    let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(0.0));
+                    self.restore_snapshot(&saved_snap);
                     self.dispatch_command(ControlCommand::SetNodeMuted {
                         node: NodeId(3),
                         muted: false,
                     });
-                    self.dispatch_command(ControlCommand::SetNodeParam {
-                        node: NodeId(4),
-                        param: 0,
-                        value: 0.94,
-                    });
-                    self.dispatch_command(ControlCommand::SetMacro {
-                        index: 0,
-                        value: 0.94,
-                    });
-                    self.fx_rack[3] = self.fx_rack[3].max(0.45);
-                    self.sync_fx_rack();
-                    self.push_log("[LIVE ENGINE] DROP!");
+                    self.push_log("[LIVE ENGINE] DROP boost settled cleanly to original mix");
                 }
             }
         }
@@ -901,13 +968,15 @@ impl LeVigilantApp {
         let step_count = if self.meter_7_8 { 14u8 } else { 16u8 };
         if cur_step != self.last_sample_step {
             self.last_sample_step = cur_step;
-            let bit = 1u16 << (cur_step & 15);
-            for s in 0..MAX_SAMPLE_SLOTS {
-                if (self.sample_masks[s] & bit) != 0 {
-                    let _ = self.cmd_tx.push(AudioCommand::TriggerSample {
-                        slot: s,
-                        gain: 0.90,
-                    });
+            if !mute_sampler_for_break {
+                let bit = 1u16 << (cur_step & 15);
+                for s in 0..MAX_SAMPLE_SLOTS {
+                    if (self.sample_masks[s] & bit) != 0 {
+                        let _ = self.cmd_tx.push(AudioCommand::TriggerSample {
+                            slot: s,
+                            gain: 0.90,
+                        });
+                    }
                 }
             }
             // Transition douce du bouton NEW RIFF : fondu rapide sur le dernier pas avant le temps 1
@@ -4671,32 +4740,36 @@ impl eframe::App for LeVigilantApp {
                     ui.add_space(10.0);
                     // MOTEUR LIVE PERCUTANT : AUTO-MUTATE + AUTO BREAKDOWN -> DROP
                     ui.horizontal_wrapped(|ui| {
-                        let break_active = self.breakdown_cycle.is_some();
+                        let (brk_lbl, brk_fill, brk_txt) = match self.breakdown_cycle {
+                            Some((sb, _, true)) => {
+                                let _ = sb;
+                                ("DROP BOOST!", NEON_MAGENTA, Color32::WHITE)
+                            }
+                            Some((sb, _, false)) => {
+                                let eb = self.last_telem.bar_index.saturating_sub(sb);
+                                if eb < 2 {
+                                    ("BREAK (HPF)", AMBER_GOLD, Color32::BLACK)
+                                } else {
+                                    ("BUILD...", AMBER_GOLD, Color32::BLACK)
+                                }
+                            }
+                            None => ("BREAK > DROP", Color32::from_rgb(28, 22, 14), AMBER_GOLD),
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(if break_active {
-                                        "BREAKING..."
-                                    } else {
-                                        "BREAK > DROP"
-                                    })
-                                    .monospace()
-                                    .strong()
-                                    .size(10.0)
-                                    .color(if break_active {
-                                        Color32::BLACK
-                                    } else {
-                                        AMBER_GOLD
-                                    }),
+                                    RichText::new(brk_lbl)
+                                        .monospace()
+                                        .strong()
+                                        .size(10.0)
+                                        .color(brk_txt),
                                 )
-                                .fill(if break_active {
-                                    AMBER_GOLD
-                                } else {
-                                    Color32::from_rgb(28, 22, 14)
-                                })
+                                .fill(brk_fill)
                                 .small(),
                             )
-                            .on_hover_text("Lance un cycle Breakdown (2m) -> Build + Stutter (2m) -> DROP !")
+                            .on_hover_text(
+                                "Cycle club : Break sans percussions + High-Pass (2m) -> Build + Stutter (2m) -> DROP avec boost Kick/Basse (4m) -> retour doux",
+                            )
                             .clicked()
                         {
                             self.trigger_breakdown_drop();
