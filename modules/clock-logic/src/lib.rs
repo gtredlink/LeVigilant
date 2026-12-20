@@ -28,6 +28,7 @@ struct ClockState {
     hat_mask: u16,
     style: usize,
     loop_len: usize,
+    transpose_mul: f32,
     /// Note jouée en direct (0 = aucune, sinon MIDI 24..=96)
     live_midi: u8,
     /// Mélodie utilisateur quantifiée sur 16 pas (0 = pas vide, sinon MIDI 24..=96)
@@ -50,6 +51,7 @@ static mut STATE: ClockState = ClockState {
     hat_mask: 0xFFFF,
     style: 0,
     loop_len: 16,
+    transpose_mul: 1.0,
     live_midi: 0,
     user_melody: [0; 16],
     has_user_melody: false,
@@ -90,6 +92,21 @@ fn midi_to_hz(midi: u8) -> f32 {
     }
     f
 }
+
+const SEMI_MUL: [f32; 12] = [
+    1.0,
+    1.059_463_1,
+    1.122_462,
+    1.189_207_1,
+    1.259_921,
+    1.334_839_8,
+    1.414_213_5,
+    1.498_307_1,
+    1.587_401,
+    1.681_792_8,
+    1.781_797_4,
+    1.887_748_6,
+];
 
 const STYLE_NOTES: [[[f32; 4]; 4]; 7] = [
     // 0: DnB Liquid (Cm9 -> Fm9 -> Abmaj7 -> Gm7)
@@ -186,7 +203,20 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
             9 => st.snare_mask = (v * 65535.0 + 0.5) as u16,
             10 => st.hat_mask = (v * 65535.0 + 0.5) as u16,
             11 => st.style = ((v * 6.0 + 0.5) as usize).min(6),
-            12 => st.loop_len = if v > 0.5 { 14 } else { 16 },
+            12 => {
+                // Backwards-compatible encoding:
+                // v < 0.5  => 4/4 (16 steps), semi = round(v * 24) % 12  (0.0 => 4/4, semi=0)
+                // v >= 0.5 => 7/8 (14 steps), semi = round((1.0 - v) * 24) % 12 (1.0 => 7/8, semi=0)
+                let semi = if v < 0.5 {
+                    st.loop_len = 16;
+                    ((v * 24.0 + 0.5) as usize) % 12
+                } else {
+                    st.loop_len = 14;
+                    (((1.0 - v) * 24.0 + 0.5) as usize) % 12
+                };
+                let m = SEMI_MUL[semi];
+                st.transpose_mul = if semi >= 7 { m * 0.5 } else { m };
+            }
             13 => {
                 if v < 0.005 {
                     st.live_midi = 0;
@@ -315,7 +345,8 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                     break;
                 }
             }
-            let seq_pitch_hz = STYLE_NOTES[style][bar][note_slot] * oct_mul * oct_jump;
+            let seq_pitch_hz =
+                STYLE_NOTES[style][bar][note_slot] * oct_mul * oct_jump * st.transpose_mul;
 
             let bit = 1u16 << s16;
             let is_kick = (st.kick_mask & bit) != 0;
@@ -384,7 +415,7 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                 } else {
                     0.0
                 };
-                (arp_pool[idx] * oct_mul, g)
+                (arp_pool[idx] * oct_mul * st.transpose_mul, g)
             } else if st.has_user_melody {
                 let mut u_midi = 0u8;
                 let mut u_trig = false;
@@ -473,7 +504,7 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                 } else {
                     0.0
                 };
-                (riff_hz, g)
+                (riff_hz * st.transpose_mul, g)
             } else {
                 let g = if st.energy < 0.08 {
                     0.0

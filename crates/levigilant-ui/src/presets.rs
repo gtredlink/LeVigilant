@@ -561,7 +561,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     MusicalPreset {
         category: PresetCategory::RockPostPunk,
         name: "Post-Punk Drive",
-        subtitle: "Karplus-Strong overdriven guitar, Em-C-G-D power chords & rock kit",
+        subtitle: "5150/V30 stereo overdriven guitar, Em-C-G-D power chords & acoustic rock kit",
         bpm: 136.0,
         auto_arrange: false,
         mute_drums: false,
@@ -1233,7 +1233,7 @@ pub const PRESETS: &[MusicalPreset] = &[
     MusicalPreset {
         category: PresetCategory::HardtekTribe,
         name: "Acidcore 165",
-        subtitle: "165 BPM relentless hardcore kick, screaming 303 & 909 rave claps",
+        subtitle: "165 BPM relentless Hardtek/Gabber kick, screaming 303 & rave energy",
         bpm: 165.0,
         auto_arrange: true,
         mute_drums: false,
@@ -1381,10 +1381,10 @@ pub const PRESETS: &[MusicalPreset] = &[
         style_mode: 4,
         lead_engine: 7, // FM-1 Mini 4-Op
         drum_kit: 3,
-        kick_mask: steps(&[0, 8]),
-        snare_mask: steps(&[12]),
-        hat_mask: steps(&[4, 10]),
-        mix: [0.76, 0.82, 0.20],
+        kick_mask: 0,
+        snare_mask: 0,
+        hat_mask: 0,
+        mix: [0.76, 0.82, 0.0],
         macros: [0.44, 0.42, 0.28, 0.56],
         lead_params: [0.38, 0.62, 0.78, 0.84],
         chord_params: [0.82, 0.80, 0.60, 0.30],

@@ -38,6 +38,15 @@ pub struct SceneSnapshot {
     /// Extended FX Rack: [Drive, Chorus, Crush, Pump]
     #[serde(default)]
     pub fx_rack: [f32; 4],
+    /// Global harmonic transposition (-5..=+6 semitones)
+    #[serde(default)]
+    pub key_transpose: i8,
+    /// Recorded / generated 16-step melody notes (0 = rest, 24..=96 = MIDI)
+    #[serde(default)]
+    pub user_melody: [u8; 16],
+    /// Parallel WAV Sampler step masks (S1..S4)
+    #[serde(default)]
+    pub sample_masks: [u16; 4],
 }
 
 fn default_drone_level() -> f32 {

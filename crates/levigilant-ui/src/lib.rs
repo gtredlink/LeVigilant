@@ -186,6 +186,7 @@ pub struct LeVigilantApp {
     user_melody_ui: [u8; 16],
     // Sampler WAV 4 slots (drag & drop .wav + 6 packs natifs + navigateur local samples/)
     sampler_gain: f32,
+    sampler_muted: bool,
     sampler_names: [String; MAX_SAMPLE_SLOTS],
     next_sample_slot: usize,
     active_sample_pack: usize,
@@ -338,6 +339,7 @@ impl LeVigilantApp {
             held_midi: None,
             user_melody_ui: [0; 16],
             sampler_gain: 0.85,
+            sampler_muted: false,
             sampler_names: [
                 "S1 (Drop .wav)".to_string(),
                 "S2 (Drop .wav)".to_string(),
@@ -653,18 +655,13 @@ impl LeVigilantApp {
             let pick = pool[(rng.next_u64() as usize) % pool.len()];
             self.apply_preset(pick);
 
-            // 1. Nouvelle tonalité harmonique (transposition coordonnée Chords + Lead + Drone !)
+            // 1. Nouvelle tonalité harmonique (transposition coordonnée clock-logic + Chords + Lead + Drone !)
             let semi = ((rng.next_u64() as usize) % 12) as i8;
             self.key_transpose = if semi >= 7 { semi - 12 } else { semi };
-            self.dispatch_command(ControlCommand::SetNodeParam {
-                node: NodeId(2),
-                param: 9,
-                value: semi as f32 / 11.0,
-            });
 
             // 1b. Micro-variation musicale du BPM (±4 BPM) et du Swing (0.05..0.55)
             let bpm_jitter = (rng.next_f32() * 2.0 - 1.0) * 4.0;
-            let new_bpm = (self.kernel.bpm + bpm_jitter).clamp(68.0, 178.0).round();
+            let new_bpm = (self.kernel.bpm + bpm_jitter).clamp(68.0, 196.0).round();
             self.dispatch_command(ControlCommand::SetBpm(new_bpm));
 
             let swing = 0.06 + rng.next_f32() * 0.48;
@@ -674,39 +671,56 @@ impl LeVigilantApp {
                 value: swing,
             });
 
-            // 2. Arpégiateur musical occasionnel (25%) sinon nouveau riff parmi les 8 archétypes
-            if rng.next_f32() < 0.25 {
+            let picked_cat = PRESETS[pick].category;
+            let is_metal = matches!(picked_cat, PresetCategory::MetalCore);
+            let is_medieval = matches!(picked_cat, PresetCategory::MedievalFolk);
+            let is_lofi = matches!(picked_cat, PresetCategory::LoFiBoomBap);
+
+            // 2. Arpégiateur musical occasionnel (25%, jamais sur Metal!) sinon nouveau riff parmi les 8 archétypes
+            if !is_metal && rng.next_f32() < 0.25 {
                 const MUSICAL_ARPS: [usize; 5] = [1, 3, 4, 6, 7];
                 self.arp_mode = MUSICAL_ARPS[(rng.next_u64() as usize) % MUSICAL_ARPS.len()];
                 self.sync_sequencer_and_engines();
             } else {
                 self.arp_mode = 0;
                 self.sync_sequencer_and_engines();
-                self.roll_new_seed();
+                if !is_metal {
+                    self.roll_new_seed();
+                }
             }
 
-            // 3. Nuances créatives sur le Drone de fond (~35%) et le Rack FX (Chorus/Drive/Pump)
-            self.drone_enabled = rng.next_f32() < 0.35;
-            self.drone_level = 0.24 + rng.next_f32() * 0.20;
-            self.drone_mode = (rng.next_u64() as usize) % DRONE_MODES.len();
+            // 3. Nuances créatives respectant la catégorie active (Metal sec, Médiéval drone modal, Lo-Fi 12-bit)
+            if is_metal {
+                self.drone_enabled = false;
+                self.fx_rack = [0.22, 0.0, 0.0, 0.0];
+            } else {
+                if is_medieval {
+                    self.drone_enabled = true;
+                    self.drone_mode = 1; // Fifth Drone modal
+                    self.drone_level = 0.30 + rng.next_f32() * 0.14;
+                } else {
+                    self.drone_enabled = rng.next_f32() < 0.35;
+                    self.drone_level = 0.24 + rng.next_f32() * 0.20;
+                    self.drone_mode = (rng.next_u64() as usize) % DRONE_MODES.len();
+                }
+                self.fx_rack[0] = if rng.next_f32() < 0.45 {
+                    0.10 + rng.next_f32() * 0.25
+                } else {
+                    0.0
+                }; // Tape Drive subtil
+                self.fx_rack[1] = if rng.next_f32() < 0.50 {
+                    0.15 + rng.next_f32() * 0.30
+                } else {
+                    0.0
+                }; // Stereo Chorus
+                self.fx_rack[2] = if is_lofi { 0.22 } else { 0.0 }; // Grain 12-bit préservé en Lo-Fi
+                self.fx_rack[3] = if rng.next_f32() < 0.45 {
+                    0.18 + rng.next_f32() * 0.32
+                } else {
+                    0.0
+                }; // Club Sidechain Pump
+            }
             self.sync_drone();
-
-            self.fx_rack[0] = if rng.next_f32() < 0.45 {
-                0.10 + rng.next_f32() * 0.25
-            } else {
-                0.0
-            }; // Tape Drive subtil
-            self.fx_rack[1] = if rng.next_f32() < 0.50 {
-                0.15 + rng.next_f32() * 0.30
-            } else {
-                0.0
-            }; // Stereo Chorus
-            self.fx_rack[2] = 0.0; // Crush OFF par défaut (reste propre)
-            self.fx_rack[3] = if rng.next_f32() < 0.45 {
-                0.18 + rng.next_f32() * 0.32
-            } else {
-                0.0
-            }; // Club Sidechain Pump
             self.sync_fx_rack();
 
             // 4. Auto-Mutate doux aléatoire (OFF, 8B ou 16B) pour une évolution vivante
@@ -795,9 +809,33 @@ impl LeVigilantApp {
                 });
             }
         }
+        self.sync_drone();
+    }
+
+    fn sync_kit_wav_masks_if_acoustic(&mut self) {
+        let is_acoustic_kit = self
+            .active_preset_idx
+            .and_then(|i| PRESETS.get(i))
+            .is_some_and(|p| {
+                matches!(
+                    p.category,
+                    PresetCategory::MetalCore | PresetCategory::RockPostPunk
+                )
+            });
+        if is_acoustic_kit {
+            self.sample_masks[0] = self.kick_mask;
+            self.sample_masks[1] = self.snare_mask;
+            self.sample_masks[2] = self.hat_mask;
+        }
     }
 
     fn sync_sequencer_and_engines(&mut self) {
+        let semi = self.key_transpose.rem_euclid(12) as f32;
+        let p12 = if self.meter_7_8 {
+            1.0 - (semi / 24.0)
+        } else {
+            semi / 24.0
+        };
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(0),
             param: 8,
@@ -821,7 +859,7 @@ impl LeVigilantApp {
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(0),
             param: 12,
-            value: if self.meter_7_8 { 1.0 } else { 0.0 },
+            value: p12,
         });
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(0),
@@ -837,6 +875,11 @@ impl LeVigilantApp {
             node: NodeId(2),
             param: 8,
             value: self.style_mode as f32 / 6.0,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(2),
+            param: 9,
+            value: semi / 11.0,
         });
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(3),
@@ -936,14 +979,14 @@ impl LeVigilantApp {
     /// Retourne les 4 knobs Shift (`SEL + K1..K4` = `K5..K8`) spécifiques à chaque piste (prêt M-VAVE FM-1).
     fn shift_knob_specs(&self, page: usize) -> [(&'static str, f32, f32); 4] {
         let key_norm = ((self.key_transpose + 5) as f32 / 11.0).clamp(0.0, 1.0);
-        let bpm_norm = ((self.kernel.bpm - 68.0) / 110.0).clamp(0.0, 1.0);
+        let bpm_norm = ((self.kernel.bpm - 68.0) / 128.0).clamp(0.0, 1.0);
         match page {
             // N0 SEQUENCER
             0 => [
                 ("ARP", self.arp_mode as f32 / 8.0, 0.0),
                 ("STYLE", self.style_mode as f32 / 6.0, 0.0),
                 ("MUT %", self.mutate_amount.clamp(0.05, 1.0), 0.35),
-                ("BPM", bpm_norm, (124.0 - 68.0) / 110.0),
+                ("BPM", bpm_norm, (124.0 - 68.0) / 128.0),
             ],
             // N1 LEAD / BASS
             1 => [
@@ -1008,7 +1051,7 @@ impl LeVigilantApp {
                 self.mutate_amount = v.clamp(0.05, 1.0);
             }
             (0, 3) => {
-                let bpm = (68.0 + v * 110.0).round().clamp(68.0, 178.0);
+                let bpm = (68.0 + v * 128.0).round().clamp(68.0, 196.0);
                 self.dispatch_command(ControlCommand::SetBpm(bpm));
             }
             // N1 LEAD / BASS : ENGINE, KEY, ARP, ENERGY
@@ -1022,14 +1065,24 @@ impl LeVigilantApp {
             (1, 1) | (2, 0) => {
                 let semi = ((v * 11.0).round() as i8) - 5; // -5..=+6
                 if semi != self.key_transpose {
+                    let delta = semi - self.key_transpose;
                     self.key_transpose = semi;
-                    let norm = (semi.rem_euclid(12) as f32) / 11.0;
-                    self.dispatch_command(ControlCommand::SetNodeParam {
-                        node: NodeId(2),
-                        param: 9,
-                        value: norm,
-                    });
-                    self.sync_drone();
+                    if self.user_melody_ui.iter().any(|&m| m >= 24) {
+                        for step in 0..16 {
+                            let m = self.user_melody_ui[step];
+                            if m >= 24 {
+                                let shifted = (m as i16 + delta as i16).clamp(24, 96) as u8;
+                                self.user_melody_ui[step] = shifted;
+                                let packed = (step * 128 + shifted as usize) as f32 / 2048.0;
+                                self.dispatch_command(ControlCommand::SetNodeParam {
+                                    node: NodeId(0),
+                                    param: 14,
+                                    value: packed.clamp(0.001, 0.998),
+                                });
+                            }
+                        }
+                    }
+                    self.sync_sequencer_and_engines();
                 }
             }
             (1, 3) => {
@@ -1095,7 +1148,7 @@ impl LeVigilantApp {
             _ => 0, // C
         };
         let root_semi = (base_semi + self.key_transpose as i32).rem_euclid(12) as usize;
-        let eff_lvl = if self.drone_enabled {
+        let eff_lvl = if self.drone_enabled && self.solo_node.is_none() {
             self.drone_level.clamp(0.0, 1.0)
         } else {
             0.0
@@ -1369,7 +1422,10 @@ impl LeVigilantApp {
         }
 
         // 0. Synchronisation du séquenceur Sampler WAV RT-accurate (zéro jitter 60 Hz !) + Impact Drop
-        self.sync_rt_sampler_sequencer(mute_sampler_for_break);
+        let solo_mutes_sampler = self.solo_node.is_some() && self.solo_node != Some(3);
+        self.sync_rt_sampler_sequencer(
+            mute_sampler_for_break || self.sampler_muted || solo_mutes_sampler,
+        );
         let cur_step = self.last_telem.step_16;
         let step_count = if self.meter_7_8 { 14u8 } else { 16u8 };
         if cur_step != self.last_sample_step {
@@ -2025,8 +2081,8 @@ impl LeVigilantApp {
         // 6. MASTER FX CHAIN (dub-space + FX Rack)
         out.push(')');
         let m_cut = self.bank.pages[4].slots[0].value;
-        let m_del = self.bank.pages[4].slots[1].value;
-        let m_fb = self.bank.pages[4].slots[2].value;
+        let m_del = self.bank.pages[4].slots[2].value;
+        let m_fb = (0.25 + m_del * 0.45).clamp(0.20, 0.72);
         let m_rev = self.bank.pages[4].slots[3].value;
         if m_cut < 0.90 {
             let hz = (260.0 + m_cut.powf(2.2) * 14000.0).round() as i32;
@@ -2036,7 +2092,7 @@ impl LeVigilantApp {
             out.push_str(&format!(
                 "\n  .delay({:.2}).delayfeedback({:.2})",
                 (m_del * 0.55).clamp(0.05, 0.65),
-                (m_fb * 0.72).clamp(0.10, 0.78)
+                m_fb
             ));
         }
         if m_rev > 0.04 {
@@ -2134,7 +2190,9 @@ impl LeVigilantApp {
         }
 
         if applied > 0 {
+            self.sync_kit_wav_masks_if_acoustic();
             self.sync_sequencer_and_engines();
+            self.sync_rt_sampler_sequencer(self.sampler_muted);
             self.push_log(format!(
                 "[STRUDEL] Applied {applied} pattern layer(s) to LeVigilant engine"
             ));
@@ -2191,6 +2249,7 @@ impl LeVigilantApp {
         self.sync_sequencer_and_engines();
 
         self.solo_node = None;
+        self.sampler_muted = false;
         for n in 1..=3 {
             let muted = n == 3 && p.mute_drums;
             self.dispatch_command(ControlCommand::SetNodeMuted {
@@ -2202,9 +2261,7 @@ impl LeVigilantApp {
         self.dispatch_command(ControlCommand::SetBpm(p.bpm));
         self.dispatch_command(ControlCommand::SetAutoArrange(p.auto_arrange));
         for (t_idx, &lvl) in p.mix.iter().enumerate() {
-            if lvl > 0.0 {
-                self.set_track_mix_level(t_idx, lvl);
-            }
+            self.set_track_mix_level(t_idx, lvl);
         }
         for (i, &v) in p.macros.iter().enumerate() {
             self.dispatch_command(ControlCommand::SetMacro {
@@ -2685,6 +2742,9 @@ impl LeVigilantApp {
             drone_mode: self.drone_mode,
             arp_mode: self.arp_mode,
             fx_rack: self.fx_rack,
+            key_transpose: self.key_transpose,
+            user_melody: self.user_melody_ui,
+            sample_masks: self.sample_masks,
         }
     }
 
@@ -2701,7 +2761,15 @@ impl LeVigilantApp {
         self.drone_mode = snap.drone_mode.min(DRONE_MODES.len() - 1);
         self.arp_mode = snap.arp_mode.min(ARP_MODES.len() - 1);
         self.fx_rack = snap.fx_rack;
+        self.key_transpose = snap.key_transpose.clamp(-5, 6);
+        self.sample_masks = snap.sample_masks;
+        if snap.user_melody.iter().any(|&m| m >= 24) {
+            self.commit_riff_notes(snap.user_melody, "Restored");
+        } else {
+            self.clear_user_melody();
+        }
         self.sync_sequencer_and_engines();
+        self.sync_rt_sampler_sequencer(self.sampler_muted);
         self.sync_fx_rack();
 
         self.dispatch_command(ControlCommand::SetBpm(snap.bpm));
@@ -2877,7 +2945,9 @@ impl LeVigilantApp {
                 self.kick_mask = k;
                 self.snare_mask = s;
                 self.hat_mask = h;
+                self.sync_kit_wav_masks_if_acoustic();
                 self.sync_sequencer_and_engines();
+                self.sync_rt_sampler_sequencer(self.sampler_muted);
             }
             2 => {
                 // CHORDS : variation harmonique (uniquement si CHRD est ciblé individuellement)
@@ -3620,7 +3690,8 @@ impl eframe::App for LeVigilantApp {
                     .unwrap_or_else(|| "Select preset...".to_string());
 
                 egui::ComboBox::from_id_salt("preset_sub_combo")
-                    .width(178.0)
+                    .width(208.0)
+                    .truncate()
                     .selected_text(RichText::new(cur_name).monospace().size(10.5))
                     .show_ui(ui, |ui| {
                         for (idx, preset) in presets_in_category(self.selected_category) {
@@ -3749,11 +3820,12 @@ impl eframe::App for LeVigilantApp {
                 // COLONNE GAUCHE : VISUALISEUR / MIXER MUSICAL / GATES
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if ui
                             .selectable_label(
                                 self.view_tab == MainViewTab::Visuals,
-                                RichText::new("VISUALS").monospace().strong().size(11.0),
+                                RichText::new("VISUALS").monospace().strong().size(10.5),
                             )
                             .clicked()
                         {
@@ -3762,10 +3834,10 @@ impl eframe::App for LeVigilantApp {
                         if ui
                             .selectable_label(
                                 self.view_tab == MainViewTab::PlayPads,
-                                RichText::new("PLAY / PADS")
+                                RichText::new("PLAY/PADS")
                                     .monospace()
                                     .strong()
-                                    .size(11.0)
+                                    .size(10.5)
                                     .color(if self.view_tab == MainViewTab::PlayPads {
                                         NEON_CYAN
                                     } else {
@@ -3779,10 +3851,10 @@ impl eframe::App for LeVigilantApp {
                         if ui
                             .selectable_label(
                                 self.view_tab == MainViewTab::Drums,
-                                RichText::new("DRUMS / SEQ")
+                                RichText::new("DRUMS/SEQ")
                                     .monospace()
                                     .strong()
-                                    .size(11.0)
+                                    .size(10.5)
                                     .color(if self.view_tab == MainViewTab::Drums {
                                         NEON_MAGENTA
                                     } else {
@@ -3799,7 +3871,7 @@ impl eframe::App for LeVigilantApp {
                                 RichText::new("SOUND LAB")
                                     .monospace()
                                     .strong()
-                                    .size(11.0)
+                                    .size(10.5)
                                     .color(if self.view_tab == MainViewTab::SoundLab {
                                         AMBER_GOLD
                                     } else {
@@ -3816,7 +3888,7 @@ impl eframe::App for LeVigilantApp {
                                 RichText::new(format!("PRESETS ({})", PRESETS.len()))
                                     .monospace()
                                     .strong()
-                                    .size(11.0)
+                                    .size(10.5)
                                     .color(if self.view_tab == MainViewTab::Presets {
                                         NEON_MINT
                                     } else {
@@ -3830,7 +3902,7 @@ impl eframe::App for LeVigilantApp {
                         if ui
                             .selectable_label(
                                 self.view_tab == MainViewTab::Mixer,
-                                RichText::new("MIXER").monospace().strong().size(11.0),
+                                RichText::new("MIXER").monospace().strong().size(10.5),
                             )
                             .clicked()
                         {
@@ -3842,7 +3914,7 @@ impl eframe::App for LeVigilantApp {
                                 RichText::new("STRUDEL")
                                     .monospace()
                                     .strong()
-                                    .size(11.0)
+                                    .size(10.5)
                                     .color(if self.view_tab == MainViewTab::Strudel {
                                         NEON_MINT
                                     } else {
@@ -3859,10 +3931,7 @@ impl eframe::App for LeVigilantApp {
                         if ui
                             .selectable_label(
                                 self.view_tab == MainViewTab::Gates,
-                                RichText::new("GATES & LEVEL")
-                                    .monospace()
-                                    .strong()
-                                    .size(11.0),
+                                RichText::new("GATES").monospace().strong().size(10.5),
                             )
                             .clicked()
                         {
@@ -3874,7 +3943,7 @@ impl eframe::App for LeVigilantApp {
                                     self.view_tab == MainViewTab::DevCode,
                                     RichText::new("DEV CODE")
                                         .monospace()
-                                        .size(11.0)
+                                        .size(10.5)
                                         .color(AMBER_GOLD),
                                 )
                                 .clicked()
@@ -5304,95 +5373,101 @@ impl eframe::App for LeVigilantApp {
                                     ui.separator();
                                     ui.add_space(8.0);
 
-                                    for (idx, preset) in presets_in_category(self.selected_category)
-                                    {
-                                        let is_active = self.active_preset_idx == Some(idx);
-                                        let stroke = if is_active {
-                                            egui::Stroke::new(1.5, NEON_MINT)
-                                        } else {
-                                            egui::Stroke::new(1.0, BORDER_SUBTLE)
-                                        };
-                                        let fill = if is_active {
-                                            Color32::from_rgb(14, 28, 34)
-                                        } else {
-                                            Color32::from_rgb(13, 19, 27)
-                                        };
-                                        egui::Frame::NONE
-                                            .fill(fill)
-                                            .stroke(stroke)
-                                            .corner_radius(4.0)
-                                            .inner_margin(egui::Margin::symmetric(10, 7))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.vertical(|ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("presets_list_scroll")
+                                        .max_height(290.0)
+                                        .show(ui, |ui| {
+                                            for (idx, preset) in
+                                                presets_in_category(self.selected_category)
+                                            {
+                                                let is_active = self.active_preset_idx == Some(idx);
+                                                let stroke = if is_active {
+                                                    egui::Stroke::new(1.5, NEON_MINT)
+                                                } else {
+                                                    egui::Stroke::new(1.0, BORDER_SUBTLE)
+                                                };
+                                                let fill = if is_active {
+                                                    Color32::from_rgb(14, 28, 34)
+                                                } else {
+                                                    Color32::from_rgb(13, 19, 27)
+                                                };
+                                                egui::Frame::NONE
+                                                    .fill(fill)
+                                                    .stroke(stroke)
+                                                    .corner_radius(4.0)
+                                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                                    .show(ui, |ui| {
                                                         ui.horizontal(|ui| {
-                                                            ui.label(
-                                                                RichText::new(preset.name)
-                                                                    .monospace()
-                                                                    .strong()
-                                                                    .size(12.0)
-                                                                    .color(if is_active {
-                                                                        NEON_MINT
-                                                                    } else {
-                                                                        Color32::WHITE
-                                                                    }),
-                                                            );
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "{:.0} BPM",
-                                                                    preset.bpm
-                                                                ))
-                                                                .monospace()
-                                                                .size(10.0)
-                                                                .color(AMBER_GOLD),
-                                                            );
-                                                            if preset.mute_drums {
-                                                                ui.label(
-                                                                    RichText::new("NO DRUMS")
+                                                            ui.vertical(|ui| {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.label(
+                                                                        RichText::new(preset.name)
+                                                                            .monospace()
+                                                                            .strong()
+                                                                            .size(12.0)
+                                                                            .color(if is_active {
+                                                                                NEON_MINT
+                                                                            } else {
+                                                                                Color32::WHITE
+                                                                            }),
+                                                                    );
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{:.0} BPM",
+                                                                            preset.bpm
+                                                                        ))
                                                                         .monospace()
-                                                                        .size(9.5)
+                                                                        .size(10.0)
+                                                                        .color(AMBER_GOLD),
+                                                                    );
+                                                                    if preset.mute_drums {
+                                                                        ui.label(
+                                                                            RichText::new("NO DRUMS")
+                                                                                .monospace()
+                                                                                .size(9.5)
+                                                                                .color(TEXT_MUTED),
+                                                                        );
+                                                                    }
+                                                                });
+                                                                ui.label(
+                                                                    RichText::new(preset.subtitle)
+                                                                        .size(10.5)
                                                                         .color(TEXT_MUTED),
                                                                 );
-                                                            }
+                                                            });
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    let btn_label = if is_active {
+                                                                        "ACTIVE"
+                                                                    } else {
+                                                                        "LOAD"
+                                                                    };
+                                                                    if ui
+                                                                        .button(
+                                                                            RichText::new(btn_label)
+                                                                                .monospace()
+                                                                                .strong()
+                                                                                .size(10.5)
+                                                                                .color(if is_active {
+                                                                                    NEON_MINT
+                                                                                } else {
+                                                                                    NEON_CYAN
+                                                                                }),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        chosen_preset = Some(idx);
+                                                                    }
+                                                                },
+                                                            );
                                                         });
-                                                        ui.label(
-                                                            RichText::new(preset.subtitle)
-                                                                .size(10.5)
-                                                                .color(TEXT_MUTED),
-                                                        );
                                                     });
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            let btn_label = if is_active {
-                                                                "ACTIVE"
-                                                            } else {
-                                                                "LOAD"
-                                                            };
-                                                            if ui
-                                                                .button(
-                                                                    RichText::new(btn_label)
-                                                                        .monospace()
-                                                                        .strong()
-                                                                        .size(10.5)
-                                                                        .color(if is_active {
-                                                                            NEON_MINT
-                                                                        } else {
-                                                                            NEON_CYAN
-                                                                        }),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                chosen_preset = Some(idx);
-                                                            }
-                                                        },
-                                                    );
-                                                });
-                                            });
-                                        ui.add_space(5.0);
-                                    }
+                                                ui.add_space(5.0);
+                                            }
+                                        });
                                 });
                             if let Some(idx) = chosen_preset {
                                 self.apply_preset(idx);
@@ -5641,6 +5716,28 @@ impl eframe::App for LeVigilantApp {
                                                 {
                                                     trig_sample = Some(s);
                                                 }
+                                            }
+                                            if ui
+                                                .selectable_label(
+                                                    self.sampler_muted,
+                                                    RichText::new(if self.sampler_muted {
+                                                        "MUTED"
+                                                    } else {
+                                                        "MUTE"
+                                                    })
+                                                    .monospace()
+                                                    .size(9.5)
+                                                    .color(if self.sampler_muted {
+                                                        ALERT_RED
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    }),
+                                                )
+                                                .on_hover_text("Couper / réactiver le séquenceur WAV S1..S4")
+                                                .clicked()
+                                            {
+                                                self.sampler_muted = !self.sampler_muted;
+                                                self.sync_rt_sampler_sequencer(self.sampler_muted);
                                             }
                                             if ui
                                                 .small_button(
