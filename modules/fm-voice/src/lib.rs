@@ -179,6 +179,10 @@ struct VoiceState {
     lp2: f32,
     lp3: f32,
     lp4: f32,
+    reese_lp_r1: f32,
+    reese_lp_r2: f32,
+    reese_post_l: f32,
+    reese_post_r: f32,
     ph4: f32,
     // États dédiés Guitare Metal Double-Trackée (6 oscillateurs micro chevalet + 2 chaînes 5150/V30 L & R)
     g_ph: [f32; 6],
@@ -186,6 +190,14 @@ struct VoiceState {
     cab_r: CabV30,
     dt_pos: usize,
     rng: u32,
+    // États dédiés moteurs acoustiques / organiques (8=Lute/Harp KS, 9=Hurdy/Pipe, 10=Rhodes/Wurli, 11=Analog Strings)
+    ks_pos: usize,
+    ks_lp: f32,
+    ks_rng: u32,
+    str_ph3: f32,
+    ep_trem: f32,
+    body_bp1: f32,
+    body_lp1: f32,
 
     p0_color: f32,
     p1_filter: f32,
@@ -218,12 +230,23 @@ static mut STATE: VoiceState = VoiceState {
     lp2: 0.0,
     lp3: 0.0,
     lp4: 0.0,
+    reese_lp_r1: 0.0,
+    reese_lp_r2: 0.0,
+    reese_post_l: 0.0,
+    reese_post_r: 0.0,
     ph4: 0.0,
     g_ph: [0.0, 0.17, 0.39, 0.61, 0.23, 0.77],
     cab_l: CabV30::new(),
     cab_r: CabV30::new(),
     dt_pos: 0,
     rng: 0x1357_9BDF,
+    ks_pos: 0,
+    ks_lp: 0.0,
+    ks_rng: 0xCAFE_BABE,
+    str_ph3: 0.31,
+    ep_trem: 0.0,
+    body_bp1: 0.0,
+    body_lp1: 0.0,
     p0_color: 0.74,
     p1_filter: 0.62,
     p2_decay: 0.66,
@@ -240,6 +263,7 @@ static mut STATE: VoiceState = VoiceState {
 
 static mut INPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
 static mut OUTPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
+static mut KS_BUF: [f32; 1024] = [0.0; 1024];
 
 #[inline(always)]
 fn fast_sin(mut angle: f32) -> f32 {
@@ -272,16 +296,6 @@ fn poly_blep(t: f32, dt: f32) -> f32 {
 fn soft_sat(x: f32) -> f32 {
     let x2 = x * x;
     x * (27.0 + x2) / (27.0 + 9.0 * x2)
-}
-
-#[inline(always)]
-fn tube_overdrive(x: f32, drive: f32) -> f32 {
-    let g = x * (1.5 + drive * 6.5);
-    if g >= 0.0 {
-        soft_sat(g * 1.15)
-    } else {
-        soft_sat(g * 0.85) * 0.92
-    }
 }
 
 #[inline(always)]
@@ -324,7 +338,7 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
             4 => st.energy = v,
             6 => st.tension = v,
             7 => st.morph = v,
-            8 => st.engine = ((v * 7.0 + 0.5) as usize).min(7),
+            8 => st.engine = ((v * 11.0 + 0.5) as usize).min(11),
             _ => {}
         }
     }
@@ -366,7 +380,9 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                 65.41
             };
 
-            let glide_c = if engine == 1 || engine == 3 {
+            let glide_c = if engine == 11 {
+                0.00035
+            } else if engine == 1 || engine == 3 {
                 0.0012 + (1.0 - st.s_p2) * 0.006
             } else {
                 0.025
@@ -402,46 +418,83 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     soft_sat(st.lp2 * 1.9) * st.env
                 }
 
-                // ===== 1: REESE DNB BASS =====
+                // ===== 1: REESE DNB BASS (PolyBLEP Stereo Twin-Saw + Smooth 2-Pole Formant + Post-Sat Smoother) =====
                 1 => {
                     let target_e = if gate > 0.5 { 1.0 } else { 0.0 };
-                    let rate = if target_e > st.env { 0.016 } else { 0.0018 };
+                    let rate = if target_e > st.env { 0.012 } else { 0.0014 };
                     st.env += (target_e - st.env) * rate;
 
-                    st.ph1 += st.freq_smooth / sr;
+                    // Garde la fondamentale dans la vraie zone basse DnB (42..140 Hz)
+                    let mut base_hz = st.freq_smooth;
+                    while base_hz > 140.0 {
+                        base_hz *= 0.5;
+                    }
+                    while base_hz < 42.0 {
+                        base_hz *= 2.0;
+                    }
+
+                    // Sub sinus mono centré et tendu
+                    st.ph1 += base_hz / sr;
                     if st.ph1 >= 1.0 {
                         st.ph1 -= 1.0;
                     }
                     let sub = fast_sin(st.ph1 * TAU);
 
-                    let det = 0.006 + st.s_p0 * 0.014 + st.morph * 0.008;
-                    let mid_hz = st.freq_smooth * 2.0;
-                    st.ph2 += (mid_hz * (1.0 + det)) / sr;
-                    st.ph3 += (mid_hz * (1.0 - det)) / sr;
+                    // Double saw PolyBLEP (zéro aliasing!) désaccordée à la fondamentale (zéro bourdonnement strident!)
+                    let det = 0.005 + st.s_p0 * 0.011 + st.morph * 0.005;
+                    let dt2 = (base_hz * (1.0 + det)) / sr;
+                    let dt3 = (base_hz * (1.0 - det)) / sr;
+                    st.ph2 += dt2;
+                    st.ph3 += dt3;
                     if st.ph2 >= 1.0 {
                         st.ph2 -= 1.0;
                     }
                     if st.ph3 >= 1.0 {
                         st.ph3 -= 1.0;
                     }
-                    let saw = (st.ph2 * 2.0 - 1.0) * 0.5 + (st.ph3 * 2.0 - 1.0) * 0.5;
+                    let saw_l = (st.ph2 * 2.0 - 1.0) - poly_blep(st.ph2, dt2);
+                    let saw_r = (st.ph3 * 2.0 - 1.0) - poly_blep(st.ph3, dt3);
+                    let mix_l = saw_l * 0.65 + saw_r * 0.35;
+                    let mix_r = saw_r * 0.65 + saw_l * 0.35;
 
-                    st.ph_lfo += (0.5 + st.tension * 2.2) / sr;
+                    // LFO lent stéréo déphasé (respiration organique rolling, jamais criard)
+                    st.ph_lfo += (0.35 + st.tension * 1.1) / sr;
                     if st.ph_lfo >= 1.0 {
                         st.ph_lfo -= 1.0;
                     }
-                    let lfo = 0.5 + 0.5 * fast_sin(st.ph_lfo * TAU);
+                    let lfo_l = 0.5 + 0.5 * fast_sin(st.ph_lfo * TAU);
+                    let lfo_r = 0.5 + 0.5 * fast_sin((st.ph_lfo + 0.18) * TAU);
 
-                    let cut_hz = 130.0
-                        + (st.s_p1 * 0.65 + st.energy * 0.25 + lfo * 0.35).clamp(0.0, 1.0) * 1450.0;
-                    let fc = (TAU * cut_hz / sr).clamp(0.01, 0.72);
-                    let reso = (st.tension * 0.45 + st.s_p0 * 0.28).clamp(0.0, 0.76);
-                    let fb = (saw - st.lp2 * reso * 1.5).clamp(-2.0, 2.0);
-                    st.lp1 += fc * (fb - st.lp1);
-                    st.lp2 += fc * (st.lp1 - st.lp2);
+                    // Fenêtre fréquentielle musicale (160..1080 Hz) : zéro fizz aigu 3-8 kHz!
+                    let cut_l = 160.0
+                        + (st.s_p1 * 0.55 + st.energy * 0.18 + lfo_l * 0.27).clamp(0.0, 1.0)
+                            * 920.0;
+                    let cut_r = 160.0
+                        + (st.s_p1 * 0.55 + st.energy * 0.18 + lfo_r * 0.27).clamp(0.0, 1.0)
+                            * 920.0;
+                    let fc_l = (TAU * cut_l / sr).clamp(0.01, 0.34);
+                    let fc_r = (TAU * cut_r / sr).clamp(0.01, 0.34);
+                    let reso = (st.tension * 0.22 + st.s_p0 * 0.12).clamp(0.0, 0.34);
 
-                    let mid = soft_sat(st.lp2 * (1.4 + st.s_p0 * 1.9)) * (0.38 + st.s_p0 * 0.52);
-                    soft_sat((sub * 0.72 + mid) * st.env)
+                    let fb_l = mix_l - soft_sat(st.lp2 * reso * 0.85);
+                    st.lp1 += fc_l * (fb_l - st.lp1);
+                    st.lp2 += fc_l * (st.lp1 - st.lp2);
+
+                    let fb_r = mix_r - soft_sat(st.reese_lp_r2 * reso * 0.85);
+                    st.reese_lp_r1 += fc_r * (fb_r - st.reese_lp_r1);
+                    st.reese_lp_r2 += fc_r * (st.reese_lp_r1 - st.reese_lp_r2);
+
+                    // Saturation chaude mid-bass + lisseur post-sat (~2.2 kHz)
+                    let drv = 1.2 + st.s_p0 * 1.1;
+                    let raw_l = soft_sat(st.lp2 * drv);
+                    let raw_r = soft_sat(st.reese_lp_r2 * drv);
+                    st.reese_post_l += (raw_l - st.reese_post_l) * 0.28;
+                    st.reese_post_r += (raw_r - st.reese_post_r) * 0.28;
+
+                    let mid_amt = 0.34 + st.s_p0 * 0.34;
+                    let r_out = (sub * 0.78 + st.reese_post_r * mid_amt) * st.env;
+                    stereo_r_override = Some(r_out);
+                    (sub * 0.78 + st.reese_post_l * mid_amt) * st.env
                 }
 
                 // ===== 2: HIGH-GAIN 5150 / MESA METAL & ROCK GUITAR (DOUBLE-TRACKED STEREO + 4x12" V30 CAB) =====
@@ -601,13 +654,23 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     fast_sin(st.ph1 * TAU + m) * st.env * 0.85
                 }
 
-                // ===== 5: BASS HOUSE WUB / DIRTY FM GROWL (Sub Sinus massif + FM Wobble sync BPM) =====
+                // ===== 5: BASS HOUSE WUB / DIRTY FM GROWL (Sub Sinus mono + FM harmonique + PolyBLEP Saw + Smooth LP) =====
                 5 => {
                     if rising {
                         st.env = 1.0;
+                        st.ph_lfo = 0.0; // Bounce rythmique verrouillé sur chaque note
                     } else {
                         let dec = 0.9991 + st.s_p2 * 0.0007;
                         st.env *= dec;
+                    }
+
+                    // Fondamentale verrouillée dans la vraie zone basse club (42..120 Hz)
+                    let mut base_hz = st.freq_smooth;
+                    while base_hz > 120.0 {
+                        base_hz *= 0.5;
+                    }
+                    while base_hz < 42.0 {
+                        base_hz *= 2.0;
                     }
 
                     let wub_mul = if st.morph > 0.68 {
@@ -623,19 +686,25 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     }
                     let wub = 0.5 - 0.5 * fast_sin(st.ph_lfo * TAU);
 
-                    // Pitch-drop élastique sur l'attaque ("rubber bounce")
-                    let pitch_drop = 1.0 + (st.env * st.env * st.env) * (0.28 + st.s_p0 * 0.35);
-                    let sub_hz = (st.freq_smooth * 0.5).clamp(29.0, 90.0);
-                    let mid_hz = (st.freq_smooth * pitch_drop).clamp(45.0, 260.0);
+                    // Pitch-drop élastique court (~35 ms) sur l'attaque ("rubber bounce")
+                    let e2 = st.env * st.env;
+                    let e4 = e2 * e2;
+                    let mid_hz =
+                        (base_hz * (1.0 + e4 * (0.12 + st.s_p0 * 0.14))).clamp(45.0, 220.0);
 
-                    st.ph1 += sub_hz / sr;
+                    // Sub sinus mono centré et rond
+                    st.ph1 += base_hz / sr;
                     if st.ph1 >= 1.0 {
                         st.ph1 -= 1.0;
                     }
                     let sub = fast_sin(st.ph1 * TAU);
 
-                    st.ph2 += mid_hz / sr;
-                    st.ph3 += (mid_hz * (1.5 + (st.s_p0 * 2.0) as u32 as f32)) / sr;
+                    // FM à ratio entier harmonique (1x ou 2x, zéro ratio inharmonique 2.5x criard!)
+                    // + saw PolyBLEP pour du corps analogique chaud
+                    let mod_ratio = if st.s_p0 > 0.65 { 2.0 } else { 1.0 };
+                    let dt2 = mid_hz / sr;
+                    st.ph2 += dt2;
+                    st.ph3 += (mid_hz * mod_ratio) / sr;
                     if st.ph2 >= 1.0 {
                         st.ph2 -= 1.0;
                     }
@@ -643,22 +712,28 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                         st.ph3 -= 1.0;
                     }
 
-                    let fm_depth = (0.8 + st.s_p0 * 3.8) * (0.35 + wub * 0.65) * st.env;
+                    let fm_depth = (0.55 + st.s_p0 * 1.75) * (0.28 + wub * 0.72) * st.env;
                     let mod_sig = fast_sin(st.ph3 * TAU) * fm_depth;
-                    let carrier = fast_sin(st.ph2 * TAU + mod_sig);
-                    let dirty_fm = tube_overdrive(carrier, st.s_p0 * 0.85);
+                    let fm_carrier = fast_sin(st.ph2 * TAU + mod_sig);
+                    let saw = (st.ph2 * 2.0 - 1.0) - poly_blep(st.ph2, dt2);
+                    let body = fm_carrier * 0.55 + saw * 0.45;
 
-                    let cut_hz = 110.0
-                        + (st.s_p1 * 0.40 + wub * 0.45 + st.energy * 0.25).clamp(0.0, 1.0) * 2100.0;
-                    let fc = (TAU * cut_hz / sr).clamp(0.012, 0.76);
-                    let reso = (0.28 + st.tension * 0.30).clamp(0.0, 0.66);
-                    let fb = (dirty_fm - st.lp2 * reso * 1.9).clamp(-2.4, 2.4);
+                    // Filtre 2 pôles chaud dans la vraie fenêtre Bass House (120..1250 Hz, zéro fizz aigu)
+                    let cut_hz = 120.0
+                        + (st.s_p1 * 0.40 + wub * 0.42 + st.energy * 0.18).clamp(0.0, 1.0) * 1130.0;
+                    let fc = (TAU * cut_hz / sr).clamp(0.012, 0.36);
+                    let reso = (0.16 + st.tension * 0.22).clamp(0.0, 0.38);
+                    let fb = body - soft_sat(st.lp2 * reso * 0.90);
                     st.lp1 += fc * (fb - st.lp1);
                     st.lp2 += fc * (st.lp1 - st.lp2);
 
-                    let growl_mid = soft_sat(st.lp2 * 2.1);
+                    // Saturation chaude unique + lisseur post-sat (~2.4 kHz)
+                    let growl = soft_sat(st.lp2 * (1.35 + st.s_p0 * 0.75));
+                    st.reese_post_l += (growl - st.reese_post_l) * 0.30;
+
                     soft_sat(
-                        (sub * 0.78 + growl_mid * (0.62 + st.s_p0 * 0.35)) * (0.25 + 0.75 * st.env),
+                        (sub * 0.80 + st.reese_post_l * (0.50 + st.s_p0 * 0.26))
+                            * (0.20 + 0.80 * st.env),
                     )
                 }
 
@@ -734,7 +809,7 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                 }
 
                 // ===== 7: FM-1 MINI (4-Operator DX/FM-1 Synth avec 4 Algorithmes) =====
-                _ => {
+                7 => {
                     if rising {
                         st.env = 1.0;
                     } else {
@@ -807,6 +882,214 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
 
                     soft_sat(sig * 1.15) * st.env
                 }
+
+                // ===== 8: LUTE / HARP (Karplus-Strong physical-modeling plucked string) =====
+                8 => {
+                    let mut f = st.freq_smooth;
+                    while f < 146.83 {
+                        f *= 2.0;
+                    }
+                    while f > 620.0 {
+                        f *= 0.5;
+                    }
+                    let delay_len = (sr / f).clamp(32.0, 1000.0);
+                    if rising {
+                        st.env = 1.0;
+                        let init_n = (delay_len as usize).clamp(32, 1023);
+                        let mut prev_x = 0.0f32;
+                        for k in 0..init_n {
+                            let mut x = st.ks_rng;
+                            x ^= x << 13;
+                            x ^= x >> 17;
+                            x ^= x << 5;
+                            st.ks_rng = x;
+                            let wn = ((x as i32) as f32) * (1.0 / 2_147_483_648.0);
+                            // Band-shaped plectrum burst blended with triangle string shape
+                            prev_x += (wn - prev_x) * (0.28 + st.s_p1 * 0.52);
+                            let ph = k as f32 / init_n as f32;
+                            let tri = if ph < 0.5 {
+                                ph * 4.0 - 1.0
+                            } else {
+                                3.0 - ph * 4.0
+                            };
+                            KS_BUF[(st.ks_pos + k) & 1023] =
+                                (prev_x * 0.72 + tri * 0.28).clamp(-1.0, 1.0);
+                        }
+                    } else {
+                        st.env *= 0.9996 + st.s_p2 * 0.00032;
+                    }
+
+                    let mut rpos_f = st.ks_pos as f32 - delay_len;
+                    while rpos_f < 0.0 {
+                        rpos_f += 1024.0;
+                    }
+                    while rpos_f >= 1024.0 {
+                        rpos_f -= 1024.0;
+                    }
+                    let ri0 = rpos_f as usize & 1023;
+                    let ri1 = (ri0 + 1) & 1023;
+                    let frac = rpos_f - (rpos_f as usize as f32);
+                    let delayed = KS_BUF[ri0] + (KS_BUF[ri1] - KS_BUF[ri0]) * frac;
+                    let damp = (0.986 + st.s_p2 * 0.0115).clamp(0.95, 0.9975);
+                    let bright = 0.35 + st.s_p1 * 0.45;
+                    st.ks_lp += (delayed - st.ks_lp) * bright;
+                    let next_s = ((st.ks_lp + delayed) * 0.5 * damp).clamp(-1.2, 1.2);
+                    KS_BUF[st.ks_pos & 1023] = next_s;
+                    st.ks_pos = (st.ks_pos + 1) & 1023;
+
+                    // Wooden lute body resonance (~280 Hz bandpass blended via P0)
+                    let f_body = (TAU * 280.0 / sr).clamp(0.01, 0.25);
+                    let hp_b = next_s - st.body_lp1 - 0.58 * st.body_bp1;
+                    st.body_bp1 = (st.body_bp1 + f_body * hp_b).clamp(-2.0, 2.0);
+                    st.body_lp1 = (st.body_lp1 + f_body * st.body_bp1).clamp(-2.0, 2.0);
+                    let body = st.body_bp1 * (0.25 + st.s_p0 * 0.55);
+
+                    soft_sat((next_s * 0.92 + body) * 1.45) * (0.35 + st.env * 0.65)
+                }
+
+                // ===== 9: HURDY-GURDY / CELTIC PIPE / TAGELHARPA =====
+                9 => {
+                    let mut f = st.freq_smooth;
+                    while f < 146.83 {
+                        f *= 2.0;
+                    }
+                    while f > 587.33 {
+                        f *= 0.5;
+                    }
+                    let target_env = if gate > 0.5 { 1.0 } else { 0.0 };
+                    let env_rate = if gate > 0.5 {
+                        0.0025
+                    } else {
+                        0.0005 + (1.0 - st.s_p2) * 0.0012
+                    };
+                    st.env += (target_env - st.env) * env_rate;
+                    st.ep_trem += 5.2 / sr;
+                    if st.ep_trem >= 1.0 {
+                        st.ep_trem -= 1.0;
+                    }
+                    let vib = 1.0 + fast_sin(st.ep_trem * TAU) * 0.0065;
+                    let ch_hz = f * vib;
+                    st.ph1 += ch_hz / sr;
+                    if st.ph1 >= 1.0 {
+                        st.ph1 -= 1.0;
+                    }
+                    // Open-5th bourdon string / wheel drone
+                    st.ph2 += (f * 0.5) / sr;
+                    if st.ph2 >= 1.0 {
+                        st.ph2 -= 1.0;
+                    }
+                    st.ph3 += (f * 0.7491) / sr;
+                    if st.ph3 >= 1.0 {
+                        st.ph3 -= 1.0;
+                    }
+                    let chanter = st.ph1 * 2.0 - 1.0;
+                    let drone_b = ((st.ph2 * 2.0 - 1.0) * 0.55 + (st.ph3 * 2.0 - 1.0) * 0.45)
+                        * (0.18 + st.s_p0 * 0.42);
+                    let raw = chanter * 0.78 + drone_b;
+
+                    // Nasal double-reed wooden formant SVF (~720..1850 Hz)
+                    let form_hz = 720.0 + st.s_p1 * 1130.0;
+                    let f_fm = (TAU * form_hz / sr).clamp(0.04, 0.52);
+                    let hp_f = raw - st.body_lp1 - 0.52 * st.body_bp1;
+                    st.body_bp1 = (st.body_bp1 + f_fm * hp_f).clamp(-2.5, 2.5);
+                    st.body_lp1 = (st.body_lp1 + f_fm * st.body_bp1).clamp(-2.5, 2.5);
+                    let reed = st.body_lp1 * 0.62 + st.body_bp1 * 0.48;
+                    soft_sat(reed * 1.35) * st.env
+                }
+
+                // ===== 10: RHODES / WURLI ELECTRIC PIANO =====
+                10 => {
+                    let mut f = st.freq_smooth;
+                    while f < 130.81 {
+                        f *= 2.0;
+                    }
+                    while f > 523.25 {
+                        f *= 0.5;
+                    }
+                    if rising {
+                        st.env = 1.0;
+                        st.f_env = 1.0;
+                    } else {
+                        st.env *= 0.99955 + st.s_p2 * 0.00038;
+                        st.f_env *= 0.9985;
+                    }
+                    st.ph1 += f / sr;
+                    st.ph2 += (f * 2.0) / sr;
+                    st.ph3 += (f * 7.0) / sr; // Bell tine overtone
+                    st.ep_trem += 4.2 / sr;
+                    if st.ph1 >= 1.0 {
+                        st.ph1 -= 1.0;
+                    }
+                    if st.ph2 >= 1.0 {
+                        st.ph2 -= 1.0;
+                    }
+                    if st.ph3 >= 1.0 {
+                        st.ph3 -= 1.0;
+                    }
+                    if st.ep_trem >= 1.0 {
+                        st.ep_trem -= 1.0;
+                    }
+
+                    let tine = fast_sin(st.ph3 * TAU) * st.f_env * (0.18 + st.s_p1 * 0.34);
+                    let body =
+                        fast_sin(st.ph1 * TAU) + fast_sin(st.ph2 * TAU) * (0.14 + st.s_p0 * 0.24);
+                    let trem = 0.84 + 0.16 * fast_sin(st.ep_trem * TAU);
+                    let ep = soft_sat((body + tine) * (1.0 + st.s_p0 * 0.85)) * st.env * trem;
+                    stereo_r_override = Some(
+                        soft_sat((body + tine) * (1.0 + st.s_p0 * 0.85)) * st.env * (1.68 - trem),
+                    );
+                    ep
+                }
+
+                // ===== 11: ANALOG STRINGS (Solina / Juno Ensemble) =====
+                11 => {
+                    let mut f = st.freq_smooth;
+                    while f < 110.0 {
+                        f *= 2.0;
+                    }
+                    while f > 440.0 {
+                        f *= 0.5;
+                    }
+                    let target_env = if gate > 0.5 { 1.0 } else { 0.0 };
+                    let rate = if gate > 0.5 {
+                        0.000045 + (1.0 - st.s_p2) * 0.00025
+                    } else {
+                        0.000025 + (1.0 - st.s_p2) * 0.00012
+                    };
+                    st.env += (target_env - st.env) * rate;
+                    st.ep_trem += 0.65 / sr;
+                    if st.ep_trem >= 1.0 {
+                        st.ep_trem -= 1.0;
+                    }
+                    let vib = fast_sin(st.ep_trem * TAU) * (0.0025 + st.s_p0 * 0.0035);
+                    st.ph1 += (f * (1.0 + vib)) / sr;
+                    st.ph2 += (f * (1.0045 - vib * 0.8)) / sr;
+                    st.str_ph3 += (f * (0.9955 + vib * 0.5)) / sr;
+                    if st.ph1 >= 1.0 {
+                        st.ph1 -= 1.0;
+                    }
+                    if st.ph2 >= 1.0 {
+                        st.ph2 -= 1.0;
+                    }
+                    if st.str_ph3 >= 1.0 {
+                        st.str_ph3 -= 1.0;
+                    }
+
+                    let s1 = st.ph1 * 2.0 - 1.0;
+                    let s2 = st.ph2 * 2.0 - 1.0;
+                    let s3 = st.str_ph3 * 2.0 - 1.0;
+                    let mix_l = (s1 * 0.40 + s2 * 0.45 + s3 * 0.15) * 0.82;
+                    let mix_r = (s1 * 0.40 + s3 * 0.45 + s2 * 0.15) * 0.82;
+                    let cut_hz = 380.0 + st.s_p1 * 3800.0;
+                    let fc = (TAU * cut_hz / sr).clamp(0.015, 0.55);
+                    st.lp1 += fc * (mix_l - st.lp1);
+                    st.lp2 += fc * (st.lp1 - st.lp2);
+                    st.reese_lp_r1 += fc * (mix_r - st.reese_lp_r1);
+                    st.reese_lp_r2 += fc * (st.reese_lp_r1 - st.reese_lp_r2);
+                    stereo_r_override = Some(soft_sat(st.reese_lp_r2 * 1.15) * st.env);
+                    soft_sat(st.lp2 * 1.15) * st.env
+                }
+                _ => 0.0,
             };
 
             // Sous-oscillateur sinusoïdal analogique (-1 octave, 34..105 Hz) pour une vraie profondeur sub
@@ -822,20 +1105,28 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                 st.sub_ph -= 1.0;
             }
             let sub_weight = match engine {
-                1 | 5 | 6 => 0.42, // Reese, Bass House Wub, Moog Ladder : sub massif
+                6 => 0.42,         // Moog Ladder : sub massif
                 0 | 3 | 7 => 0.30, // Acid 303, Dystopic Brass, FM-1
-                2 => 0.0, // Metal Guitar : basse Darkglass B7K déjà intégrée (zéro boue sub dans le cab!)
-                _ => 0.20, // FM Pluck : assise contrôlée
+                1 | 5 => 0.18, // Reese & Bass House Wub : possèdent déjà leur sub sinus mono dédié
+                2 | 8 => 0.0,  // Metal Guitar & Lute/Harp KS : zéro boue sub synthé!
+                9 => 0.12,     // Hurdy / Pipe : léger bourdon grave
+                10 => 0.16,    // Rhodes / Wurli
+                11 => 0.22,    // Analog Strings
+                _ => 0.20,     // FM Pluck : assise contrôlée
             };
             let sub_sig = fast_sin(st.sub_ph * TAU) * st.env * sub_weight;
 
             // Calibrage mastering inter-moteurs (RMS homogène ~ -11..-8 dBFS + Crest Factor punchy)
             let engine_trim = match engine {
-                1 => 0.58, // Reese Bass (très dense)
-                2 => 0.92, // Double-Tracked 5150 / Mesa V30 Metal Guitar
-                5 => 0.68, // Bass House Wub
-                3 => 0.78, // Dystopic Brass
-                _ => 0.92, // Acid 303, FM Pluck, Moog Ladder, FM-1
+                1 => 0.58,  // Reese Bass (très dense)
+                2 => 0.92,  // Double-Tracked 5150 / Mesa V30 Metal Guitar
+                5 => 0.68,  // Bass House Wub
+                3 => 0.78,  // Dystopic Brass
+                8 => 1.08,  // Lute / Harp (KS) acoustic pluck
+                9 => 0.84,  // Hurdy / Pipe
+                10 => 0.96, // Rhodes / Wurli
+                11 => 0.88, // Analog Strings
+                _ => 0.92,  // Acid 303, FM Pluck, Moog Ladder, FM-1
             };
             let out_l = soft_sat((sample + sub_sig) * st.s_p3 * engine_trim);
             let out_r = if let Some(sr_v) = stereo_r_override {

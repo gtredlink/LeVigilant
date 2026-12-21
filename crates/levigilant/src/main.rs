@@ -58,6 +58,24 @@ fn default_dag_specs() -> Vec<NodeWatchSpec> {
     p_dub[4] = 0.50;
     p_dub[5] = 0.50;
     p_dub[6] = 0.25;
+    // Defaults du moteur Dual-Drone (Niagara / Sillon)
+    p_dub[10] = 1.0 / 7.0; // INTERVAL: FIFTH
+    p_dub[16] = 0.45; // WAVE (warm tri/saw blend)
+    p_dub[17] = 0.28; // SUB
+    p_dub[18] = 0.32; // DETUNE
+    p_dub[19] = 0.42; // CUTOFF
+    p_dub[20] = 0.22; // RESO
+    p_dub[21] = 0.22; // LFO RATE
+    p_dub[22] = 0.48; // LFO DEPTH
+    p_dub[23] = 0.28; // DRIFT
+    p_dub[24] = 0.08; // XMOD
+    p_dub[25] = 0.08; // AIR NOISE
+    p_dub[26] = 0.20; // SWELL DEPTH
+    p_dub[27] = 0.22; // SWELL RATE
+    p_dub[28] = 0.08; // DRIVE
+    p_dub[29] = 0.22; // DELAY SEND
+    p_dub[30] = 0.62; // REVERB SEND
+    p_dub[31] = 0.35; // MORPH TIME
 
     vec![
         NodeWatchSpec {
@@ -99,7 +117,7 @@ fn main() -> Result<()> {
 
     let specs = default_dag_specs();
 
-    let (cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+    let (cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(2048);
     let (trash_tx, trash_rx) = RingBuffer::<Box<WasmNode>>::new(64);
     let (telem_tx, telem_rx) = RingBuffer::<TelemetryBlock>::new(64);
     let (rec_tx, rec_rx) = RingBuffer::<StereoRecBlock>::new(512);

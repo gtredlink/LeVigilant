@@ -37,6 +37,8 @@ struct CombatDrumState {
     tom_pitch: f32,
     hat_hp_prev: f32,
     snare_hp_prev: f32,
+    snare_lp: f32,
+    hat_lp: f32,
     sub_rumble_lp: f32,
     rng: u32,
 
@@ -66,6 +68,8 @@ static mut STATE: CombatDrumState = CombatDrumState {
     tom_pitch: 180.0,
     hat_hp_prev: 0.0,
     snare_hp_prev: 0.0,
+    snare_lp: 0.0,
+    hat_lp: 0.0,
     sub_rumble_lp: 0.0,
     rng: 0x517C_C1B7,
     kick_lvl: 0.90,
@@ -207,13 +211,13 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             // 1. Kick multi-kits (8 kits distincts : vraie assise basse 50-58 Hz + 2e harmonique psychoacoustique 100-115 Hz !)
             let (base_sub_hz, pitch_span, kick_decay, kick_drive) = match st.kit {
                 0 => (52.0, 175.0, 0.99956, 1.55), // 0: 909 TECHNO : gros corps 52 Hz + punch
-                1 => (56.0, 195.0, 0.99924, 1.55), // 1: DNB BREAK : punch serré 56 Hz
+                1 => (64.0, 185.0, 0.99905, 1.50), // 1: DNB BREAK : punch serré 64 Hz (laisse respirer le sub Reese)
                 2 => (54.0, 235.0, 0.99888, 2.35), // 2: METAL / ROCK KIT : trigger-kick claque + double-pédale chirurgicale
                 3 => (48.0, 135.0, 0.99962, 1.45), // 3: DUB / TRIBAL : sub lourd 48 Hz
                 4 => (46.0, 115.0, 0.99976, 1.35), // 4: 808 SUB : longue traîne 46 Hz
                 5 => (52.0, 245.0, 0.99960, 3.80), // 5: HARDTEK / GABBER : kick tribe massif
                 6 => (54.0, 145.0, 0.99940, 1.60), // 6: LO-FI 12-BIT : chaud & rond
-                _ => (62.0, 260.0, 0.99895, 1.65), // 7: IDM GLITCH
+                _ => (62.0, 260.0, 0.99930, 1.65), // 7: IDM GLITCH
             };
             let kick_hz = base_sub_hz
                 + st.kick_pitch_env * st.kick_pitch_env * (pitch_span + st.punch * 65.0);
@@ -242,12 +246,13 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
                 * st.kick_lvl;
             let kick_attack = soft_clip(punch_raw * kick_drive);
             let sub_gain = match st.kit {
-                0 => 1.32, // 909 TECHNO
-                3 => 1.38, // DUB / TRIBAL
-                4 => 1.45, // 808 SUB
-                5 => 1.38, // HARDTEK / GABBER
-                1 => 1.08, // DNB BREAK
-                _ => 1.05,
+                0 => 1.18, // 909 TECHNO
+                3 => 1.24, // DUB / TRIBAL
+                4 => 1.28, // 808 SUB
+                5 => 1.22, // HARDTEK / GABBER
+                1 => 1.04, // DNB BREAK
+                7 => 1.12, // IDM GLITCH
+                _ => 1.00,
             };
             // Fondamentale 48-56 Hz + 2e harmonique chaude (96-112 Hz, effet MaxxBass) pour sentir la basse sur TOUTE écoute !
             let pure_sub = (fast_sin(st.kick_ph * TAU) * 0.82
@@ -257,8 +262,8 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
                 * sub_gain;
             // Techno Sub-Rumble (~65 Hz) sur les kits électroniques/sub
             let rumble_amt = match st.kit {
-                0 | 3 | 4 | 5 => 0.48,
-                _ => 0.18,
+                0 | 3 | 4 | 5 => 0.34,
+                _ => 0.14,
             };
             st.sub_rumble_lp += (pure_sub - st.sub_rumble_lp) * 0.0095;
             let mut kick_s = kick_attack * 0.65 + pure_sub * 0.96 + st.sub_rumble_lp * rumble_amt;
@@ -279,7 +284,7 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             let hp_sn = n1 - st.snare_hp_prev * sn_hp_coef;
             st.snare_hp_prev = n1;
             let sn_pitch = match st.kit {
-                1 => 232.0, // DnB Amen
+                1 => 208.0, // DnB Amen / 2-step boisé et percutant
                 2 => 228.0, // Metal Piccolo / Brass Crack (Joey Jordison / Metalcore!)
                 3 => 360.0, // Dub Rimshot
                 4 => 175.0, // 808 Snare
@@ -300,6 +305,8 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
                 (fast_sin(st.snare_ph * TAU) * 0.75 + fast_sin(st.snare_ph * TAU * 1.68) * 0.42)
                     * st.snare_env
                     * st.snare_env
+            } else if st.kit == 1 {
+                fast_sin(st.snare_ph * TAU) * st.snare_env * st.snare_env * 1.24
             } else {
                 fast_sin(st.snare_ph * TAU) * st.snare_env * st.snare_env
             };
@@ -310,23 +317,30 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
                 0.0
             };
             let sn_noise_gain = match st.kit {
+                1 => 0.62, // DnB snare propre et sans sifflement aigu
                 2 => 1.24, // Metalcore / Nu-Metal snare wire explosive
                 3 => 0.42, // Dub rimshot plus tonal
                 5 => 1.05, // Hardtek agressif
                 _ => 0.78,
             };
+            st.snare_lp += (hp_sn - st.snare_lp) * 0.36;
+            let sn_n_src = if st.kit == 1 { st.snare_lp } else { hp_sn };
             let sn_noise =
-                soft_clip(hp_sn * 1.9) * (st.snare_env * 0.65 + sn_gate * 0.42 * st.snare_vel);
+                soft_clip(sn_n_src * 1.8) * (st.snare_env * 0.65 + sn_gate * 0.38 * st.snare_vel);
             let mut snare_l = (sn_body * 0.58 + sn_noise * sn_noise_gain) * st.snare_lvl;
             let mut snare_r = (sn_body * 0.58
-                + (sn_noise * (sn_noise_gain * 0.92) - hp_sn * 0.14 * sn_gate))
+                + (sn_noise * (sn_noise_gain * 0.92) - sn_n_src * 0.14 * sn_gate))
                 * st.snare_lvl;
             if st.kit == 6 {
                 snare_l = ((snare_l * 16.0) as i32 as f32) / 16.0;
                 snare_r = ((snare_r * 16.0) as i32 as f32) / 16.0;
             }
-            st.snare_env *= if st.kit == 3 || st.kit == 7 {
-                0.9910 // Court et sec (Rim / Glitch)
+            st.snare_env *= if st.kit == 3 {
+                0.9910 // Court et sec (Rim Dub)
+            } else if st.kit == 1 {
+                0.9912 // DnB crack serré
+            } else if st.kit == 7 {
+                0.9942 // IDM glitch percussif avec plus de corps
             } else if st.snare_gate_cnt > 0 {
                 0.99935
             } else {
@@ -337,15 +351,22 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             let n2 = next_noise(st);
             let hp_hat = n2 - st.hat_hp_prev * if st.kit == 6 { 0.75 } else { 0.92 };
             st.hat_hp_prev = n2;
-            let hat_scale = if st.kit == 2 { 0.24 } else { 0.52 };
-            let mut hat_s = hp_hat * st.hat_env * st.hat_vel * st.hat_lvl * hat_scale;
+            st.hat_lp += (hp_hat - st.hat_lp) * 0.42;
+            let hat_src = if st.kit == 1 { st.hat_lp } else { hp_hat };
+            let hat_scale = match st.kit {
+                1 => 0.44, // DnB hats doux et précis (zéro aigu criard à 174 BPM)
+                2 => 0.26, // Metal dosé
+                _ => 0.78,
+            };
+            let mut hat_s = hat_src * st.hat_env * st.hat_vel * st.hat_lvl * hat_scale;
             if st.kit == 6 {
                 hat_s = ((hat_s * 14.0) as i32 as f32) / 14.0;
             }
             st.hat_env *= match st.kit {
                 7 => 0.9860, // IDM micro-glitch ultra-court
+                1 => 0.9915, // DnB shaker/hat serré
                 4 => 0.9958, // 808 hat légèrement plus long
-                _ => 0.9945,
+                _ => 0.9956,
             };
 
             // 4. Action Toms + Crash

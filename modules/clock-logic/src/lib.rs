@@ -108,20 +108,20 @@ const SEMI_MUL: [f32; 12] = [
     1.887_748_6,
 ];
 
-const STYLE_NOTES: [[[f32; 4]; 4]; 7] = [
-    // 0: DnB Liquid (Cm9 -> Fm9 -> Abmaj7 -> Gm7)
+const STYLE_NOTES: [[[f32; 4]; 4]; 8] = [
+    // 0: DnB Liquid (Cm9 -> Fm9 -> Abmaj7 -> Gm7, zone basse musicale 44..78 Hz)
     [
-        [32.70, 38.89, 49.00, 58.27],
-        [43.65, 51.91, 65.41, 49.00],
-        [51.91, 58.27, 65.41, 49.00],
-        [49.00, 58.27, 43.65, 38.89],
+        [65.41, 77.78, 49.00, 58.27],
+        [43.65, 51.91, 65.41, 77.78],
+        [51.91, 58.27, 65.41, 77.78],
+        [49.00, 58.27, 65.41, 51.91],
     ],
-    // 1: Dark Techno (C Phrygien)
+    // 1: Dark Techno (C Phrygien aligné Cm -> Cm7 -> Dbmaj7 -> Cm7)
     [
         [65.41, 69.30, 65.41, 98.00],
-        [65.41, 69.30, 77.78, 69.30],
-        [65.41, 98.00, 103.83, 98.00],
-        [69.30, 65.41, 58.27, 65.41],
+        [65.41, 77.78, 98.00, 58.27],
+        [69.30, 87.31, 103.83, 65.41],
+        [65.41, 98.00, 58.27, 77.78],
     ],
     // 2: Rock / Post-Punk (Em -> C -> G -> D)
     [
@@ -158,16 +158,24 @@ const STYLE_NOTES: [[[f32; 4]; 4]; 7] = [
         [58.27, 58.27, 65.41, 69.30],
         [61.74, 65.41, 51.91, 65.41],
     ],
+    // 7: Medieval D Dorian (registre luth / harpe / cornemuse D3..D4, quintes ouvertes)
+    [
+        [146.83, 174.61, 220.00, 261.63],
+        [130.81, 164.81, 196.00, 246.94],
+        [196.00, 220.00, 261.63, 293.66],
+        [146.83, 196.00, 220.00, 174.61],
+    ],
 ];
 
-const MELODY_GRID: [[u8; 16]; 7] = [
+const MELODY_GRID: [[u8; 16]; 8] = [
     [1, 0, 0, 1, 0, 0, 2, 0, 1, 0, 3, 0, 0, 2, 0, 4],
     [1, 0, 1, 2, 0, 1, 0, 3, 1, 0, 2, 0, 1, 4, 0, 2],
     [1, 0, 1, 0, 2, 0, 3, 1, 1, 0, 1, 0, 4, 0, 3, 2],
     [1, 0, 0, 2, 0, 0, 1, 0, 0, 0, 3, 0, 0, 4, 0, 0],
-    [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0],
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     [1, 0, 2, 1, 0, 3, 0, 2, 1, 0, 4, 0, 2, 0, 3, 4],
     [1, 1, 1, 0, 2, 0, 1, 1, 0, 3, 1, 1, 0, 4, 2, 0],
+    [1, 0, 2, 0, 3, 0, 4, 3, 1, 0, 3, 2, 4, 0, 2, 0],
 ];
 
 #[unsafe(no_mangle)]
@@ -202,7 +210,7 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
             8 => st.kick_mask = (v * 65535.0 + 0.5) as u16,
             9 => st.snare_mask = (v * 65535.0 + 0.5) as u16,
             10 => st.hat_mask = (v * 65535.0 + 0.5) as u16,
-            11 => st.style = ((v * 6.0 + 0.5) as usize).min(6),
+            11 => st.style = ((v * 7.0 + 0.5) as usize).min(7),
             12 => {
                 // Backwards-compatible encoding:
                 // v < 0.5  => 4/4 (16 steps), semi = round(v * 24) % 12  (0.0 => 4/4, semi=0)
@@ -293,13 +301,58 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                 ^ ((bar as u32).wrapping_mul(0x85EB_CA6B));
             let h = step_hash ^ (step_hash >> 16);
 
+            let dens_sq = st.density * st.density;
             let grid_val = if use_seed_riff {
-                let dt = if s16 == 0 {
-                    255
-                } else if (s16 & 3) == 0 {
-                    185
-                } else {
-                    (80.0 + st.density * 115.0) as u32
+                let dt = match style {
+                    0 => {
+                        if s16 == 0 {
+                            255
+                        } else if s16 == 6 || s16 == 10 {
+                            (dens_sq * 125.0) as u32
+                        } else if s16 == 12 {
+                            (dens_sq * 85.0) as u32
+                        } else {
+                            0
+                        }
+                    }
+                    4 => {
+                        if s16 == 0 {
+                            255
+                        } else if s16 == 8 && st.density >= 0.45 {
+                            (dens_sq * 120.0) as u32
+                        } else {
+                            0
+                        }
+                    }
+                    7 => {
+                        if s16 == 0 || s16 == 6 || s16 == 8 {
+                            255
+                        } else if s16 == 2 || s16 == 4 || s16 == 10 || s16 == 12 {
+                            (dens_sq * 185.0) as u32
+                        } else if s16 == 14 {
+                            (dens_sq * 120.0) as u32
+                        } else {
+                            0
+                        }
+                    }
+                    3 => {
+                        if s16 == 0 {
+                            255
+                        } else if (s16 & 3) == 0 {
+                            120
+                        } else {
+                            (dens_sq * 72.0) as u32
+                        }
+                    }
+                    _ => {
+                        if s16 == 0 {
+                            255
+                        } else if (s16 & 3) == 0 {
+                            175
+                        } else {
+                            (dens_sq * 155.0) as u32
+                        }
+                    }
                 };
                 if (h & 0xFF) < dt {
                     ((h >> 8) as u8 & 3) + 1
@@ -319,12 +372,56 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                     ^ ((bar as u32).wrapping_mul(0x85EB_CA6B));
                 let kh = kh ^ (kh >> 16);
                 let gv = if use_seed_riff {
-                    let dt = if k == 0 {
-                        255
-                    } else if (k & 3) == 0 {
-                        185
-                    } else {
-                        (80.0 + st.density * 115.0) as u32
+                    let dt = match style {
+                        0 => {
+                            if k == 0 {
+                                255
+                            } else if k == 6 || k == 10 {
+                                (dens_sq * 125.0) as u32
+                            } else if k == 12 {
+                                (dens_sq * 85.0) as u32
+                            } else {
+                                0
+                            }
+                        }
+                        4 => {
+                            if k == 0 {
+                                255
+                            } else if k == 8 && st.density >= 0.45 {
+                                (dens_sq * 120.0) as u32
+                            } else {
+                                0
+                            }
+                        }
+                        7 => {
+                            if k == 0 || k == 6 || k == 8 {
+                                255
+                            } else if k == 2 || k == 4 || k == 10 || k == 12 {
+                                (dens_sq * 185.0) as u32
+                            } else if k == 14 {
+                                (dens_sq * 120.0) as u32
+                            } else {
+                                0
+                            }
+                        }
+                        3 => {
+                            if k == 0 {
+                                255
+                            } else if (k & 3) == 0 {
+                                120
+                            } else {
+                                (dens_sq * 72.0) as u32
+                            }
+                        }
+                        _ => {
+                            if k == 0 {
+                                255
+                            } else if (k & 3) == 0 {
+                                175
+                            } else {
+                                (dens_sq * 155.0) as u32
+                            }
+                        }
                     };
                     if (kh & 0xFF) < dt {
                         ((kh >> 8) as u8 & 3) + 1
@@ -336,7 +433,11 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                 };
                 if gv != 0 {
                     note_slot = (gv as usize - 1) & 3;
-                    if use_seed_riff && ((kh >> 12) & 7) == 0 && style != 0 {
+                    if use_seed_riff
+                        && (style == 1 || style == 5)
+                        && st.density > 0.65
+                        && ((kh >> 12) & 7) == 0
+                    {
                         oct_jump = 2.0;
                     }
                     if k == s16 {
@@ -505,6 +606,24 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                     0.0
                 };
                 (riff_hz * st.transpose_mul, g)
+            } else if safe_bpm <= 68.0 && st.density <= 0.36 {
+                // ===== MODE AMBIENT CALME / RESPIRATION LENTE =====
+                // Tient une seule note consonante (fondamentale / quinte) sur 1 à 2 mesures entières,
+                // sans jamais déclencher de mélodie rapide en fond.
+                let hold_two_bars = st.density <= 0.26;
+                let amb_bar = if hold_two_bars { bar & 2 } else { bar };
+                let amb_hz = STYLE_NOTES[style][amb_bar][amb_bar & 1] * oct_mul * st.transpose_mul;
+                let breath_gap = if hold_two_bars {
+                    (bar & 1) == 1 && s16 >= 14
+                } else {
+                    s16 >= 14
+                };
+                let g = if st.energy < 0.08 || breath_gap {
+                    0.0
+                } else {
+                    1.0
+                };
+                (amb_hz, g)
             } else {
                 let g = if st.energy < 0.08 {
                     0.0

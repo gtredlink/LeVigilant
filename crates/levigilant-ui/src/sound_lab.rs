@@ -89,6 +89,11 @@ impl MutateRng {
         Self(nanos ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
 
+    /// Deterministic RNG initialized from a reproducible 6-digit seed.
+    pub fn from_seed(seed: u64) -> Self {
+        Self((seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F) | 1)
+    }
+
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;

@@ -32,6 +32,29 @@ pub struct SectionSpec {
     pub target_morph: f32,
 }
 
+/// Style d'arc narratif pour l'Auto-Arrangeur long terme (`Director`, façon Sillon).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum DirectorStyle {
+    #[default]
+    Club,
+    Cinema,
+    Ambient,
+    LoFi,
+    RockMetal,
+}
+
+impl DirectorStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Club => "CLUB",
+            Self::Cinema => "CINEMA",
+            Self::Ambient => "AMBIENT",
+            Self::LoFi => "LO-FI",
+            Self::RockMetal => "ROCK / METAL",
+        }
+    }
+}
+
 pub const ARRANGEMENT_SECTIONS: [SectionSpec; 5] = [
     SectionSpec {
         name: "INTRO",
@@ -75,6 +98,178 @@ pub const ARRANGEMENT_SECTIONS: [SectionSpec; 5] = [
     },
 ];
 
+pub const CINEMA_SECTIONS: [SectionSpec; 6] = [
+    SectionSpec {
+        name: "INTRO",
+        bars: 8,
+        target_energy: 0.28,
+        target_density: 0.28,
+        target_tension: 0.24,
+        target_morph: 0.14,
+    },
+    SectionSpec {
+        name: "THEME A",
+        bars: 8,
+        target_energy: 0.50,
+        target_density: 0.46,
+        target_tension: 0.36,
+        target_morph: 0.28,
+    },
+    SectionSpec {
+        name: "BUILD",
+        bars: 4,
+        target_energy: 0.68,
+        target_density: 0.60,
+        target_tension: 0.62,
+        target_morph: 0.42,
+    },
+    SectionSpec {
+        name: "CLIMAX",
+        bars: 8,
+        target_energy: 0.84,
+        target_density: 0.74,
+        target_tension: 0.68,
+        target_morph: 0.48,
+    },
+    SectionSpec {
+        name: "BREATH",
+        bars: 4,
+        target_energy: 0.30,
+        target_density: 0.24,
+        target_tension: 0.30,
+        target_morph: 0.56,
+    },
+    SectionSpec {
+        name: "THEME B",
+        bars: 8,
+        target_energy: 0.56,
+        target_density: 0.50,
+        target_tension: 0.34,
+        target_morph: 0.32,
+    },
+];
+
+pub const AMBIENT_SECTIONS: [SectionSpec; 4] = [
+    SectionSpec {
+        name: "DRIFT",
+        bars: 8,
+        target_energy: 0.26,
+        target_density: 0.22,
+        target_tension: 0.18,
+        target_morph: 0.28,
+    },
+    SectionSpec {
+        name: "SWELL A",
+        bars: 16,
+        target_energy: 0.44,
+        target_density: 0.34,
+        target_tension: 0.32,
+        target_morph: 0.48,
+    },
+    SectionSpec {
+        name: "SHIMMER",
+        bars: 8,
+        target_energy: 0.54,
+        target_density: 0.40,
+        target_tension: 0.40,
+        target_morph: 0.68,
+    },
+    SectionSpec {
+        name: "SWELL B",
+        bars: 16,
+        target_energy: 0.36,
+        target_density: 0.28,
+        target_tension: 0.26,
+        target_morph: 0.38,
+    },
+];
+
+pub const LOFI_SECTIONS: [SectionSpec; 5] = [
+    SectionSpec {
+        name: "INTRO",
+        bars: 4,
+        target_energy: 0.38,
+        target_density: 0.40,
+        target_tension: 0.16,
+        target_morph: 0.22,
+    },
+    SectionSpec {
+        name: "GROOVE A",
+        bars: 8,
+        target_energy: 0.56,
+        target_density: 0.58,
+        target_tension: 0.24,
+        target_morph: 0.30,
+    },
+    SectionSpec {
+        name: "CHILL B",
+        bars: 8,
+        target_energy: 0.48,
+        target_density: 0.50,
+        target_tension: 0.32,
+        target_morph: 0.42,
+    },
+    SectionSpec {
+        name: "BREATH",
+        bars: 4,
+        target_energy: 0.32,
+        target_density: 0.32,
+        target_tension: 0.20,
+        target_morph: 0.48,
+    },
+    SectionSpec {
+        name: "GROOVE A'",
+        bars: 8,
+        target_energy: 0.60,
+        target_density: 0.62,
+        target_tension: 0.26,
+        target_morph: 0.32,
+    },
+];
+
+pub const ROCK_METAL_SECTIONS: [SectionSpec; 5] = [
+    SectionSpec {
+        name: "INTRO",
+        bars: 4,
+        target_energy: 0.66,
+        target_density: 0.58,
+        target_tension: 0.46,
+        target_morph: 0.28,
+    },
+    SectionSpec {
+        name: "VERSE",
+        bars: 8,
+        target_energy: 0.78,
+        target_density: 0.74,
+        target_tension: 0.54,
+        target_morph: 0.38,
+    },
+    SectionSpec {
+        name: "CHORUS",
+        bars: 8,
+        target_energy: 0.94,
+        target_density: 0.88,
+        target_tension: 0.72,
+        target_morph: 0.50,
+    },
+    SectionSpec {
+        name: "BREAKDOWN",
+        bars: 4,
+        target_energy: 0.86,
+        target_density: 0.64,
+        target_tension: 0.86,
+        target_morph: 0.44,
+    },
+    SectionSpec {
+        name: "RIFF OUT",
+        bars: 8,
+        target_energy: 0.92,
+        target_density: 0.84,
+        target_tension: 0.68,
+        target_morph: 0.48,
+    },
+];
+
 /// Actions sémantiques One-Shot coordonnant plusieurs macros d'un seul geste.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SemanticAction {
@@ -105,6 +300,7 @@ pub struct KernelState {
     pub bpm: f32,
     pub playing: bool,
     pub auto_arrange: bool,
+    pub director_style: DirectorStyle,
     pub active_section: String,
     pub section_index: usize,
     pub bar_in_section: u64,
@@ -118,6 +314,7 @@ impl Default for KernelState {
             bpm: 124.0,
             playing: false,
             auto_arrange: true,
+            director_style: DirectorStyle::Club,
             active_section: "INTRO".to_string(),
             section_index: 0,
             bar_in_section: 0,
@@ -128,16 +325,27 @@ impl Default for KernelState {
 }
 
 impl KernelState {
+    pub fn active_sections(&self) -> &'static [SectionSpec] {
+        match self.director_style {
+            DirectorStyle::Club => &ARRANGEMENT_SECTIONS,
+            DirectorStyle::Cinema => &CINEMA_SECTIONS,
+            DirectorStyle::Ambient => &AMBIENT_SECTIONS,
+            DirectorStyle::LoFi => &LOFI_SECTIONS,
+            DirectorStyle::RockMetal => &ROCK_METAL_SECTIONS,
+        }
+    }
+
     /// Met à jour l'Auto-Arrangeur sur la mesure courante et interpole doucement les 4 macros.
     /// Retourne `Some([energy, density, tension, morph])` si l'Auto-Arrangeur a fait évoluer les macros.
     pub fn tick_auto_arrange(&mut self, total_bar: u64) -> Option<[f32; 4]> {
         if !self.auto_arrange || !self.playing {
             return None;
         }
-        let total_cycle: u64 = ARRANGEMENT_SECTIONS.iter().map(|s| s.bars).sum();
+        let sections = self.active_sections();
+        let total_cycle: u64 = sections.iter().map(|s| s.bars).sum();
         let mut rem = total_bar % total_cycle;
         let mut idx = 0;
-        for (i, sec) in ARRANGEMENT_SECTIONS.iter().enumerate() {
+        for (i, sec) in sections.iter().enumerate() {
             if rem < sec.bars {
                 idx = i;
                 break;
@@ -145,7 +353,7 @@ impl KernelState {
             rem -= sec.bars;
         }
 
-        let sec = ARRANGEMENT_SECTIONS[idx];
+        let sec = sections[idx];
         self.section_index = idx;
         self.bar_in_section = rem;
         self.section_bars = sec.bars;
@@ -248,5 +456,26 @@ mod tests {
         let vals = k.apply_semantic(SemanticAction::Build);
         assert!(vals[0] > 0.5 && vals[2] > 0.25);
         assert_eq!(k.active_section, "FILLING UP");
+    }
+
+    #[test]
+    fn director_styles_cycle_distinct_sections() {
+        let cases = [
+            (DirectorStyle::Club, 0, "INTRO"),
+            (DirectorStyle::Cinema, 20, "CLIMAX"),
+            (DirectorStyle::Ambient, 0, "DRIFT"),
+            (DirectorStyle::LoFi, 4, "GROOVE A"),
+            (DirectorStyle::RockMetal, 20, "BREAKDOWN"),
+        ];
+        for (style, bar, expected) in cases {
+            let mut k = KernelState {
+                playing: true,
+                auto_arrange: true,
+                director_style: style,
+                ..Default::default()
+            };
+            let _ = k.tick_auto_arrange(bar);
+            assert_eq!(k.active_section, expected, "style={style:?} bar={bar}");
+        }
     }
 }

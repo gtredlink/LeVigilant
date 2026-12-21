@@ -18,6 +18,11 @@
 //! - P2 : DELAY MIX (ping-pong BPM)
 //! - P3 : REVERB (espace FDN stéréo)
 //! - P4..P7 : Macros Kernel (ENERGY ouvre le filtre, MORPH passe LP -> BP -> HP)
+//! - P8..P10 : Drone Level, Root (0..11), Interval (0..7)
+//! - P11..P15 : FX Rack (Drive, Chorus, Crush, Pump, Stutter)
+//! - P16..P31 : Moteur Dual-Drone Niagara/Sillon (Wave, Sub, Detune, Cutoff, Reso,
+//!   LFO Rate, LFO Depth, Drift, X-Mod, Noise, Swell Depth, Swell Rate,
+//!   Drone Drive, Delay Send, Reverb Send, Morph Time)
 
 use core::f32::consts::{PI, TAU};
 use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE, IO_BUFFER_FLOATS};
@@ -76,15 +81,60 @@ struct DubState {
     rev_idx: [usize; 4],
     rev_damp: [f32; 4],
 
-    // Générateur de Drone de fond stéréo (façon Sillon)
+    // Générateur Dual-Drone stéréo (façon Niagara Drift / Sillon) :
+    // 2 drones avec partenaire, sub-oscillateur, PolyBLEP, filtres SVF résonants croisés,
+    // drift organique, cross-mod Lyra-8, bruit rose filtré, swell BPM, FX dédiés & morph fluide.
     drone_ph: [f32; 4],
+    drone_sub_ph: f32,
     drone_lfo: f32,
+    drone_lfo2: f32,
+    drone_drift: f32,
+    drone_drift2: f32,
+    drone_noise_rng: u32,
+    drone_pink: [f32; 3],
     drone_lp_l: f32,
+    drone_bp_l: f32,
     drone_lp_r: f32,
+    drone_bp_r: f32,
+    drone_prev_d1: f32,
     drone_level: f32,
-    drone_smooth: f32,
     drone_root: usize,
     drone_mode: usize,
+    drone_wave: f32,
+    drone_sub: f32,
+    drone_detune: f32,
+    drone_cutoff: f32,
+    drone_reso: f32,
+    drone_lfo_rate: f32,
+    drone_lfo_depth: f32,
+    drone_drift_amt: f32,
+    drone_xmod: f32,
+    drone_noise: f32,
+    drone_swell_depth: f32,
+    drone_swell_rate: f32,
+    drone_drive: f32,
+    drone_delay_send: f32,
+    drone_rev_send: f32,
+    drone_morph_time: f32,
+    // États lissés / morphés du Dual-Drone (transitions sans clic sur Morph Time)
+    drone_smooth: f32,
+    sm_drone_root_hz: f32,
+    sm_drone_ratios: [f32; 4],
+    sm_drone_wave: f32,
+    sm_drone_sub: f32,
+    sm_drone_detune: f32,
+    sm_drone_cutoff: f32,
+    sm_drone_reso: f32,
+    sm_drone_lfo_rate: f32,
+    sm_drone_lfo_depth: f32,
+    sm_drone_drift: f32,
+    sm_drone_xmod: f32,
+    sm_drone_noise: f32,
+    sm_drone_swell_depth: f32,
+    sm_drone_swell_rate: f32,
+    sm_drone_drive: f32,
+    sm_drone_dly_send: f32,
+    sm_drone_rev_send: f32,
 
     // Rack FX étendu (Params 11..=15) : Drive, Stereo Chorus, Bitcrusher, Club Pump, Stutter
     fx_drive: f32,
@@ -142,13 +192,55 @@ static mut STATE: DubState = DubState {
     rev_idx: [0; 4],
     rev_damp: [0.0; 4],
     drone_ph: [0.0, 0.19, 0.47, 0.73],
+    drone_sub_ph: 0.11,
     drone_lfo: 0.0,
+    drone_lfo2: 0.31,
+    drone_drift: 0.0,
+    drone_drift2: 0.43,
+    drone_noise_rng: 0x9E37_79B9,
+    drone_pink: [0.0; 3],
     drone_lp_l: 0.0,
+    drone_bp_l: 0.0,
     drone_lp_r: 0.0,
+    drone_bp_r: 0.0,
+    drone_prev_d1: 0.0,
     drone_level: 0.0,
-    drone_smooth: 0.0,
     drone_root: 0,
     drone_mode: 1,
+    drone_wave: 0.45,
+    drone_sub: 0.28,
+    drone_detune: 0.32,
+    drone_cutoff: 0.42,
+    drone_reso: 0.22,
+    drone_lfo_rate: 0.22,
+    drone_lfo_depth: 0.48,
+    drone_drift_amt: 0.28,
+    drone_xmod: 0.08,
+    drone_noise: 0.08,
+    drone_swell_depth: 0.20,
+    drone_swell_rate: 0.22,
+    drone_drive: 0.08,
+    drone_delay_send: 0.22,
+    drone_rev_send: 0.62,
+    drone_morph_time: 0.35,
+    drone_smooth: 0.0,
+    sm_drone_root_hz: 65.41,
+    sm_drone_ratios: [1.0, 1.4983, 1.503, 2.002],
+    sm_drone_wave: 0.45,
+    sm_drone_sub: 0.28,
+    sm_drone_detune: 0.32,
+    sm_drone_cutoff: 0.42,
+    sm_drone_reso: 0.22,
+    sm_drone_lfo_rate: 0.22,
+    sm_drone_lfo_depth: 0.48,
+    sm_drone_drift: 0.28,
+    sm_drone_xmod: 0.08,
+    sm_drone_noise: 0.08,
+    sm_drone_swell_depth: 0.20,
+    sm_drone_swell_rate: 0.22,
+    sm_drone_drive: 0.08,
+    sm_drone_dly_send: 0.22,
+    sm_drone_rev_send: 0.62,
     fx_drive: 0.0,
     fx_chorus: 0.0,
     fx_crush: 0.0,
@@ -217,6 +309,98 @@ fn soft_clip(x: f32) -> f32 {
     x / (1.0 + if x < 0.0 { -x } else { x })
 }
 
+#[inline(always)]
+fn poly_blep(t: f32, dt: f32) -> f32 {
+    if dt <= 0.0 {
+        return 0.0;
+    }
+    if t < dt {
+        let x = t / dt;
+        x + x - x * x - 1.0
+    } else if t > 1.0 - dt {
+        let x = (t - 1.0) / dt;
+        x * x + x + x + 1.0
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+fn drone_interval_ratios(mode: usize, det_amt: f32) -> [f32; 4] {
+    let spread = det_amt * 0.020; // 0..~35 cents de battement
+    match mode {
+        0 => [0.5, 1.0, 1.0 + spread * 0.7, 2.0 + spread * 0.35], // Sub Oct (Warm Sub)
+        1 => [1.0, 1.4983, 1.4983 + spread, 2.0 + spread * 0.4],  // Fifth (Cathedral / Tanpura)
+        2 => [1.0, 1.4983, 2.0 + spread * 0.5, 2.2449 + spread * 0.6], // Shimmer 9th
+        3 => [0.5, 0.7491, 1.0 + spread * 0.5, 1.4983 - spread * 0.4], // Dark Sub-5th
+        4 => [1.0, 1.1892, 1.4983 + spread * 0.4, 2.0 - spread * 0.3], // Minor 3rd
+        5 => [1.0, 1.3348, 1.4983 + spread * 0.5, 2.0 + spread * 0.4], // Sus4
+        6 => [0.5, 1.0 + spread * 0.35, 1.4983, 2.9966 - spread * 0.3], // Oct+5th
+        _ => [1.0, 1.0 + spread, 1.0 - spread, 2.0 + spread * 0.45], // Unison Choir
+    }
+}
+
+#[inline(always)]
+fn fast_exp2_pos(x: f32) -> f32 {
+    // Approximation rapide et monotone de 2^x pour x dans [0..6] (coupure SVF / LFO)
+    let xc = x.clamp(-2.0, 8.0);
+    let xi = xc as i32;
+    let xf = xc - xi as f32;
+    let frac = 1.0 + xf * (core::f32::consts::LN_2 + xf * (0.240_226 + xf * 0.055_504));
+    let mut base = 1.0f32;
+    if xi >= 0 {
+        for _ in 0..xi {
+            base *= 2.0;
+        }
+    } else {
+        for _ in 0..(-xi) {
+            base *= 0.5;
+        }
+    }
+    base * frac
+}
+
+#[inline(always)]
+fn drone_osc_sample(p: f32, dt: f32, wave: f32) -> f32 {
+    let sin_w = fast_sin(p * TAU);
+    let tri_w = if p < 0.5 {
+        p * 4.0 - 1.0
+    } else {
+        3.0 - p * 4.0
+    };
+    let mut saw = p * 2.0 - 1.0;
+    saw -= poly_blep(p, dt);
+    let pw = 0.32;
+    let mut pulse = if p < pw { 1.0 } else { -1.0 };
+    pulse += poly_blep(p, dt);
+    let mut p2 = p + (1.0 - pw);
+    if p2 >= 1.0 {
+        p2 -= 1.0;
+    }
+    pulse -= poly_blep(p2, dt);
+
+    let w = wave.clamp(0.0, 1.0) * 3.0;
+    if w < 1.0 {
+        sin_w * (1.0 - w) + tri_w * w
+    } else if w < 2.0 {
+        let k = w - 1.0;
+        tri_w * (1.0 - k) + saw * k
+    } else {
+        let k = w - 2.0;
+        saw * (1.0 - k) + pulse * 0.72 * k
+    }
+}
+
+#[inline(always)]
+fn xorshift32(state: &mut u32) -> f32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    ((x as i32) as f32) * (1.0 / 2_147_483_648.0)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn lv_abi_version() -> u32 {
     ABI_VERSION
@@ -242,6 +426,14 @@ pub extern "C" fn lv_init(sample_rate: f32, _block_size: u32) {
         st.write_pos = 0;
         st.rev_idx = [0; 4];
         st.rev_damp = [0.0; 4];
+        st.drone_lp_l = 0.0;
+        st.drone_bp_l = 0.0;
+        st.drone_lp_r = 0.0;
+        st.drone_bp_r = 0.0;
+        st.drone_prev_d1 = 0.0;
+        st.drone_pink = [0.0; 3];
+        st.sm_drone_root_hz = DRONE_ROOTS_HZ[st.drone_root];
+        st.sm_drone_ratios = drone_interval_ratios(st.drone_mode, st.drone_detune);
     }
 }
 
@@ -259,12 +451,28 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
             7 => st.macro_morph = v,
             8 => st.drone_level = v,
             9 => st.drone_root = ((v * 11.0 + 0.5) as usize).min(11),
-            10 => st.drone_mode = ((v * 3.0 + 0.5) as usize).min(3),
+            10 => st.drone_mode = ((v * 7.0 + 0.5) as usize).min(7),
             11 => st.fx_drive = v,
             12 => st.fx_chorus = v,
             13 => st.fx_crush = v,
             14 => st.fx_pump = v,
             15 => st.fx_stutter = v,
+            16 => st.drone_wave = v,
+            17 => st.drone_sub = v,
+            18 => st.drone_detune = v,
+            19 => st.drone_cutoff = v,
+            20 => st.drone_reso = v,
+            21 => st.drone_lfo_rate = v,
+            22 => st.drone_lfo_depth = v,
+            23 => st.drone_drift_amt = v,
+            24 => st.drone_xmod = v,
+            25 => st.drone_noise = v,
+            26 => st.drone_swell_depth = v,
+            27 => st.drone_swell_rate = v,
+            28 => st.drone_drive = v,
+            29 => st.drone_delay_send = v,
+            30 => st.drone_rev_send = v,
+            31 => st.drone_morph_time = v,
             _ => {}
         }
     }
@@ -307,7 +515,7 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             st.sm_crush += (st.fx_crush - st.sm_crush) * sm_a;
             st.sm_pump += (st.fx_pump - st.sm_pump) * sm_a;
 
-            let q = (1.0 - st.sm_reso * 0.85).clamp(0.15, 1.0);
+            let q = (1.0 - st.sm_reso * 0.68).clamp(0.32, 1.0);
             let energy_lift = (st.sm_energy - 0.5) * 0.30;
             let morph = st.sm_morph;
             let dly_wet = st.sm_delay_mix;
@@ -320,20 +528,22 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             let cv = INPUT_BUF[2 * DEFAULT_BLOCK_SIZE + i].clamp(0.0, 1.0);
 
             let cut_norm = (st.sm_cutoff + cv * 0.24 + energy_lift).clamp(0.14, 0.96);
-            let f = (cut_norm * cut_norm * 0.85).clamp(0.018, 0.82);
+            let f = (cut_norm * cut_norm * 0.92).clamp(0.020, 0.88);
+            // SVF Stéréo Mastering suréchantillonné 2x (inconditionnellement stable, zéro sifflement aigu près de Nyquist!)
+            let f_half = (f * 0.5).clamp(0.010, 0.42);
 
-            // 1. SVF Stéréo Mastering (TOUJOURS Low-Pass pleine bande : ne coupe JAMAIS les sub-basses via MORPH !)
-            //    `morph` ajoute de la brillance / présence douce dans le haut-médium (jamais de High-Pass destructeur).
-            let hp_l = in_l - st.lp_l - q * st.bp_l;
-            st.bp_l = (st.bp_l + f * hp_l).clamp(-2.5, 2.5);
-            st.lp_l = (st.lp_l + f * st.bp_l).clamp(-2.5, 2.5);
-            let air_l = st.bp_l * (morph * 0.16);
+            for _ in 0..2 {
+                let hp_l = in_l - st.lp_l - q * st.bp_l;
+                st.bp_l = (st.bp_l + f_half * hp_l).clamp(-2.5, 2.5);
+                st.lp_l = (st.lp_l + f_half * st.bp_l).clamp(-2.5, 2.5);
+
+                let hp_r = in_r - st.lp_r - q * st.bp_r;
+                st.bp_r = (st.bp_r + f_half * hp_r).clamp(-2.5, 2.5);
+                st.lp_r = (st.lp_r + f_half * st.bp_r).clamp(-2.5, 2.5);
+            }
+            let air_l = st.bp_l * (morph * 0.06);
             let filt_l = st.lp_l + air_l;
-
-            let hp_r = in_r - st.lp_r - q * st.bp_r;
-            st.bp_r = (st.bp_r + f * hp_r).clamp(-2.5, 2.5);
-            st.lp_r = (st.lp_r + f * st.bp_r).clamp(-2.5, 2.5);
-            let air_r = st.bp_r * (morph * 0.16);
+            let air_r = st.bp_r * (morph * 0.06);
             let filt_r = st.lp_r + air_r;
 
             // 2. Filtre passe-haut (~180 Hz) sur le send Delay/Reverb :
@@ -343,7 +553,184 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             let wet_src_l = filt_l - st.send_hp_l;
             let wet_src_r = filt_r - st.send_hp_r;
 
-            // Delay Ping-Pong BPM uniquement sur le signal filtré passe-haut
+            // 3. Dual-Drone organique stéréo (Niagara Drift / Sillon) :
+            //    4 oscillateurs PolyBLEP (Drone I + partenaire, Drone II + partenaire),
+            //    Sub-oscillateur -1 oct, Cross-Mod Lyra-8, Bruit rose filtré,
+            //    2 filtres SVF résonants croisés avec respiration opposée,
+            //    Swell BPM, Saturation Tape dédiée, et envois Delay / Reverb indépendants.
+            //    Morph Time (P31) : 0.08 s .. 6.0 s pour des transitions sans clic.
+            let morph_sec = 0.08 + st.drone_morph_time * st.drone_morph_time * 5.92;
+            let dm_a = (1.0 / (morph_sec * st.sample_rate)).clamp(0.000_003, 0.0025);
+            let dlvl_a =
+                (1.0 / ((0.10 + morph_sec * 0.45) * st.sample_rate)).clamp(0.000_01, 0.0025);
+            st.drone_smooth += (st.drone_level - st.drone_smooth) * dlvl_a;
+
+            let target_root_hz = DRONE_ROOTS_HZ[st.drone_root];
+            st.sm_drone_root_hz += (target_root_hz - st.sm_drone_root_hz) * dm_a;
+            let target_ratios = drone_interval_ratios(st.drone_mode, st.sm_drone_detune);
+            for (k, &tr) in target_ratios.iter().enumerate() {
+                st.sm_drone_ratios[k] += (tr - st.sm_drone_ratios[k]) * dm_a;
+            }
+            st.sm_drone_wave += (st.drone_wave - st.sm_drone_wave) * dm_a;
+            st.sm_drone_sub += (st.drone_sub - st.sm_drone_sub) * dm_a;
+            st.sm_drone_detune += (st.drone_detune - st.sm_drone_detune) * dm_a;
+            st.sm_drone_cutoff += (st.drone_cutoff - st.sm_drone_cutoff) * dm_a;
+            st.sm_drone_reso += (st.drone_reso - st.sm_drone_reso) * dm_a;
+            st.sm_drone_lfo_rate += (st.drone_lfo_rate - st.sm_drone_lfo_rate) * dm_a;
+            st.sm_drone_lfo_depth += (st.drone_lfo_depth - st.sm_drone_lfo_depth) * dm_a;
+            st.sm_drone_drift += (st.drone_drift_amt - st.sm_drone_drift) * dm_a;
+            st.sm_drone_xmod += (st.drone_xmod - st.sm_drone_xmod) * dm_a;
+            st.sm_drone_noise += (st.drone_noise - st.sm_drone_noise) * dm_a;
+            st.sm_drone_swell_depth += (st.drone_swell_depth - st.sm_drone_swell_depth) * dm_a;
+            st.sm_drone_swell_rate += (st.drone_swell_rate - st.sm_drone_swell_rate) * dm_a;
+            st.sm_drone_drive += (st.drone_drive - st.sm_drone_drive) * dm_a;
+            st.sm_drone_dly_send += (st.drone_delay_send - st.sm_drone_dly_send) * dm_a;
+            st.sm_drone_rev_send += (st.drone_rev_send - st.sm_drone_rev_send) * dm_a;
+
+            let (drone_l, drone_r, d_dly_send, d_rev_send) = if st.drone_smooth > 1e-4 {
+                let sr = st.sample_rate;
+                let root = st.sm_drone_root_hz;
+
+                // Drift organique lent + usure de bande (2 oscillateurs incommensurables)
+                st.drone_drift += (0.023 + st.sm_drone_drift * 0.095) / sr;
+                if st.drone_drift >= 1.0 {
+                    st.drone_drift -= 1.0;
+                }
+                st.drone_drift2 += (0.041 + st.sm_drone_drift * 0.17) / sr;
+                if st.drone_drift2 >= 1.0 {
+                    st.drone_drift2 -= 1.0;
+                }
+                let d_amt = st.sm_drone_drift * 0.011;
+                let d1 = fast_sin(st.drone_drift * TAU) * d_amt;
+                let d2 = fast_sin(st.drone_drift2 * TAU) * d_amt * 0.72;
+
+                // Cross-Mod FM subtil (Drone I -> hauteur de Drone II, esprit Lyra-8)
+                let xmod_fm = st.drone_prev_d1 * st.sm_drone_xmod * 0.065;
+
+                let det = st.sm_drone_detune * 0.008;
+                let freqs = [
+                    root * st.sm_drone_ratios[0] * (1.0 + d1),
+                    root * st.sm_drone_ratios[1] * (1.0 - d2 + det * 0.6),
+                    root * st.sm_drone_ratios[2] * (1.0 + d2 + xmod_fm - det * 0.5),
+                    root * st.sm_drone_ratios[3] * (1.0 - d1 + xmod_fm * 0.6 + det * 0.8),
+                ];
+
+                let mut v_sig = [0.0f32; 4];
+                for v in 0..4 {
+                    let dt = (freqs[v] / sr).clamp(0.000_05, 0.25);
+                    st.drone_ph[v] += dt;
+                    if st.drone_ph[v] >= 1.0 {
+                        st.drone_ph[v] -= 1.0;
+                    }
+                    // Légère différence de timbre entre Drone I et Drone II
+                    let w_v =
+                        (st.sm_drone_wave + if v >= 2 { 0.08 } else { -0.04 }).clamp(0.0, 1.0);
+                    v_sig[v] = drone_osc_sample(st.drone_ph[v], dt, w_v);
+                }
+
+                // Sub-oscillateur -1 octave chaleureux (sine + triangle)
+                let sub_dt = ((root * 0.5) / sr).clamp(0.000_05, 0.12);
+                st.drone_sub_ph += sub_dt;
+                if st.drone_sub_ph >= 1.0 {
+                    st.drone_sub_ph -= 1.0;
+                }
+                let sub_sin = fast_sin(st.drone_sub_ph * TAU);
+                let sub_tri = if st.drone_sub_ph < 0.5 {
+                    st.drone_sub_ph * 4.0 - 1.0
+                } else {
+                    3.0 - st.drone_sub_ph * 4.0
+                };
+                let sub_sig = (sub_sin * 0.72 + sub_tri * 0.28) * st.sm_drone_sub * 0.58;
+
+                // Bruit rose / brume filtrée 3 pôles (xorshift32 LFSR sans allocation)
+                let white = xorshift32(&mut st.drone_noise_rng);
+                st.drone_pink[0] = 0.997_65 * st.drone_pink[0] + white * 0.099_046;
+                st.drone_pink[1] = 0.963_00 * st.drone_pink[1] + white * 0.296_516;
+                st.drone_pink[2] = 0.570_00 * st.drone_pink[2] + white * 1.052_691;
+                let pink =
+                    (st.drone_pink[0] + st.drone_pink[1] + st.drone_pink[2] + white * 0.1848)
+                        * 0.11
+                        * st.sm_drone_noise;
+
+                // Stéréo Drone I (gauche+centre) / Drone II (droite+centre)
+                let width = 0.22 + st.sm_drone_detune * 0.50;
+                let d1_mix = (v_sig[0] * 0.56 + v_sig[1] * 0.44) * 0.46;
+                let d2_mix = (v_sig[2] * 0.56 + v_sig[3] * 0.44) * 0.46;
+                st.drone_prev_d1 = d1_mix;
+                let mut dl =
+                    d1_mix * (0.5 + width * 0.5) + d2_mix * (0.5 - width * 0.5) + sub_sig + pink;
+                let mut dr = d2_mix * (0.5 + width * 0.5) + d1_mix * (0.5 - width * 0.5) + sub_sig
+                    - pink * 0.85;
+
+                // Double Ultra-LFO opposé (0.02 Hz .. 4.5 Hz, respiration asynchrone Niagara/Lyra)
+                let lfo_hz = 0.02 * fast_exp2_pos(st.sm_drone_lfo_rate * 7.81);
+                st.drone_lfo += lfo_hz / sr;
+                if st.drone_lfo >= 1.0 {
+                    st.drone_lfo -= 1.0;
+                }
+                st.drone_lfo2 += (lfo_hz * 0.64) / sr;
+                if st.drone_lfo2 >= 1.0 {
+                    st.drone_lfo2 -= 1.0;
+                }
+                let lfo_val_l = fast_sin(st.drone_lfo * TAU);
+                let lfo_val_r = -fast_sin(st.drone_lfo2 * TAU);
+
+                // Coupure SVF exponentielle 130 Hz .. 4800 Hz + respiration opposée + drift + cross-mod filtre
+                let base_cut_hz = 130.0 * fast_exp2_pos(st.sm_drone_cutoff * 5.20);
+                let mod_l = fast_exp2_pos(lfo_val_l * st.sm_drone_lfo_depth * 1.45 + d1 * 20.0);
+                let mod_r = fast_exp2_pos(
+                    lfo_val_r * st.sm_drone_lfo_depth * 1.45 - d2 * 20.0
+                        + st.drone_prev_d1 * st.sm_drone_xmod * 1.35,
+                );
+                let fc_l = (base_cut_hz * mod_l).clamp(85.0, 7200.0);
+                let fc_r = (base_cut_hz * mod_r).clamp(85.0, 7200.0);
+
+                // Filtres SVF 2x suréchantillonnés avec soft-clip bandpass (résonance chantante stable)
+                let f_l = (PI * fc_l / sr).clamp(0.005, 0.42);
+                let f_r = (PI * fc_r / sr).clamp(0.005, 0.42);
+                let dq = (1.15 - st.sm_drone_reso * 0.90).clamp(0.22, 1.15);
+                for _ in 0..2 {
+                    let hp_l = dl - st.drone_lp_l - dq * st.drone_bp_l;
+                    st.drone_bp_l = soft_clip((st.drone_bp_l + f_l * hp_l) * 0.92) * 1.08;
+                    st.drone_lp_l = (st.drone_lp_l + f_l * st.drone_bp_l).clamp(-2.5, 2.5);
+
+                    let hp_r = dr - st.drone_lp_r - dq * st.drone_bp_r;
+                    st.drone_bp_r = soft_clip((st.drone_bp_r + f_r * hp_r) * 0.92) * 1.08;
+                    st.drone_lp_r = (st.drone_lp_r + f_r * st.drone_bp_r).clamp(-2.5, 2.5);
+                }
+                dl = st.drone_lp_l;
+                dr = st.drone_lp_r;
+
+                // Saturation Tape dédiée du Drone (avec compensation de gain)
+                if st.sm_drone_drive > 0.005 {
+                    let drv = 1.0 + st.sm_drone_drive * 3.8;
+                    let comp = 1.0 / (1.0 + st.sm_drone_drive * 0.55);
+                    dl = soft_clip(dl * drv) * comp;
+                    dr = soft_clip(dr * drv) * comp;
+                }
+
+                // Niagara Swell : respiration d'amplitude synchronisée au BPM (16 mesures -> 1/2 temps)
+                let swell_beats = 64.0 * fast_exp2_pos(-st.sm_drone_swell_rate * 7.0);
+                let swell_samples = (beat_samples * swell_beats).max(128.0);
+                let swell_phase = (((sample_pos + i as u64) as f32) / swell_samples) % 1.0;
+                let swell_env =
+                    1.0 - st.sm_drone_swell_depth * 0.425 * (1.0 + fast_sin(swell_phase * TAU));
+
+                // Ducking léger sur Club Pump pour coller au kick des morceaux club
+                let drone_duck = if st.sm_pump > 0.05 {
+                    let bp = (((sample_pos + i as u64) as f32) / beat_samples) % 1.0;
+                    let curve = (bp * 2.2).clamp(0.0, 1.0);
+                    1.0 - st.sm_pump * 0.45 * (1.0 - curve * curve)
+                } else {
+                    1.0
+                };
+                let g = st.drone_smooth * 0.95 * swell_env * drone_duck;
+                (dl * g, dr * g, st.sm_drone_dly_send, st.sm_drone_rev_send)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+
+            // Delay Ping-Pong BPM alimenté par le master passe-haut + send Delay dédié du Drone
             let read_l = (st.write_pos.wrapping_sub(dly_l_samples)) & DELAY_MASK;
             let read_r = (st.write_pos.wrapping_sub(dly_r_samples)) & DELAY_MASK;
             let tap_l = DELAY_L[read_l];
@@ -352,14 +739,16 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             st.damp_l += (tap_r - st.damp_l) * 0.30;
             st.damp_r += (tap_l - st.damp_r) * 0.30;
 
-            DELAY_L[st.write_pos] = soft_clip(wet_src_l + st.damp_l * dly_fb);
-            DELAY_R[st.write_pos] = soft_clip(wet_src_r + st.damp_r * dly_fb);
+            DELAY_L[st.write_pos] =
+                soft_clip(wet_src_l + drone_l * d_dly_send + st.damp_l * dly_fb);
+            DELAY_R[st.write_pos] =
+                soft_clip(wet_src_r + drone_r * d_dly_send + st.damp_r * dly_fb);
             st.write_pos = (st.write_pos + 1) & DELAY_MASK;
 
             let post_dly_l = filt_l + tap_l * dly_wet;
             let post_dly_r = filt_r + tap_r * dly_wet;
 
-            // 3. Reverb FDN 4 lignes (alimentée par le send passe-haut + queue de delay)
+            // 4. Reverb FDN 4 lignes (alimentée par le send passe-haut + queue de delay + send Reverb dédié du Drone)
             let d0 = REV_0[st.rev_idx[0]];
             let d1 = REV_1[st.rev_idx[1]];
             let d2 = REV_2[st.rev_idx[2]];
@@ -380,52 +769,8 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             let fb2 = 0.5 * (a + b - c - d) * rev_fb;
             let fb3 = 0.5 * (a - b - c + d) * rev_fb;
 
-            // 4. Drone de fond organique stéréo (façon Sillon) — lissage doux 200 ms anti-clic
-            st.drone_smooth += (st.drone_level - st.drone_smooth) * 0.00025;
-            let (drone_l, drone_r) = if st.drone_smooth > 1e-4 {
-                let sr = st.sample_rate;
-                let root = DRONE_ROOTS_HZ[st.drone_root];
-                let (r0, r1, r2, r3, cut_hz) = match st.drone_mode {
-                    0 => (root * 0.5, root, root * 1.003, root * 2.0, 420.0), // Warm Sub
-                    1 => (root, root * 1.498, root * 1.503, root * 2.0, 780.0), // Fifth Drone
-                    2 => (root, root * 1.498, root * 2.004, root * 2.245, 1350.0), // Shimmer 9th
-                    _ => (root * 0.5, root * 0.749, root * 1.002, root * 1.498, 320.0), // Dark Sub-5th
-                };
-                let freqs = [r0, r1, r2, r3];
-                let mut dl = 0.0f32;
-                let mut dr = 0.0f32;
-                for v in 0..4 {
-                    st.drone_ph[v] += freqs[v] / sr;
-                    if st.drone_ph[v] >= 1.0 {
-                        st.drone_ph[v] -= 1.0;
-                    }
-                    let p = st.drone_ph[v];
-                    let s = fast_sin(p * TAU) * 0.7
-                        + (if p < 0.5 {
-                            p * 4.0 - 1.0
-                        } else {
-                            3.0 - p * 4.0
-                        }) * 0.3;
-                    let pan = 0.25 + (v as f32) * 0.16;
-                    dl += s * (1.0 - pan);
-                    dr += s * pan;
-                }
-                st.drone_lfo += 0.09 / sr;
-                if st.drone_lfo >= 1.0 {
-                    st.drone_lfo -= 1.0;
-                }
-                let lfo = 0.65 + 0.35 * fast_sin(st.drone_lfo * TAU);
-                let fc = (TAU * (cut_hz * lfo) / sr).clamp(0.008, 0.45);
-                st.drone_lp_l += fc * (dl * 0.26 - st.drone_lp_l);
-                st.drone_lp_r += fc * (dr * 0.26 - st.drone_lp_r);
-                let g = st.drone_smooth * 0.58;
-                (st.drone_lp_l * g, st.drone_lp_r * g)
-            } else {
-                (0.0, 0.0)
-            };
-
-            let rev_in_l = (wet_src_l + tap_l * 0.4 + drone_l * 0.45) * 0.32;
-            let rev_in_r = (wet_src_r + tap_r * 0.4 + drone_r * 0.45) * 0.32;
+            let rev_in_l = (wet_src_l + tap_l * 0.4 + drone_l * d_rev_send) * 0.32;
+            let rev_in_r = (wet_src_r + tap_r * 0.4 + drone_r * d_rev_send) * 0.32;
             REV_0[st.rev_idx[0]] = soft_clip(fb0 + rev_in_l);
             REV_1[st.rev_idx[1]] = soft_clip(fb1 + rev_in_r);
             REV_2[st.rev_idx[2]] = soft_clip(fb2 + rev_in_l);
@@ -445,7 +790,7 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             // 4b. Sub-Bass Low-Shelf Mono (< 105 Hz, style Pultec) : assise profonde et tendue au centre
             let mono_dry = 0.5 * (filt_l + filt_r);
             st.sub_lp += (mono_dry - st.sub_lp) * 0.0135;
-            let sub_warm = soft_clip(st.sub_lp * 1.45) * 0.44;
+            let sub_warm = soft_clip(st.sub_lp * 1.22) * 0.22;
             out_l += sub_warm;
             out_r += sub_warm;
 

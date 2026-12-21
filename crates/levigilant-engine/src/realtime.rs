@@ -63,13 +63,22 @@ pub enum AudioCommand {
     SetSamplerGain(f32),
     /// Active/règle le compresseur & punch parallèle Drum Bus sur le Sampler WAV (0.0..=1.0).
     SetSamplerPunch(f32),
-    /// Programme le séquenceur RT-accurate (précision sample-block, zéro jitter UI) des 4 slots WAV.
+    /// Programme le séquenceur RT-accurate (précision sample-block, zéro jitter UI) des 4 slots WAV (1..=4 mesures).
     SetSamplerSequencer {
-        masks: [u16; crate::sampler::MAX_SAMPLE_SLOTS],
+        masks: [[u16; 4]; crate::sampler::MAX_SAMPLE_SLOTS],
+        pattern_bars: u8,
         swing: f32,
         meter_7_8: bool,
         muted: bool,
         metal_mode: bool,
+    },
+    /// Programme les patterns multi-mesures (1..=4 mesures) du séquenceur clock-logic (zéro allocation RT).
+    SetClockPatternBars {
+        kick: [u16; 4],
+        snare: [u16; 4],
+        hat: [u16; 4],
+        melody: [[u8; 16]; 4],
+        pattern_bars: u8,
     },
     /// Filtre DJ bipolaire (-1.0 = HPF, 0.0 = bypass, +1.0 = LPF) façon DJM/RMX-1000.
     SetDjFilter(f32),
@@ -85,12 +94,240 @@ pub enum AudioCommand {
         out_ms: f32,
         in_ms: f32,
     },
+    /// Règle les FX d'insert dédiés d'un bus individuel (`0=LEAD, 1=CHORDS, 2=DRUMS, 3=SAMPLER`).
+    SetTrackFx {
+        bus: u8,
+        params: TrackFxParams,
+    },
+}
+
+/// Paramètres d'effets d'insert par piste (zéro allocation sur le thread RT).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TrackFxParams {
+    pub bypass: bool,
+    /// Filtre bipolaire : `-1.0` HPF .. `0.0` neutre .. `+1.0` LPF.
+    pub filter: f32,
+    pub reso: f32,
+    pub drive: f32,
+    pub mod_fx: f32,
+    pub crush: f32,
+    pub delay: f32,
+    pub gate: f32,
+    pub wet: f32,
+}
+
+impl Default for TrackFxParams {
+    fn default() -> Self {
+        Self {
+            bypass: false,
+            filter: 0.0,
+            reso: 0.0,
+            drive: 0.0,
+            mod_fx: 0.0,
+            crush: 0.0,
+            delay: 0.0,
+            gate: 0.0,
+            wet: 1.0,
+        }
+    }
+}
+
+impl TrackFxParams {
+    pub fn is_active(&self) -> bool {
+        !self.bypass
+            && (self.filter.abs() > 0.02
+                || self.drive > 0.01
+                || self.mod_fx > 0.01
+                || self.crush > 0.01
+                || self.delay > 0.01
+                || self.gate > 0.01)
+    }
+}
+
+const TFX_DELAY_LEN: usize = 16_384;
+const TFX_DELAY_MASK: usize = TFX_DELAY_LEN - 1;
+const TFX_CHOR_LEN: usize = 1024;
+const TFX_CHOR_MASK: usize = TFX_CHOR_LEN - 1;
+
+struct TrackInsertFx {
+    params: TrackFxParams,
+    lp_l: f32,
+    bp_l: f32,
+    lp_r: f32,
+    bp_r: f32,
+    hp_l: f32,
+    hp_r: f32,
+    dly_l: [f32; TFX_DELAY_LEN],
+    dly_r: [f32; TFX_DELAY_LEN],
+    dly_pos: usize,
+    chor_l: [f32; TFX_CHOR_LEN],
+    chor_r: [f32; TFX_CHOR_LEN],
+    chor_pos: usize,
+    chor_lfo: f32,
+    crush_cnt: f32,
+    crush_l: f32,
+    crush_r: f32,
+}
+
+impl TrackInsertFx {
+    fn new() -> Self {
+        Self {
+            params: TrackFxParams::default(),
+            lp_l: 0.0,
+            bp_l: 0.0,
+            lp_r: 0.0,
+            bp_r: 0.0,
+            hp_l: 0.0,
+            hp_r: 0.0,
+            dly_l: [0.0; TFX_DELAY_LEN],
+            dly_r: [0.0; TFX_DELAY_LEN],
+            dly_pos: 0,
+            chor_l: [0.0; TFX_CHOR_LEN],
+            chor_r: [0.0; TFX_CHOR_LEN],
+            chor_pos: 0,
+            chor_lfo: 0.0,
+            crush_cnt: 0.0,
+            crush_l: 0.0,
+            crush_r: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn soft(x: f32) -> f32 {
+        x / (1.0 + x.abs())
+    }
+
+    fn process_block(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sample_rate: f32,
+        bpm: f32,
+        sample_pos: u64,
+    ) {
+        if !self.params.is_active() {
+            return;
+        }
+        let n = left.len().min(right.len());
+        let p = self.params;
+        let beat_samples = (sample_rate * 60.0 / bpm.clamp(40.0, 260.0)).max(128.0);
+        let dly_l_off = ((beat_samples * 0.75) as usize).clamp(32, TFX_DELAY_LEN - 2);
+        let dly_r_off = ((beat_samples * 0.50) as usize).clamp(32, TFX_DELAY_LEN - 2);
+        let wet = p.wet.clamp(0.0, 1.0);
+        let dry = 1.0 - wet;
+
+        for i in 0..n {
+            let in_l = if left[i].is_finite() { left[i] } else { 0.0 };
+            let in_r = if right[i].is_finite() { right[i] } else { 0.0 };
+            let mut l = in_l;
+            let mut r = in_r;
+
+            // 1. Bipolar resonant SVF filter (HPF < 0 < LPF)
+            if p.filter.abs() > 0.02 {
+                if p.filter > 0.0 {
+                    let amt = p.filter.clamp(0.0, 1.0);
+                    let cut_hz = 12_000.0 * (1.0 - amt * 0.96).powi(3) + 120.0;
+                    let f = (core::f32::consts::PI * cut_hz / sample_rate).clamp(0.008, 0.42);
+                    let q = (1.05 - p.reso.clamp(0.0, 1.0) * 0.78).clamp(0.24, 1.05);
+                    for _ in 0..2 {
+                        let hp_l = l - self.lp_l - q * self.bp_l;
+                        self.bp_l = (self.bp_l + f * hp_l).clamp(-2.5, 2.5);
+                        self.lp_l = (self.lp_l + f * self.bp_l).clamp(-2.5, 2.5);
+                        let hp_r = r - self.lp_r - q * self.bp_r;
+                        self.bp_r = (self.bp_r + f * hp_r).clamp(-2.5, 2.5);
+                        self.lp_r = (self.lp_r + f * self.bp_r).clamp(-2.5, 2.5);
+                    }
+                    let mix = (amt * 8.0).min(1.0);
+                    l = l * (1.0 - mix) + self.lp_l * mix;
+                    r = r * (1.0 - mix) + self.lp_r * mix;
+                } else {
+                    let amt = (-p.filter).clamp(0.0, 1.0);
+                    let cut_hz = 55.0 + amt * amt * 4200.0;
+                    let fc = (core::f32::consts::TAU * cut_hz / sample_rate).clamp(0.005, 0.65);
+                    self.hp_l += fc * (l - self.hp_l);
+                    self.hp_r += fc * (r - self.hp_r);
+                    let mix = (amt * 8.0).min(1.0);
+                    l -= self.hp_l * mix;
+                    r -= self.hp_r * mix;
+                }
+            }
+
+            // 2. Warm Tube Drive
+            if p.drive > 0.01 {
+                let g = 1.0 + p.drive * 4.5;
+                let comp = 1.0 / (1.0 + p.drive * 0.52);
+                l = Self::soft(l * g) * comp;
+                r = Self::soft(r * g) * comp;
+            }
+
+            // 3. Stereo Chorus / Flanger
+            self.chor_l[self.chor_pos] = l;
+            self.chor_r[self.chor_pos] = r;
+            if p.mod_fx > 0.01 {
+                self.chor_lfo += (0.42 + p.mod_fx * 1.4) / sample_rate;
+                if self.chor_lfo >= 1.0 {
+                    self.chor_lfo -= 1.0;
+                }
+                let s_l = (self.chor_lfo * core::f32::consts::TAU).sin();
+                let s_r = ((self.chor_lfo + 0.25) * core::f32::consts::TAU).sin();
+                let ol = (220.0 + s_l * 110.0) as usize;
+                let or_i = (260.0 + s_r * 110.0) as usize;
+                let cl = self.chor_l[self.chor_pos.wrapping_sub(ol) & TFX_CHOR_MASK];
+                let cr = self.chor_r[self.chor_pos.wrapping_sub(or_i) & TFX_CHOR_MASK];
+                let m = p.mod_fx * 0.58;
+                l = l * (1.0 - m * 0.35) + cl * m;
+                r = r * (1.0 - m * 0.35) + cr * m;
+            }
+            self.chor_pos = (self.chor_pos + 1) & TFX_CHOR_MASK;
+
+            // 4. Lo-Fi Bit / SR Crush
+            if p.crush > 0.01 {
+                let hold = 1.0 + p.crush * 14.0;
+                self.crush_cnt += 1.0;
+                if self.crush_cnt >= hold {
+                    self.crush_cnt = 0.0;
+                    let steps = 4.0 + (1.0 - p.crush) * 44.0;
+                    self.crush_l = ((l * steps) as i32 as f32) / steps;
+                    self.crush_r = ((r * steps) as i32 as f32) / steps;
+                }
+                let m = p.crush.clamp(0.0, 0.88);
+                l = l * (1.0 - m) + self.crush_l * m;
+                r = r * (1.0 - m) + self.crush_r * m;
+            }
+
+            // 5. BPM-Synced Stereo Slap / Dub Echo
+            let tap_l = self.dly_l[self.dly_pos.wrapping_sub(dly_l_off) & TFX_DELAY_MASK];
+            let tap_r = self.dly_r[self.dly_pos.wrapping_sub(dly_r_off) & TFX_DELAY_MASK];
+            let fb = (0.28 + p.delay * 0.48).clamp(0.20, 0.76);
+            self.dly_l[self.dly_pos] = Self::soft(l + tap_r * fb);
+            self.dly_r[self.dly_pos] = Self::soft(r + tap_l * fb);
+            self.dly_pos = (self.dly_pos + 1) & TFX_DELAY_MASK;
+            if p.delay > 0.01 {
+                l += tap_l * p.delay * 0.68;
+                r += tap_r * p.delay * 0.68;
+            }
+
+            // 6. BPM-Synced Rhythmic Trance Gate / Auto-Pan Tremolo
+            if p.gate > 0.01 {
+                let g_phase = (((sample_pos + i as u64) as f32) / (beat_samples * 0.5)) % 1.0;
+                let shape = if g_phase < 0.46 { 1.0 } else { 0.14 };
+                let g = 1.0 - p.gate * (1.0 - shape);
+                l *= g;
+                r *= g;
+            }
+
+            left[i] = (in_l * dry + l * wet).clamp(-2.0, 2.0);
+            right[i] = (in_r * dry + r * wet).clamp(-2.0, 2.0);
+        }
+    }
 }
 
 /// Bloc de télémétrie poussé du thread audio vers l'UI / contrôleurs (lock-free).
 #[derive(Clone, Copy, Debug)]
 pub struct TelemetryBlock {
     pub samples: [f32; DEFAULT_BLOCK_SIZE],
+    pub samples_l: [f32; DEFAULT_BLOCK_SIZE],
+    pub samples_r: [f32; DEFAULT_BLOCK_SIZE],
     pub valid_len: usize,
     pub peak: f32,
     pub rms: f32,
@@ -113,6 +350,8 @@ impl Default for TelemetryBlock {
     fn default() -> Self {
         Self {
             samples: [0.0; DEFAULT_BLOCK_SIZE],
+            samples_l: [0.0; DEFAULT_BLOCK_SIZE],
+            samples_r: [0.0; DEFAULT_BLOCK_SIZE],
             valid_len: DEFAULT_BLOCK_SIZE,
             peak: 0.0,
             rms: 0.0,
@@ -244,6 +483,7 @@ struct MasterPerformFx {
     trans_target: f32,
     trans_step: f32,
     trans_rise_ms: f32,
+    trans_zero_hold: u32,
 }
 
 impl MasterPerformFx {
@@ -265,12 +505,16 @@ impl MasterPerformFx {
             trans_target: 1.0,
             trans_step: 0.0,
             trans_rise_ms: 0.0,
+            trans_zero_hold: 0,
         }
     }
 
     fn set_fade(&mut self, target: f32, ms: f32, sample_rate: f32) {
         self.trans_target = target.clamp(0.0, 1.0);
         self.trans_rise_ms = 0.0;
+        if self.trans_target > 0.5 {
+            self.trans_zero_hold = 0;
+        }
         let samples = (ms.max(4.0) * 0.001 * sample_rate).max(1.0);
         self.trans_step = 1.0 / samples;
     }
@@ -352,6 +596,17 @@ impl MasterPerformFx {
                 }
             }
         }
+        // Watchdog anti-silence : si la transition reste bloquée à 0 plus de 550 ms sans remontée,
+        // ramène automatiquement le gain maître en fondu doux vers 1.0.
+        if self.trans_target <= 0.001 && self.trans_gain <= 0.002 && self.trans_rise_ms == 0.0 {
+            self.trans_zero_hold = self.trans_zero_hold.saturating_add(1);
+            if self.trans_zero_hold >= (0.55 * sample_rate) as u32 {
+                self.trans_zero_hold = 0;
+                self.set_fade(1.0, 90.0, sample_rate);
+            }
+        } else {
+            self.trans_zero_hold = 0;
+        }
         if self.trans_gain < 0.9999 {
             let g = self.trans_gain.clamp(0.0, 1.0);
             let s = g * g * (3.0 - 2.0 * g);
@@ -389,13 +644,21 @@ pub struct RealtimeCore {
     safety_l: SafetyStage,
     safety_r: SafetyStage,
     sampler: SamplerCore,
-    sampler_masks: [u16; crate::sampler::MAX_SAMPLE_SLOTS],
+    sampler_masks: [[u16; 4]; crate::sampler::MAX_SAMPLE_SLOTS],
+    pattern_bars: u8,
+    clock_kick_bars: [u16; 4],
+    clock_snare_bars: [u16; 4],
+    clock_hat_bars: [u16; 4],
+    clock_melody_bars: [[u8; 16]; 4],
+    has_clock_pattern_bars: bool,
+    last_rt_pat_bar: usize,
     sampler_swing: f32,
     sampler_meter_7_8: bool,
     sampler_seq_muted: bool,
     sampler_metal_mode: bool,
     last_sampler_total_step: u64,
     master_fx: Box<MasterPerformFx>,
+    track_fx: Box<[TrackInsertFx; 4]>,
 
     // Buffers pré-alloués pour l'évaluation du graphe (jamais d'allocation sur le thread RT)
     node_inputs: [[[f32; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
@@ -437,13 +700,26 @@ impl RealtimeCore {
             safety_l: SafetyStage::new(),
             safety_r: SafetyStage::new(),
             sampler: SamplerCore::new(),
-            sampler_masks: [0; crate::sampler::MAX_SAMPLE_SLOTS],
+            sampler_masks: [[0; 4]; crate::sampler::MAX_SAMPLE_SLOTS],
+            pattern_bars: 1,
+            clock_kick_bars: [0; 4],
+            clock_snare_bars: [0; 4],
+            clock_hat_bars: [0; 4],
+            clock_melody_bars: [[0; 16]; 4],
+            has_clock_pattern_bars: false,
+            last_rt_pat_bar: usize::MAX,
             sampler_swing: 0.0,
             sampler_meter_7_8: false,
             sampler_seq_muted: false,
             sampler_metal_mode: false,
             last_sampler_total_step: u64::MAX,
             master_fx: Box::new(MasterPerformFx::new()),
+            track_fx: Box::new([
+                TrackInsertFx::new(),
+                TrackInsertFx::new(),
+                TrackInsertFx::new(),
+                TrackInsertFx::new(),
+            ]),
             node_inputs: [[[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
             node_outputs: [[[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS]; MAX_NODES],
             scratch_new: [[0.0; DEFAULT_BLOCK_SIZE]; MAX_CHANNELS],
@@ -768,16 +1044,33 @@ impl RealtimeCore {
                 }
                 AudioCommand::SetSamplerSequencer {
                     masks,
+                    pattern_bars,
                     swing,
                     meter_7_8,
                     muted,
                     metal_mode,
                 } => {
                     self.sampler_masks = masks;
+                    self.pattern_bars = pattern_bars.clamp(1, 4);
                     self.sampler_swing = swing.clamp(0.0, 1.0);
                     self.sampler_meter_7_8 = meter_7_8;
                     self.sampler_seq_muted = muted;
                     self.sampler_metal_mode = metal_mode;
+                }
+                AudioCommand::SetClockPatternBars {
+                    kick,
+                    snare,
+                    hat,
+                    melody,
+                    pattern_bars,
+                } => {
+                    self.clock_kick_bars = kick;
+                    self.clock_snare_bars = snare;
+                    self.clock_hat_bars = hat;
+                    self.clock_melody_bars = melody;
+                    self.pattern_bars = pattern_bars.clamp(1, 4);
+                    self.has_clock_pattern_bars = true;
+                    self.last_rt_pat_bar = usize::MAX;
                 }
                 AudioCommand::SetDjFilter(v) => {
                     self.master_fx.dj_filter = v.clamp(-1.0, 1.0);
@@ -790,6 +1083,12 @@ impl RealtimeCore {
                 }
                 AudioCommand::TransitionDip { out_ms, in_ms } => {
                     self.master_fx.trigger_dip(out_ms, in_ms, self.sample_rate);
+                }
+                AudioCommand::SetTrackFx { bus, params } => {
+                    let b = bus as usize;
+                    if b < 4 {
+                        self.track_fx[b].params = params;
+                    }
                 }
                 AudioCommand::SetNodeParam { node, index, value } => {
                     let idx = node.0 as usize;
@@ -853,13 +1152,54 @@ impl RealtimeCore {
             out_l[..n].fill(0.0);
             out_r[..n].fill(0.0);
             self.node_peaks.fill(0.0);
-            self.push_telemetry(&out_l[..n], false, beat_phase, bar_index, step_16);
+            self.push_telemetry(
+                &out_l[..n],
+                &out_r[..n],
+                false,
+                beat_phase,
+                bar_index,
+                step_16,
+            );
             return;
         }
 
         for node_in in &mut self.node_inputs {
             for ch in node_in.iter_mut() {
                 ch[..n].fill(0.0);
+            }
+        }
+
+        // Calcul sample-accurate de la mesure active (1..=4) AVANT d'évaluer le DAG (Node 0 clock-logic!)
+        let sr_f64 = self.sample_rate.max(8_000.0) as f64;
+        let samples_per_step = (sr_f64 * 60.0 / active_bpm as f64) / 4.0;
+        let raw_step_f = (self.sample_pos as f64) / samples_per_step;
+        let pair_idx = (raw_step_f * 0.5) as u64;
+        let pair_frac = (raw_step_f * 0.5) - (pair_idx as f64);
+        let split = 0.5 + (self.sampler_swing as f64) * 0.17;
+        let sub_step = if pair_frac < split { 0u64 } else { 1u64 };
+        let total_steps = pair_idx * 2 + sub_step;
+        let loop_len = if self.sampler_meter_7_8 { 14u64 } else { 16u64 };
+        let pat_bars = self.pattern_bars.clamp(1, 4) as u64;
+        let pat_bar = ((total_steps / loop_len) % pat_bars) as usize;
+
+        if self.has_clock_pattern_bars && pat_bar != self.last_rt_pat_bar {
+            self.last_rt_pat_bar = pat_bar;
+            self.nodes[0].set_param(8, self.clock_kick_bars[pat_bar] as f32 / 65535.0);
+            self.nodes[0].set_param(9, self.clock_snare_bars[pat_bar] as f32 / 65535.0);
+            self.nodes[0].set_param(10, self.clock_hat_bars[pat_bar] as f32 / 65535.0);
+            let any_mel = self
+                .clock_melody_bars
+                .iter()
+                .take(pat_bars as usize)
+                .any(|bar| bar.iter().any(|&m| m >= 24));
+            if any_mel {
+                self.nodes[0].set_param(14, 1.0);
+                for (step, &midi) in self.clock_melody_bars[pat_bar].iter().enumerate() {
+                    if midi >= 24 {
+                        let packed = (step * 128 + midi as usize) as f32 / 2048.0;
+                        self.nodes[0].set_param(14, packed.clamp(0.001, 0.998));
+                    }
+                }
             }
         }
 
@@ -949,6 +1289,18 @@ impl RealtimeCore {
                 }
             }
 
+            // FX d'insert dédiés par piste : LEAD (N1->bus 0), CHORDS (N2->bus 1), DRUMS (N3->bus 2)
+            if (1..=3).contains(&node_idx) && self.track_fx[node_idx - 1].params.is_active() {
+                let (ch0, rest) = self.node_outputs[node_idx].split_at_mut(1);
+                self.track_fx[node_idx - 1].process_block(
+                    &mut ch0[0][..n],
+                    &mut rest[0][..n],
+                    self.sample_rate,
+                    self.bpm_smooth,
+                    self.sample_pos,
+                );
+            }
+
             let mut n_peak = 0.0f32;
             for &s in &self.node_outputs[node_idx][0][..n] {
                 n_peak = n_peak.max(s.abs());
@@ -956,88 +1308,92 @@ impl RealtimeCore {
             self.node_peaks[node_idx] = n_peak;
         }
 
-        // Séquenceur RT-accurate des 4 slots WAV (précision sample-block ~2 ms, zéro jitter 60 Hz !)
-        if !self.sampler_seq_muted {
-            let sr_f64 = self.sample_rate.max(8_000.0) as f64;
-            let samples_per_step = (sr_f64 * 60.0 / active_bpm as f64) / 4.0;
-            let raw_step_f = (self.sample_pos as f64) / samples_per_step;
-            let pair_idx = (raw_step_f * 0.5) as u64;
-            let pair_frac = (raw_step_f * 0.5) - (pair_idx as f64);
-            let split = 0.5 + (self.sampler_swing as f64) * 0.17;
-            let sub_step = if pair_frac < split { 0u64 } else { 1u64 };
-            let total_steps = pair_idx * 2 + sub_step;
-            if total_steps != self.last_sampler_total_step {
-                self.last_sampler_total_step = total_steps;
-                let loop_len = if self.sampler_meter_7_8 { 14u64 } else { 16u64 };
-                let s16 = (total_steps % loop_len) as usize;
-                let bar = ((total_steps / loop_len) % 4) as usize;
-                let bit = 1u16 << (s16 & 15);
-                let prev_bit = 1u16 << (s16.wrapping_sub(1) & 15);
+        // Séquenceur RT-accurate des 4 slots WAV (précision sample-block ~2 ms, zéro jitter 60 Hz, 1..=4 mesures !)
+        if !self.sampler_seq_muted && total_steps != self.last_sampler_total_step {
+            self.last_sampler_total_step = total_steps;
+            let s16 = (total_steps % loop_len) as usize;
+            let bar = ((total_steps / loop_len) % 4) as usize;
+            let bit = 1u16 << (s16 & 15);
+            let prev_bit = 1u16 << (s16.wrapping_sub(1) & 15);
 
-                for s in 0..crate::sampler::MAX_SAMPLE_SLOTS {
-                    let mut fire = (self.sampler_masks[s] & bit) != 0;
-                    let vel = if self.sampler_metal_mode {
-                        match s {
-                            0 => {
-                                // Kick : alternance pied D/G sur double-pédale
-                                let is_consec = (self.sampler_masks[0] & prev_bit) != 0;
-                                if is_consec && (s16 & 1) == 1 {
-                                    0.84
-                                } else {
-                                    1.10
-                                }
-                            }
-                            1 => {
-                                // Snare : claque studio + fill Metalcore/Slipknot en fin de 4e mesure (bar 3, pas 13-15)
-                                if bar == 3 && (s16 == 13 || s16 == 15) {
-                                    fire = true;
-                                    if s16 == 15 { 1.12 } else { 0.82 }
-                                } else {
-                                    1.15
-                                }
-                            }
-                            2 => {
-                                // Hats / Ride : assis proprement derrière guitares & caisse claire
-                                if (s16 & 3) == 0 { 0.42 } else { 0.28 }
-                            }
-                            _ => {
-                                // Crash / China : accent contrôlé (jamais envahissant)
-                                if bar == 0 && s16 == 0 {
-                                    fire = true;
-                                    0.44
-                                } else {
-                                    0.32
-                                }
+            for s in 0..crate::sampler::MAX_SAMPLE_SLOTS {
+                let mut fire = (self.sampler_masks[s][pat_bar] & bit) != 0;
+                let vel = if self.sampler_metal_mode {
+                    match s {
+                        0 => {
+                            // Kick : alternance pied D/G sur double-pédale
+                            let is_consec = (self.sampler_masks[0][pat_bar] & prev_bit) != 0;
+                            if is_consec && (s16 & 1) == 1 {
+                                0.84
+                            } else {
+                                1.10
                             }
                         }
-                    } else {
-                        match s {
-                            0 => 1.00,
-                            1 => 0.96,
-                            2 => {
-                                if (s16 & 1) == 0 {
-                                    0.46
-                                } else {
-                                    0.32
-                                }
+                        1 => {
+                            // Snare : claque studio + fill Metalcore/Slipknot en fin de 4e mesure (bar 3, pas 13-15)
+                            if bar == 3 && (s16 == 13 || s16 == 15) {
+                                fire = true;
+                                if s16 == 15 { 1.12 } else { 0.82 }
+                            } else {
+                                1.15
                             }
-                            _ => 0.42,
                         }
-                    };
-                    if fire {
-                        self.sampler.trigger(s, vel);
+                        2 => {
+                            // Hats / Ride : assis proprement derrière guitares & caisse claire
+                            if (s16 & 3) == 0 { 0.42 } else { 0.28 }
+                        }
+                        _ => {
+                            // Crash / China : accent contrôlé (jamais envahissant)
+                            if bar == 0 && s16 == 0 {
+                                fire = true;
+                                0.44
+                            } else {
+                                0.32
+                            }
+                        }
                     }
+                } else {
+                    match s {
+                        0 => 1.00,
+                        1 => 0.96,
+                        2 => {
+                            if (s16 & 1) == 0 {
+                                0.46
+                            } else {
+                                0.32
+                            }
+                        }
+                        _ => 0.42,
+                    }
+                };
+                if fire {
+                    self.sampler.trigger(s, vel);
                 }
             }
         }
 
-        // Mixage additif du Sampler WAV 4-slots (zéro allocation) avant le limiteur maître
+        // Mixage additif du Sampler WAV 4-slots + Insert FX dédié (bus 3) avant le limiteur maître
         let mut mix_l = [0.0f32; DEFAULT_BLOCK_SIZE];
         let mut mix_r = [0.0f32; DEFAULT_BLOCK_SIZE];
         mix_l[..n].copy_from_slice(&self.node_outputs[self.output_node][0][..n]);
         mix_r[..n].copy_from_slice(&self.node_outputs[self.output_node][1][..n]);
+        let mut smpl_l = [0.0f32; DEFAULT_BLOCK_SIZE];
+        let mut smpl_r = [0.0f32; DEFAULT_BLOCK_SIZE];
         self.sampler
-            .render_add(&mut mix_l[..n], &mut mix_r[..n], self.sample_rate);
+            .render_add(&mut smpl_l[..n], &mut smpl_r[..n], self.sample_rate);
+        if self.track_fx[3].params.is_active() {
+            self.track_fx[3].process_block(
+                &mut smpl_l[..n],
+                &mut smpl_r[..n],
+                self.sample_rate,
+                self.bpm_smooth,
+                self.sample_pos,
+            );
+        }
+        for i in 0..n {
+            mix_l[i] += smpl_l[i];
+            mix_r[i] += smpl_r[i];
+        }
 
         // Master Perform FX (DJ Filter bipolaire + Vinyl Tape Stop) + Soft Limiter (-1 dBFS)
         let mut limiter_hit = false;
@@ -1064,22 +1420,21 @@ impl RealtimeCore {
             let _ = rec_tx.push(blk);
         }
 
-        let mut scope_slice = [0.0f32; DEFAULT_BLOCK_SIZE];
+        let mut scope_l = [0.0f32; DEFAULT_BLOCK_SIZE];
+        let mut scope_r = [0.0f32; DEFAULT_BLOCK_SIZE];
         if let Some(p_idx) = self.probe_node {
-            scope_slice[..n].copy_from_slice(&self.node_outputs[p_idx][0][..n]);
+            scope_l[..n].copy_from_slice(&self.node_outputs[p_idx][0][..n]);
+            let r_ch = if p_idx >= 1 { 1 } else { 0 };
+            scope_r[..n].copy_from_slice(&self.node_outputs[p_idx][r_ch][..n]);
         } else {
-            for (dst, (&l, &r)) in scope_slice
-                .iter_mut()
-                .zip(out_l.iter().zip(out_r.iter()))
-                .take(n)
-            {
-                *dst = 0.5 * (l + r);
-            }
+            scope_l[..n].copy_from_slice(&out_l[..n]);
+            scope_r[..n].copy_from_slice(&out_r[..n]);
         }
 
         self.sample_pos += n as u64;
         self.push_telemetry(
-            &scope_slice[..n],
+            &scope_l[..n],
+            &scope_r[..n],
             limiter_hit,
             beat_phase,
             bar_index,
@@ -1120,30 +1475,40 @@ impl RealtimeCore {
     #[inline]
     fn push_telemetry(
         &mut self,
-        scope_block: &[f32],
+        left_block: &[f32],
+        right_block: &[f32],
         limiter_active: bool,
         beat_phase: f32,
         bar_index: u64,
         step_16: u8,
     ) {
+        let n = left_block
+            .len()
+            .min(right_block.len())
+            .min(DEFAULT_BLOCK_SIZE);
+        let mut samples = [0.0f32; DEFAULT_BLOCK_SIZE];
+        let mut samples_l = [0.0f32; DEFAULT_BLOCK_SIZE];
+        let mut samples_r = [0.0f32; DEFAULT_BLOCK_SIZE];
         let mut peak = 0.0f32;
         let mut sum_sq = 0.0f32;
-        for &s in scope_block {
-            let a = s.abs();
+        for i in 0..n {
+            let l = left_block[i];
+            let r = right_block[i];
+            let m = 0.5 * (l + r);
+            samples[i] = m;
+            samples_l[i] = l;
+            samples_r[i] = r;
+            let a = l.abs().max(r.abs());
             if a > peak {
                 peak = a;
             }
-            sum_sq += s * s;
+            sum_sq += 0.5 * (l * l + r * r);
         }
-        let rms = if scope_block.is_empty() {
+        let rms = if n == 0 {
             0.0
         } else {
-            (sum_sq / scope_block.len() as f32).sqrt()
+            (sum_sq / n as f32).sqrt()
         };
-
-        let mut samples = [0.0f32; DEFAULT_BLOCK_SIZE];
-        let n = scope_block.len().min(DEFAULT_BLOCK_SIZE);
-        samples[..n].copy_from_slice(&scope_block[..n]);
 
         let gate_lanes = core::array::from_fn(|ch| self.node_outputs[0][ch][0]);
         let node_generations =
@@ -1153,6 +1518,8 @@ impl RealtimeCore {
 
         let telem = TelemetryBlock {
             samples,
+            samples_l,
+            samples_r,
             valid_len: n,
             peak,
             rms,
@@ -1169,5 +1536,33 @@ impl RealtimeCore {
             bpm: self.bpm,
         };
         let _ = self.telem_tx.push(telem);
+    }
+}
+
+#[cfg(test)]
+mod track_fx_tests {
+    use super::*;
+
+    #[test]
+    fn track_insert_fx_is_finite_and_bounded() {
+        let mut fx = TrackInsertFx::new();
+        fx.params = TrackFxParams {
+            bypass: false,
+            filter: 0.45,
+            reso: 0.5,
+            drive: 0.6,
+            mod_fx: 0.5,
+            crush: 0.4,
+            delay: 0.5,
+            gate: 0.7,
+            wet: 0.85,
+        };
+        let mut l = [0.4f32; DEFAULT_BLOCK_SIZE];
+        let mut r = [-0.35f32; DEFAULT_BLOCK_SIZE];
+        fx.process_block(&mut l, &mut r, 48_000.0, 128.0, 0);
+        for i in 0..DEFAULT_BLOCK_SIZE {
+            assert!(l[i].is_finite() && l[i].abs() <= 2.0);
+            assert!(r[i].is_finite() && r[i].abs() <= 2.0);
+        }
     }
 }

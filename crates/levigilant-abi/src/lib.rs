@@ -20,7 +20,7 @@ pub const MAX_CHANNELS: usize = 4;
 pub const IO_BUFFER_FLOATS: usize = MAX_CHANNELS * DEFAULT_BLOCK_SIZE;
 
 /// Nombre maximal de paramètres normalisés [0.0..1.0] par module.
-pub const MAX_PARAMS: usize = 16;
+pub const MAX_PARAMS: usize = 32;
 
 /// Nombre maximal de nœuds simultanés dans le graphe RT.
 pub const MAX_NODES: usize = 8;

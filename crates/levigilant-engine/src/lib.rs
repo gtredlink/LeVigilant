@@ -19,7 +19,7 @@ use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE};
 pub use hot_reload::{
     HotReloadCoordinator, NodeWatchSpec, ReloadEvent, drain_trash, spawn_multi_wasm_watcher,
 };
-pub use realtime::{AudioCommand, PatchCable, RealtimeCore, TelemetryBlock};
+pub use realtime::{AudioCommand, PatchCable, RealtimeCore, TelemetryBlock, TrackFxParams};
 pub use recorder::{StereoRecBlock, WavRecorder};
 pub use sampler::{
     MAX_SAMPLE_SLOTS, SAMPLE_PACK_NAMES, SampleBuffer, SamplerCore, build_builtin_sample_pack,
