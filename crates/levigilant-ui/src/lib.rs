@@ -1376,7 +1376,7 @@ impl LeVigilantApp {
                 .enumerate()
                 .filter(|(_, p)| match locked_cat {
                     Some(cat) => p.category == cat,
-                    None => !(matches!(p.category, PresetCategory::RockMetal) && p.style_mode == 6),
+                    None => true,
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -1404,8 +1404,7 @@ impl LeVigilantApp {
             let is_dungeon = is_gaming && p_ref.name.contains("Dungeon");
             let is_ambient = matches!(picked_cat, PresetCategory::AmbientDrone);
             let is_cinema = matches!(picked_cat, PresetCategory::CinemaOst);
-            let is_metal = matches!(picked_cat, PresetCategory::RockMetal) && p_ref.style_mode == 6;
-            let is_rock = matches!(picked_cat, PresetCategory::RockMetal) && p_ref.style_mode != 6;
+            let is_indus = matches!(picked_cat, PresetCategory::IndustrialEbm);
             let is_lofi = matches!(picked_cat, PresetCategory::LoFiChill);
             let is_ghibli = is_gaming && p_ref.name.contains("Ghibli");
             let is_noir = is_cinema && p_ref.name.contains("Noir");
@@ -1475,12 +1474,13 @@ impl LeVigilantApp {
                 value: swing,
             });
 
-            // 2. Arpégiateur musical fidèle au genre (préserve Interstellar/Outrun/Italo/Berlin/Retro 8-Bit)
+            // 2. Arpégiateur musical fidèle au genre (préserve Interstellar/Italo/Berlin/Retro 8-Bit/EBM/Darksynth)
             let preserve_arp = p_ref.name.contains("Italo")
-                || p_ref.name.contains("Outrun")
-                || p_ref.name.contains("Berlin")
+                || p_ref.name.contains("Berlin School")
                 || p_ref.name.contains("Interstellar")
-                || p_ref.name.contains("Retro 8-Bit");
+                || p_ref.name.contains("Retro 8-Bit")
+                || p_ref.name.contains("EBM Body")
+                || p_ref.name.contains("Darksynth");
             let arp_allowed = matches!(
                 picked_cat,
                 PresetCategory::TechnoAcid
@@ -1488,6 +1488,7 @@ impl LeVigilantApp {
                     | PresetCategory::DnbIdm
                     | PresetCategory::HouseAndBass
                     | PresetCategory::GamingRetro
+                    | PresetCategory::IndustrialEbm
             ) && !is_dungeon
                 && !is_ghibli;
             if !preserve_arp {
@@ -1498,7 +1499,7 @@ impl LeVigilantApp {
                 } else {
                     self.arp_mode = 0;
                     self.sync_sequencer_and_engines();
-                    if !is_metal && !is_ambient && !is_cinema && !is_dungeon {
+                    if !is_indus && !is_ambient && !is_cinema && !is_dungeon {
                         self.roll_new_seed();
                     }
                 }
@@ -1540,10 +1541,21 @@ impl LeVigilantApp {
                 self.drone_mode = 3;
             }
 
-            if is_metal {
-                self.fx_rack = [0.22, 0.0, 0.0, 0.0];
-            } else if is_rock {
-                self.fx_rack = [0.18 + rng.next_f32() * 0.14, 0.0, 0.0, 0.0];
+            if is_indus {
+                self.fx_rack = [
+                    0.20 + rng.next_f32() * 0.16,
+                    if p_ref.name.contains("Darksynth") {
+                        0.22
+                    } else {
+                        0.08
+                    },
+                    0.0,
+                    if p_ref.name.contains("NIN") {
+                        0.18
+                    } else {
+                        0.36 + rng.next_f32() * 0.14
+                    },
+                ];
             } else if is_ambient || (is_cinema && !is_noir) {
                 self.fx_rack = [0.0, 0.22 + rng.next_f32() * 0.18, 0.0, 0.0];
             } else if is_world || is_dungeon || is_ghibli {
@@ -2024,7 +2036,8 @@ impl LeVigilantApp {
             .active_preset_idx
             .and_then(|i| PRESETS.get(i))
             .is_some_and(|p| {
-                (matches!(p.category, PresetCategory::RockMetal) && p.drum_kit == 2)
+                (matches!(p.category, PresetCategory::CinemaOst)
+                    && (p.name.contains("Dunes") || p.name.contains("Battle")))
                     || (matches!(p.category, PresetCategory::WorldMedieval)
                         && !p.name.contains("Tibetan"))
                     || (matches!(p.category, PresetCategory::GamingRetro)
@@ -3777,7 +3790,7 @@ impl LeVigilantApp {
             PresetCategory::AmbientDrone
                 | PresetCategory::CinemaOst
                 | PresetCategory::WorldMedieval
-        ) || (matches!(p.category, PresetCategory::RockMetal)
+        ) || (matches!(p.category, PresetCategory::IndustrialEbm)
             && p.style_mode == 6)
             || (matches!(p.category, PresetCategory::GamingRetro) && p.name.contains("Dungeon"))
         {
@@ -3886,29 +3899,33 @@ impl LeVigilantApp {
         self.fx_rack = [0.0; 4];
         self.drone_enabled = false;
         let local_auto: Option<(&str, [u16; 4])> = match p.category {
-            PresetCategory::RockMetal => {
-                if p.style_mode == 6 {
-                    let crash_mask = if p.name.contains("Breakdown") || p.name.contains("Djent") {
-                        (1 << 0) | (1 << 8)
-                    } else {
-                        1 << 0
-                    };
-                    Some((
-                        "AVL-Metal",
-                        [p.kick_mask, p.snare_mask, p.hat_mask, crash_mask],
-                    ))
-                } else if p.drum_kit == 2 {
-                    Some(("AVL-Rock", [p.kick_mask, p.snare_mask, p.hat_mask, 1 << 0]))
+            PresetCategory::AmbientDrone => {
+                if p.name.contains("Zen") {
+                    Some(("VCSL-Orchestra", [0, 0, 0, 1 << 0]))
                 } else {
-                    Some(("TR-909", [0, 0, p.snare_mask, 0]))
+                    None
                 }
             }
-            PresetCategory::SynthwaveAnalog => {
-                if p.name.contains("Outrun") || p.name.contains("Italo") {
+            PresetCategory::IndustrialEbm => {
+                if p.name.contains("Darksynth") {
                     Some((
                         "LinnDrum",
                         [0, p.snare_mask, p.snare_mask, p.hat_mask & 0x4444],
                     ))
+                } else if p.name.contains("EBM") {
+                    Some(("TR-909", [0, 0, p.snare_mask, p.hat_mask & 0x4444]))
+                } else {
+                    None
+                }
+            }
+            PresetCategory::SynthwaveAnalog => {
+                if p.name.contains("Outrun") {
+                    Some((
+                        "LinnDrum",
+                        [0, p.snare_mask, p.snare_mask, p.hat_mask & 0x4444],
+                    ))
+                } else if p.name.contains("Italo") {
+                    Some(("TR-909", [0, 0, p.snare_mask, p.hat_mask & 0x4444]))
                 } else if p.name.contains("G-Funk") {
                     Some(("TR-808", [0, 0, p.snare_mask, 0]))
                 } else if p.name.contains("808") || p.name.contains("P-Funk") {
@@ -3942,7 +3959,15 @@ impl LeVigilantApp {
                 }
             }
             PresetCategory::CinemaOst => {
-                if !p.mute_drums && !p.name.contains("Noir") {
+                if p.name.contains("Castle") {
+                    Some(("VCSL-AcousticBells", [1 << 0, 0, 0, 0]))
+                } else if p.name.contains("Dunes") {
+                    Some(("VCSL-Orchestra", [p.kick_mask, p.snare_mask, 0, 1 << 0]))
+                } else if p.name.contains("Battle") {
+                    Some(("VCSL-Orchestra", [p.kick_mask, p.snare_mask, 1 << 0, 0]))
+                } else if p.name.contains("Thriller") {
+                    Some(("TR-909", [0, 0, p.snare_mask, p.hat_mask & 0x4444]))
+                } else if !p.mute_drums && !p.name.contains("Noir") {
                     Some(("VCSL-Orchestra", [p.kick_mask, p.snare_mask, 0, 0]))
                 } else {
                     None
@@ -4019,43 +4044,83 @@ impl LeVigilantApp {
 
         let _ = self.cmd_tx.push(AudioCommand::SetSamplerPunch(0.0));
         match p.category {
-            PresetCategory::RockMetal => {
-                if p.style_mode == 6 {
-                    self.fx_rack[0] = 0.22;
-                    self.sampler_gain = 1.18;
-                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.18));
-                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerPunch(0.92));
-                    self.dispatch_command(ControlCommand::SetNodeMuted {
-                        node: NodeId(2),
-                        muted: true,
-                    });
-                    self.dispatch_command(ControlCommand::SetNodeMuted {
-                        node: NodeId(3),
-                        muted: false,
-                    });
+            PresetCategory::IndustrialEbm => {
+                let is_darksynth = p.name.contains("Darksynth");
+                let is_ebm = p.name.contains("EBM");
+                let is_argent = p.name.contains("Argent");
+                let is_nin = p.name.contains("NIN");
+                let is_techno = p.name.contains("Berlin Industrial");
+                self.fx_rack[0] = if is_argent {
+                    0.34
+                } else if is_nin {
+                    0.28
+                } else if is_techno {
+                    0.24
                 } else {
-                    self.fx_rack[0] = 0.20;
-                    self.sampler_gain = 1.05;
-                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.05));
-                    self.dispatch_command(ControlCommand::SetNodeMuted {
-                        node: NodeId(3),
-                        muted: loaded_local && p.drum_kit == 2,
-                    });
-                    let _ = self
-                        .cmd_tx
-                        .push(AudioCommand::SetSamplerPunch(if p.drum_kit == 2 {
-                            0.76
+                    0.20
+                };
+                self.fx_rack[1] = if is_darksynth { 0.24 } else { 0.08 };
+                self.fx_rack[3] = if is_nin {
+                    0.18
+                } else if is_techno {
+                    0.50
+                } else {
+                    0.38
+                };
+                self.sampler_gain = if loaded_local { 0.88 } else { 0.78 };
+                let _ = self
+                    .cmd_tx
+                    .push(AudioCommand::SetSamplerGain(self.sampler_gain));
+                let _ =
+                    self.cmd_tx
+                        .push(AudioCommand::SetSamplerPunch(if is_argent || is_techno {
+                            0.52
                         } else {
-                            0.42
+                            0.36
                         }));
+                if !loaded_local {
+                    self.sample_masks = [0, 0, p.snare_mask, 1 << 0];
+                    for s in 0..MAX_SAMPLE_SLOTS {
+                        self.sample_bars[s] = [self.sample_masks[s]; 4];
+                    }
+                }
+                if is_darksynth {
+                    self.arp_mode = 1;
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(0),
+                        param: 15,
+                        value: self.arp_mode as f32 / 8.0,
+                    });
+                } else if is_ebm {
+                    self.arp_mode = 6;
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(0),
+                        param: 15,
+                        value: self.arp_mode as f32 / 8.0,
+                    });
                 }
             }
             PresetCategory::SynthwaveAnalog => {
                 let _ = self.cmd_tx.push(AudioCommand::SetSamplerPunch(0.42));
                 self.sampler_gain = 0.90;
                 let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.90));
-                if p.name.contains("Outrun") || p.name.contains("Italo") {
-                    self.fx_rack[1] = 0.28;
+                if p.name.contains("Outrun") {
+                    self.fx_rack[1] = 0.34;
+                } else if p.name.contains("Italo") {
+                    self.fx_rack[1] = 0.14;
+                    self.arp_mode = 6;
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(0),
+                        param: 15,
+                        value: self.arp_mode as f32 / 8.0,
+                    });
+                } else if p.name.contains("Berlin") {
+                    self.arp_mode = 3;
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(0),
+                        param: 15,
+                        value: self.arp_mode as f32 / 8.0,
+                    });
                 }
                 if p.name.contains("P-Funk") || p.name.contains("G-Funk") {
                     self.bank.pages[0].slots[1].value = 0.32;
@@ -4063,17 +4128,6 @@ impl LeVigilantApp {
                         node: NodeId(0),
                         param: 1,
                         value: 0.32,
-                    });
-                }
-                if p.name.contains("Italo")
-                    || p.name.contains("Outrun")
-                    || p.name.contains("Berlin")
-                {
-                    self.arp_mode = if p.name.contains("Berlin") { 1 } else { 6 };
-                    self.dispatch_command(ControlCommand::SetNodeParam {
-                        node: NodeId(0),
-                        param: 15,
-                        value: self.arp_mode as f32 / 8.0,
                     });
                 }
             }
@@ -4129,6 +4183,10 @@ impl LeVigilantApp {
                 } else {
                     0.28 // Lush Sillon stereo chorus
                 };
+                if p.name.contains("Zen") {
+                    self.sampler_gain = 0.52;
+                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.52));
+                }
             }
             PresetCategory::CinemaOst => {
                 if p.name.contains("Interstellar") {
@@ -4141,6 +4199,34 @@ impl LeVigilantApp {
                     self.fx_rack[1] = 0.24;
                 } else if p.name.contains("Noir") {
                     self.fx_rack[2] = 0.14; // Subtle vinyl grain
+                } else if p.name.contains("Castle") {
+                    self.sampler_gain = 0.58;
+                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.58));
+                    self.fx_rack[1] = 0.22;
+                } else if p.name.contains("Dunes") {
+                    self.sampler_gain = 0.92;
+                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.92));
+                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerPunch(0.32));
+                    self.dispatch_command(ControlCommand::SetNodeMuted {
+                        node: NodeId(3),
+                        muted: loaded_local,
+                    });
+                } else if p.name.contains("Battle") {
+                    self.sampler_gain = 1.02;
+                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.02));
+                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerPunch(0.45));
+                    self.dispatch_command(ControlCommand::SetNodeMuted {
+                        node: NodeId(3),
+                        muted: loaded_local,
+                    });
+                } else if p.name.contains("Thriller") {
+                    self.sampler_gain = 0.72;
+                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.72));
+                    self.fx_rack[0] = 0.18;
+                    self.fx_rack[3] = 0.36;
+                } else if !p.mute_drums {
+                    self.sampler_gain = 0.88;
+                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(0.88));
                 }
             }
             PresetCategory::GamingRetro => {
@@ -4232,7 +4318,7 @@ impl LeVigilantApp {
             {
                 DirectorStyle::LoFi
             }
-            PresetCategory::RockMetal => DirectorStyle::RockMetal,
+            PresetCategory::IndustrialEbm => DirectorStyle::IndustrialEbm,
             _ => DirectorStyle::Club,
         };
         self.push_log(format!("[PRESET] {} / {}", p.category.label(), p.name));
@@ -4867,7 +4953,7 @@ impl LeVigilantApp {
             return (notes, "Bardic Ballad");
         }
         let allowed: &[usize] = match self.selected_category {
-            PresetCategory::DubAndBass | PresetCategory::RockMetal => &[0, 1, 5],
+            PresetCategory::DubAndBass | PresetCategory::IndustrialEbm => &[0, 1, 5],
             PresetCategory::LoFiChill | PresetCategory::WorldMedieval => &[0, 4, 6, 2],
             PresetCategory::GamingRetro => {
                 if self
@@ -4899,7 +4985,7 @@ impl LeVigilantApp {
         // Transposition octaviale aléatoire subtile (+0 ou +12 sur les styles mélodiques uniquement)
         let allow_oct = !matches!(
             self.selected_category,
-            PresetCategory::DubAndBass | PresetCategory::RockMetal
+            PresetCategory::DubAndBass | PresetCategory::IndustrialEbm
         ) && self.style_mode != 7;
         let oct_shift: u8 = if allow_oct && self.style_mode != 0 && rng.next_f32() < 0.25 {
             12
@@ -5995,8 +6081,8 @@ impl eframe::App for LeVigilantApp {
                             && !p.name.contains("Tibetan"))
                             || (matches!(p.category, PresetCategory::GamingRetro)
                                 && p.name.contains("Dungeon"))
-                            || (matches!(p.category, PresetCategory::RockMetal)
-                                && p.drum_kit == 2)
+                            || (matches!(p.category, PresetCategory::CinemaOst)
+                                && (p.name.contains("Dunes") || p.name.contains("Battle")))
                     });
                 if !exclusive_acoustic || !sampler_has_kit {
                     self.dispatch_command(ControlCommand::SetNodeMuted {

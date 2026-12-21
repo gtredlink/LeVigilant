@@ -10,7 +10,7 @@
 pub const LEAD_ENGINES: [&str; 12] = [
     "ACID 303",
     "REESE BASS",
-    "ROCK GUITAR",
+    "ARGENT / INDUS",
     "DYSTOPIC BRASS",
     "FM PLUCK",
     "BASS HOUSE WUB",
@@ -25,7 +25,7 @@ pub const LEAD_ENGINES: [&str; 12] = [
 pub const DRUM_KITS: [&str; 8] = [
     "909 TECHNO",
     "DNB BREAK",
-    "ROCK KIT",
+    "INDUS / PUNCH",
     "DUB / TRIBAL",
     "808 SUB",
     "HARDTEK / GABBER",
@@ -40,7 +40,7 @@ pub const STYLE_NAMES: [&str; 8] = [
     "Dub Cm-Bb-Ab",
     "Dystopic Lydian",
     "House Dm9",
-    "Metal Drop-C",
+    "Dark Drop-C",
     "Medieval D Dorian",
 ];
 
@@ -57,7 +57,7 @@ pub enum PresetCategory {
     TechnoAcid,
     HardtekRave,
     DnbIdm,
-    RockMetal,
+    IndustrialEbm,
 }
 
 impl PresetCategory {
@@ -73,20 +73,20 @@ impl PresetCategory {
         Self::TechnoAcid,
         Self::HardtekRave,
         Self::DnbIdm,
-        Self::RockMetal,
+        Self::IndustrialEbm,
     ];
 
     pub fn default_sample_pack(self) -> usize {
         match self {
-            Self::AmbientDrone => 7,                                      // WORLD PERC
-            Self::CinemaOst => 6,                                         // ORCHESTRA
-            Self::GamingRetro => 8,                                       // CHIP 8-BIT
-            Self::WorldMedieval => 2,                                     // MEDIEVAL
-            Self::LoFiChill | Self::SynthwaveAnalog => 1,                 // LO-FI 12B
-            Self::DubAndBass => 5,                                        // DUB
-            Self::HouseAndBass | Self::TechnoAcid | Self::RockMetal => 0, // 808/909
-            Self::HardtekRave => 9,                                       // INDUSTRIAL
-            Self::DnbIdm => 3,                                            // DNB
+            Self::AmbientDrone => 7,                      // WORLD PERC
+            Self::CinemaOst => 6,                         // ORCHESTRA
+            Self::GamingRetro => 8,                       // CHIP 8-BIT
+            Self::WorldMedieval => 2,                     // MEDIEVAL
+            Self::LoFiChill | Self::SynthwaveAnalog => 1, // LO-FI 12B
+            Self::DubAndBass => 5,                        // DUB
+            Self::HouseAndBass | Self::TechnoAcid => 0,   // 808/909
+            Self::HardtekRave | Self::IndustrialEbm => 9, // INDUSTRIAL
+            Self::DnbIdm => 3,                            // DNB
         }
     }
 
@@ -103,7 +103,7 @@ impl PresetCategory {
             Self::TechnoAcid => "TECHNO & ACID",
             Self::HardtekRave => "HARDTEK & RAVE",
             Self::DnbIdm => "DNB & IDM",
-            Self::RockMetal => "ROCK & METAL",
+            Self::IndustrialEbm => "INDUSTRIAL / EBM",
         }
     }
 }
@@ -113,7 +113,11 @@ pub fn preset_default_melody_div(p: &MusicalPreset) -> usize {
     match p.category {
         PresetCategory::AmbientDrone => 0,
         PresetCategory::CinemaOst => {
-            if p.name.contains("Noir") {
+            if p.name.contains("Noir")
+                || p.name.contains("Battle")
+                || p.name.contains("Thriller")
+                || p.name.contains("Castle")
+            {
                 1
             } else {
                 0
@@ -151,7 +155,20 @@ pub fn preset_default_melody_div(p: &MusicalPreset) -> usize {
                 2
             }
         }
-        PresetCategory::SynthwaveAnalog if p.name.contains("G-Funk") => 1,
+        PresetCategory::SynthwaveAnalog => {
+            if p.name.contains("G-Funk") || p.name.contains("Outrun") {
+                1
+            } else {
+                2
+            }
+        }
+        PresetCategory::IndustrialEbm => {
+            if p.name.contains("EBM") || p.name.contains("Darksynth") {
+                2
+            } else {
+                1
+            }
+        }
         _ => 2,
     }
 }
@@ -182,6 +199,16 @@ pub fn preset_default_drone(p: &MusicalPreset) -> Option<(usize, f32)> {
                 Some((3, 0.64))
             } else if p.name.contains("Noir") {
                 Some((0, 0.38))
+            } else if p.name.contains("Dunes") {
+                Some((3, 0.62))
+            } else if p.name.contains("Battle") {
+                Some((1, 0.50))
+            } else if p.name.contains("Melancholy") {
+                Some((0, 0.36))
+            } else if p.name.contains("Thriller") {
+                Some((3, 0.48))
+            } else if p.name.contains("Castle") {
+                Some((2, 0.52))
             } else {
                 Some((3, 0.54)) // Dystopic Sci-Fi
             }
@@ -215,7 +242,14 @@ pub fn preset_default_drone(p: &MusicalPreset) -> Option<(usize, f32)> {
                 None
             }
         }
-        PresetCategory::SynthwaveAnalog if p.name.contains("Berlin School") => Some((2, 0.42)),
+        PresetCategory::SynthwaveAnalog if p.name.contains("Berlin School") => Some((2, 0.46)),
+        PresetCategory::IndustrialEbm => {
+            if p.name.contains("EBM") || p.name.contains("Darksynth") {
+                None
+            } else {
+                Some((3, 0.36))
+            }
+        }
         PresetCategory::DubAndBass => {
             if p.name.contains("One-Drop") {
                 Some((0, 0.34))
@@ -492,6 +526,106 @@ pub const PRESETS: &[MusicalPreset] = &[
         chord_params: [0.74, 0.72, 0.54, 0.42],
         fx_params: [0.78, 0.20, 0.46, 0.68],
     },
+    MusicalPreset {
+        category: PresetCategory::CinemaOst,
+        name: "Cine Desert Dunes",
+        subtitle: "72 BPM Phrygian bowed tagelharpa, vast gran cassa, gong & dark sub drone",
+        bpm: 72.0,
+        auto_arrange: false,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 1,  // C Phrygian desert
+        lead_engine: 9, // PolyBLEP Hurdy / Tagelharpa
+        drum_kit: 3,
+        kick_mask: steps(&[0]),
+        snare_mask: steps(&[8]),
+        hat_mask: 0,
+        mix: [0.76, 0.74, 0.72],
+        macros: [0.46, 0.30, 0.56, 0.44],
+        lead_params: [0.56, 0.42, 0.86, 0.80],
+        chord_params: [0.72, 0.80, 0.44, 0.08],
+        fx_params: [0.70, 0.18, 0.48, 0.86],
+    },
+    MusicalPreset {
+        category: PresetCategory::CinemaOst,
+        name: "Cine Epic Battle",
+        subtitle: "96 BPM heroic D Dorian stereo brass, orchestral timpani, clash cymbal & fifth drone",
+        bpm: 96.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 7,  // Heroic D Dorian
+        lead_engine: 3, // Wide Stereo CS-80 Brass
+        drum_kit: 3,
+        kick_mask: steps(&[0, 6, 8, 12]),
+        snare_mask: steps(&[4, 10, 14]),
+        hat_mask: 0,
+        mix: [0.84, 0.82, 0.82],
+        macros: [0.72, 0.46, 0.58, 0.42],
+        lead_params: [0.62, 0.54, 0.82, 0.86],
+        chord_params: [0.76, 0.82, 0.56, 0.14],
+        fx_params: [0.80, 0.20, 0.34, 0.76],
+    },
+    MusicalPreset {
+        category: PresetCategory::CinemaOst,
+        name: "Cine Melancholy Piano",
+        subtitle: "66 BPM intimate Dm9 felt Rhodes keys, lush Juno pad & warm sub drone",
+        bpm: 66.0,
+        auto_arrange: false,
+        mute_drums: true,
+        meter_7_8: false,
+        style_mode: 5,   // Tender Dm9
+        lead_engine: 10, // Fender Suitcase Rhodes Mk I
+        drum_kit: 3,
+        kick_mask: 0,
+        snare_mask: 0,
+        hat_mask: 0,
+        mix: [0.96, 0.88, 0.0],
+        macros: [0.36, 0.28, 0.22, 0.34],
+        lead_params: [0.16, 0.46, 0.86, 0.90],
+        chord_params: [0.78, 0.82, 0.48, 0.04],
+        fx_params: [0.72, 0.16, 0.44, 0.86],
+    },
+    MusicalPreset {
+        category: PresetCategory::CinemaOst,
+        name: "Cine Cyber Thriller",
+        subtitle: "104 BPM tense Phrygian Moog ladder pulse, crisp 909 beats & dark drone",
+        bpm: 104.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 1,  // C Phrygian tension
+        lead_engine: 6, // Minimoog Ladder
+        drum_kit: 0,    // Tight 909
+        kick_mask: steps(&[0, 8]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[2, 6, 10, 14]),
+        mix: [0.86, 0.62, 0.86],
+        macros: [0.66, 0.54, 0.68, 0.44],
+        lead_params: [0.62, 0.42, 0.58, 0.88],
+        chord_params: [0.56, 0.72, 0.44, 0.48],
+        fx_params: [0.78, 0.26, 0.46, 0.66],
+    },
+    MusicalPreset {
+        category: PresetCategory::CinemaOst,
+        name: "Cine Fantasy Castle",
+        subtitle: "76 BPM enchanted D Dorian Karplus harp, tubular bell D3 & shimmer drone",
+        bpm: 76.0,
+        auto_arrange: false,
+        mute_drums: true,
+        meter_7_8: false,
+        style_mode: 7,  // Fairy D Dorian
+        lead_engine: 8, // Karplus-Strong Lute / Harp
+        drum_kit: 3,
+        kick_mask: 0,
+        snare_mask: 0,
+        hat_mask: 0,
+        mix: [1.02, 0.86, 0.0],
+        macros: [0.42, 0.38, 0.26, 0.38],
+        lead_params: [0.40, 0.64, 0.86, 0.90],
+        chord_params: [0.78, 0.84, 0.54, 0.04],
+        fx_params: [0.78, 0.16, 0.52, 0.88],
+    },
     // ==================== GAMING / RETRO (5) ====================
     MusicalPreset {
         category: PresetCategory::GamingRetro,
@@ -759,62 +893,62 @@ pub const PRESETS: &[MusicalPreset] = &[
     MusicalPreset {
         category: PresetCategory::SynthwaveAnalog,
         name: "Outrun 80s Drive",
-        subtitle: "110 BPM nostalgic Synthwave: gated LinnDrum snare, Moog octave bass & lush chorus",
-        bpm: 110.0,
+        subtitle: "108 BPM nostalgic Synthwave: sweeping CS-80 stereo brass, gated LinnDrum & Juno pads",
+        bpm: 108.0,
         auto_arrange: true,
         mute_drums: false,
         meter_7_8: false,
-        style_mode: 0,  // Cm9 nostalgic synthwave
-        lead_engine: 6, // MOOG LADDER
+        style_mode: 5,  // Dm9 nostalgic neon synthwave
+        lead_engine: 3, // Wide Stereo CS-80 Brass
         drum_kit: 0,    // 909 / LinnDrum
         kick_mask: steps(&[0, 4, 8, 12]),
         snare_mask: steps(&[4, 12]),
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
-        mix: [0.94, 0.56, 0.88],
-        macros: [0.80, 0.72, 0.44, 0.42],
-        lead_params: [0.72, 0.58, 0.46, 0.92],
-        chord_params: [0.64, 0.70, 0.62, 0.68],
-        fx_params: [0.88, 0.28, 0.42, 0.52],
+        mix: [0.92, 0.66, 0.88],
+        macros: [0.76, 0.68, 0.40, 0.44],
+        lead_params: [0.58, 0.68, 0.72, 0.90],
+        chord_params: [0.68, 0.78, 0.64, 0.68],
+        fx_params: [0.88, 0.24, 0.44, 0.56],
     },
     MusicalPreset {
         category: PresetCategory::SynthwaveAnalog,
         name: "Italo Disco Octave Moog",
-        subtitle: "122 BPM Moroder/Kavinsky driving 16th octave Minimoog bassline & LinnDrum",
-        bpm: 122.0,
+        subtitle: "124 BPM Moroder/Bobby O driving 16th octave Minimoog bassline & crisp 909 clap",
+        bpm: 124.0,
         auto_arrange: true,
         mute_drums: false,
         meter_7_8: false,
-        style_mode: 0,  // Cm9 driving synthwave/Italo
+        style_mode: 0,  // Cm9 driving Italo disco
         lead_engine: 6, // MOOG LADDER
-        drum_kit: 0,    // 909 / Linn punch
+        drum_kit: 0,    // 909 punch
         kick_mask: steps(&[0, 4, 8, 12]),
         snare_mask: steps(&[4, 12]),
         hat_mask: steps(&[2, 6, 10, 14]),
-        mix: [0.96, 0.58, 0.90],
-        macros: [0.82, 0.76, 0.48, 0.44],
-        lead_params: [0.74, 0.58, 0.42, 0.92],
-        chord_params: [0.62, 0.66, 0.62, 0.66],
-        fx_params: [0.88, 0.32, 0.42, 0.46],
+        mix: [0.96, 0.56, 0.92],
+        macros: [0.84, 0.78, 0.48, 0.42],
+        lead_params: [0.74, 0.60, 0.38, 0.92],
+        chord_params: [0.60, 0.64, 0.62, 0.68],
+        fx_params: [0.90, 0.28, 0.38, 0.42],
     },
     MusicalPreset {
         category: PresetCategory::SynthwaveAnalog,
         name: "Berlin School Moog Seq",
-        subtitle: "128 BPM Tangerine Dream hypnotic resonant Minimoog sequence & shimmer drone",
-        bpm: 128.0,
+        subtitle: "118 BPM Tangerine Dream cosmic ping-pong resonant sequence, sparse pulse & shimmer drone",
+        bpm: 118.0,
         auto_arrange: true,
         mute_drums: false,
         meter_7_8: false,
-        style_mode: 4,  // Lydian cosmic sequence
-        lead_engine: 6, // MOOG LADDER
-        drum_kit: 0,
-        kick_mask: steps(&[0, 4, 8, 12]),
-        snare_mask: steps(&[12]),
+        style_mode: 4,  // F Lydian cosmic sequence
+        lead_engine: 0, // PolyBLEP 303/SH-101 resonant liquid sequencer
+        drum_kit: 4,    // Sparse 808 deep pulse
+        kick_mask: steps(&[0, 8]),
+        snare_mask: 0,
         hat_mask: steps(&[2, 6, 10, 14]),
-        mix: [0.94, 0.60, 0.76],
-        macros: [0.72, 0.78, 0.62, 0.52],
-        lead_params: [0.72, 0.62, 0.44, 0.90],
-        chord_params: [0.64, 0.74, 0.56, 0.46],
-        fx_params: [0.86, 0.48, 0.64, 0.66],
+        mix: [0.96, 0.72, 0.42],
+        macros: [0.64, 0.74, 0.58, 0.56],
+        lead_params: [0.58, 0.66, 0.52, 0.90],
+        chord_params: [0.72, 0.80, 0.58, 0.22],
+        fx_params: [0.86, 0.46, 0.68, 0.76],
     },
     MusicalPreset {
         category: PresetCategory::SynthwaveAnalog,
@@ -1381,126 +1515,126 @@ pub const PRESETS: &[MusicalPreset] = &[
         chord_params: [0.70, 0.74, 0.62, 0.48],
         fx_params: [0.82, 0.38, 0.58, 0.72],
     },
-    // ==================== ROCK & METAL (6) ====================
+    // ==================== INDUSTRIAL / EBM (6) ====================
     MusicalPreset {
-        category: PresetCategory::RockMetal,
-        name: "Post-Punk Drive",
-        subtitle: "5150/V30 stereo overdriven guitar, Em-C-G-D power chords & acoustic rock kit",
-        bpm: 136.0,
-        auto_arrange: false,
+        category: PresetCategory::IndustrialEbm,
+        name: "Gesaffelstein Midtempo",
+        subtitle: "104 BPM cold midtempo industrial: Argent chainsaw bass, heavy stomp & dark sub drone",
+        bpm: 104.0,
+        auto_arrange: true,
         mute_drums: false,
         meter_7_8: false,
-        style_mode: 2,  // Rock Em-C-G-D + Crash & Toms
-        lead_engine: 2, // Karplus-Strong Rock Guitar
-        drum_kit: 2,    // Rock Kit
-        kick_mask: steps(&[0, 6, 8]),
+        style_mode: 1,  // Phrygian dark tension
+        lead_engine: 2, // ARGENT / INDUS
+        drum_kit: 0,    // 909 punch
+        kick_mask: steps(&[0, 4, 8, 12]),
         snare_mask: steps(&[4, 12]),
-        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
-        mix: [0.92, 0.44, 0.46],
-        macros: [0.86, 0.72, 0.54, 0.40],
-        lead_params: [0.68, 0.72, 0.64, 0.92],
-        chord_params: [0.48, 0.45, 0.74, 0.25],
-        fx_params: [0.90, 0.18, 0.12, 0.22],
+        hat_mask: steps(&[2, 6, 10, 14]),
+        mix: [0.98, 0.54, 0.92],
+        macros: [0.86, 0.72, 0.66, 0.48],
+        lead_params: [0.76, 0.64, 0.46, 0.92],
+        chord_params: [0.52, 0.68, 0.50, 0.62],
+        fx_params: [0.88, 0.24, 0.34, 0.46],
     },
     MusicalPreset {
-        category: PresetCategory::RockMetal,
-        name: "Indie Fuzz Riff",
-        subtitle: "Gritty tube fuzz riff, bouncy garage groove & tight room",
-        bpm: 122.0,
-        auto_arrange: false,
+        category: PresetCategory::IndustrialEbm,
+        name: "EBM Body Sequence",
+        subtitle: "124 BPM classic Belgian EBM: driving 16th octave Moog sequence & metallic 909 clap",
+        bpm: 124.0,
+        auto_arrange: true,
         mute_drums: false,
         meter_7_8: false,
-        style_mode: 2,
-        lead_engine: 2, // Rock Guitar
-        drum_kit: 2,    // Rock Kit
-        kick_mask: steps(&[0, 3, 8, 11]),
+        style_mode: 1,  // Phrygian EBM
+        lead_engine: 6, // MOOG LADDER
+        drum_kit: 0,    // 909
+        kick_mask: steps(&[0, 4, 8, 12]),
         snare_mask: steps(&[4, 12]),
-        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
-        mix: [0.96, 0.54, 0.92],
-        macros: [0.82, 0.66, 0.48, 0.36],
-        lead_params: [0.84, 0.62, 0.72, 0.94],
-        chord_params: [0.56, 0.40, 0.66, 0.20],
-        fx_params: [0.86, 0.22, 0.20, 0.34],
+        hat_mask: steps(&[2, 6, 10, 14, 15]),
+        mix: [0.96, 0.48, 0.94],
+        macros: [0.88, 0.78, 0.64, 0.44],
+        lead_params: [0.80, 0.64, 0.34, 0.94],
+        chord_params: [0.46, 0.56, 0.58, 0.68],
+        fx_params: [0.90, 0.26, 0.30, 0.34],
     },
     MusicalPreset {
-        category: PresetCategory::RockMetal,
-        name: "Electro-Rock Anthem",
-        subtitle: "Punchy 4/4 kick, crunchy guitar & wide synth-rock power chords",
+        category: PresetCategory::IndustrialEbm,
+        name: "Darksynth Turbo",
+        subtitle: "132 BPM Carpenter Brut / Perturbator overdrive: ripping Argent arp & gated LinnDrum",
+        bpm: 132.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 0,  // Cm9 dark arcade drive
+        lead_engine: 2, // ARGENT / INDUS
+        drum_kit: 0,    // 909 / LinnDrum
+        kick_mask: steps(&[0, 4, 8, 12]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
+        mix: [0.94, 0.64, 0.92],
+        macros: [0.92, 0.82, 0.70, 0.52],
+        lead_params: [0.82, 0.74, 0.42, 0.92],
+        chord_params: [0.64, 0.74, 0.66, 0.68],
+        fx_params: [0.90, 0.26, 0.36, 0.44],
+    },
+    MusicalPreset {
+        category: PresetCategory::IndustrialEbm,
+        name: "Argent Cyber Grind",
+        subtitle: "128 BPM DOOM-style multiband chainsaw synth, syncopated Gabber kick & sub grind",
         bpm: 128.0,
         auto_arrange: true,
         mute_drums: false,
         meter_7_8: false,
-        style_mode: 2,
-        lead_engine: 2, // Rock Guitar
-        drum_kit: 0,    // 909 hybrid punch
+        style_mode: 6,  // Dark Drop-C
+        lead_engine: 2, // ARGENT / INDUS
+        drum_kit: 5,    // HARDTEK / GABBER
+        kick_mask: steps(&[0, 3, 6, 8, 11, 14]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
+        mix: [1.02, 0.44, 0.88],
+        macros: [0.96, 0.84, 0.82, 0.50],
+        lead_params: [0.92, 0.70, 0.44, 0.94],
+        chord_params: [0.44, 0.60, 0.54, 0.58],
+        fx_params: [0.90, 0.20, 0.24, 0.34],
+    },
+    MusicalPreset {
+        category: PresetCategory::IndustrialEbm,
+        name: "NIN Industrial Dirge",
+        subtitle: "98 BPM brooding mechanical 303 diode grind, halftime 808 stomp & dark atmosphere",
+        bpm: 98.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 3,  // Cm brooding minor
+        lead_engine: 0, // ACID 303 diode ladder
+        drum_kit: 4,    // 808 SUB
+        kick_mask: steps(&[0, 6, 8, 14]),
+        snare_mask: steps(&[4, 12]),
+        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
+        mix: [0.96, 0.58, 0.90],
+        macros: [0.78, 0.66, 0.72, 0.54],
+        lead_params: [0.82, 0.58, 0.56, 0.90],
+        chord_params: [0.58, 0.70, 0.48, 0.44],
+        fx_params: [0.84, 0.34, 0.44, 0.56],
+    },
+    MusicalPreset {
+        category: PresetCategory::IndustrialEbm,
+        name: "Berlin Industrial Techno",
+        subtitle: "138 BPM warehouse Reese bass, pounding Gabber kick, metallic hats & cavern reverb",
+        bpm: 138.0,
+        auto_arrange: true,
+        mute_drums: false,
+        meter_7_8: false,
+        style_mode: 1,  // Phrygian warehouse
+        lead_engine: 1, // REESE BASS
+        drum_kit: 5,    // HARDTEK / GABBER
         kick_mask: steps(&[0, 4, 8, 12]),
         snare_mask: steps(&[4, 12]),
         hat_mask: steps(&[2, 6, 10, 14]),
-        mix: [0.88, 0.68, 0.98],
-        macros: [0.90, 0.78, 0.60, 0.50],
-        lead_params: [0.76, 0.78, 0.60, 0.90],
-        chord_params: [0.68, 0.58, 0.78, 0.55],
-        fx_params: [0.92, 0.24, 0.24, 0.32],
-    },
-    MusicalPreset {
-        category: PresetCategory::RockMetal,
-        name: "Nu-Metal Break 186",
-        subtitle: "Slipknot Eyeless energy: 186 BPM frantic breakbeat snare, double-kick & 5150 Drop-C",
-        bpm: 186.0,
-        auto_arrange: false,
-        mute_drums: false,
-        meter_7_8: false,
-        style_mode: 6,  // Metal Drop-C
-        lead_engine: 2, // 5150 / Mesa V30 Double-Tracked Metal Guitar
-        drum_kit: 2,    // Metal Trigger Kit + AVL-Metal Studio Bus
-        kick_mask: steps(&[0, 1, 2, 6, 8, 10, 11]),
-        snare_mask: steps(&[4, 7, 9, 12, 14, 15]),
-        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
-        mix: [1.14, 0.0, 0.64],
-        macros: [0.98, 0.94, 0.88, 0.52],
-        lead_params: [0.96, 0.78, 0.46, 0.96],
-        chord_params: [0.0, 0.40, 0.72, 0.10],
-        fx_params: [0.95, 0.04, 0.02, 0.10],
-    },
-    MusicalPreset {
-        category: PresetCategory::RockMetal,
-        name: "Metalcore Breakdown",
-        subtitle: "136 BPM crushing halftime snare on 3, djent double-kick bursts & Drop-C 5150 chugs",
-        bpm: 136.0,
-        auto_arrange: false,
-        mute_drums: false,
-        meter_7_8: false,
-        style_mode: 6,  // Metal Drop-C
-        lead_engine: 2, // 5150 / Mesa V30 Double-Tracked Metal Guitar
-        drum_kit: 2,    // Metal Trigger Kit + AVL-Metal Studio Bus
-        kick_mask: steps(&[0, 1, 2, 5, 6, 10, 11, 14]),
-        snare_mask: steps(&[8]),
-        hat_mask: steps(&[0, 4, 8, 12]),
-        mix: [1.14, 0.0, 0.64],
-        macros: [0.98, 0.90, 0.86, 0.50],
-        lead_params: [0.98, 0.76, 0.52, 0.98],
-        chord_params: [0.0, 0.42, 0.78, 0.10],
-        fx_params: [0.94, 0.04, 0.02, 0.12],
-    },
-    MusicalPreset {
-        category: PresetCategory::RockMetal,
-        name: "Djent Polyrhythm 142",
-        subtitle: "142 BPM Meshuggah/Gojira 3-over-4 syncopated low chugs & crushing backbeat",
-        bpm: 142.0,
-        auto_arrange: false,
-        mute_drums: false,
-        meter_7_8: false,
-        style_mode: 6,
-        lead_engine: 2,
-        drum_kit: 2,
-        kick_mask: steps(&[0, 1, 3, 4, 6, 7, 9, 10, 12, 14]),
-        snare_mask: steps(&[8]),
-        hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
-        mix: [1.14, 0.0, 0.62],
-        macros: [0.96, 0.88, 0.84, 0.48],
-        lead_params: [0.96, 0.82, 0.42, 0.98],
-        chord_params: [0.0, 0.40, 0.76, 0.10],
-        fx_params: [0.95, 0.04, 0.02, 0.10],
+        mix: [0.94, 0.48, 0.92],
+        macros: [0.92, 0.78, 0.74, 0.56],
+        lead_params: [0.76, 0.56, 0.52, 0.90],
+        chord_params: [0.46, 0.64, 0.46, 0.74],
+        fx_params: [0.86, 0.28, 0.42, 0.52],
     },
 ];
 

@@ -39,6 +39,7 @@ struct CombatDrumState {
     snare_hp_prev: f32,
     snare_lp: f32,
     hat_lp: f32,
+    hat_ph: [f32; 3],
     sub_rumble_lp: f32,
     rng: u32,
 
@@ -70,6 +71,7 @@ static mut STATE: CombatDrumState = CombatDrumState {
     snare_hp_prev: 0.0,
     snare_lp: 0.0,
     hat_lp: 0.0,
+    hat_ph: [0.0; 3],
     sub_rumble_lp: 0.0,
     rng: 0x517C_C1B7,
     kick_lvl: 0.90,
@@ -308,7 +310,9 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
             } else if st.kit == 1 {
                 fast_sin(st.snare_ph * TAU) * st.snare_env * st.snare_env * 1.24
             } else {
-                fast_sin(st.snare_ph * TAU) * st.snare_env * st.snare_env
+                (fast_sin(st.snare_ph * TAU) + fast_sin(st.snare_ph * TAU * 1.52) * 0.20)
+                    * st.snare_env
+                    * st.snare_env
             };
             let sn_gate = if st.snare_gate_cnt > 0 {
                 st.snare_gate_cnt -= 1;
@@ -347,18 +351,34 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, _bpm: f32) {
                 0.9925
             };
 
-            // 3. Hi-Hats adaptés au kit
+            // 3. Hi-Hats adaptés au kit (shimmer métallique 808/909 + bruit filtré)
             let n2 = next_noise(st);
             let hp_hat = n2 - st.hat_hp_prev * if st.kit == 6 { 0.75 } else { 0.92 };
             st.hat_hp_prev = n2;
             st.hat_lp += (hp_hat - st.hat_lp) * 0.42;
             let hat_src = if st.kit == 1 { st.hat_lp } else { hp_hat };
+            const HAT_FREQS: [f32; 3] = [3170.0, 4630.0, 6890.0];
+            for k in 0..3 {
+                st.hat_ph[k] += HAT_FREQS[k] / sr;
+                if st.hat_ph[k] >= 1.0 {
+                    st.hat_ph[k] -= 1.0;
+                }
+            }
+            let ring_m = (fast_sin(st.hat_ph[0] * TAU) * fast_sin(st.hat_ph[1] * TAU)
+                + fast_sin(st.hat_ph[2] * TAU) * 0.6)
+                * 0.5;
+            let metal_amt = match st.kit {
+                0 | 4 => 0.38,         // 909 / 808 true metallic shimmer
+                1 | 3 | 5 | 7 => 0.22, // DnB / Dub / Hardtek / IDM
+                _ => 0.12,             // Lo-Fi / Rock
+            };
+            let hat_blend = hat_src * 0.72 + ring_m * metal_amt;
             let hat_scale = match st.kit {
                 1 => 0.44, // DnB hats doux et précis (zéro aigu criard à 174 BPM)
                 2 => 0.26, // Metal dosé
                 _ => 0.78,
             };
-            let mut hat_s = hat_src * st.hat_env * st.hat_vel * st.hat_lvl * hat_scale;
+            let mut hat_s = hat_blend * st.hat_env * st.hat_vel * st.hat_lvl * hat_scale;
             if st.kit == 6 {
                 hat_s = ((hat_s * 14.0) as i32 as f32) / 14.0;
             }

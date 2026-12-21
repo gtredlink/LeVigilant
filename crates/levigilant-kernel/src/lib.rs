@@ -40,7 +40,7 @@ pub enum DirectorStyle {
     Cinema,
     Ambient,
     LoFi,
-    RockMetal,
+    IndustrialEbm,
 }
 
 impl DirectorStyle {
@@ -50,7 +50,7 @@ impl DirectorStyle {
             Self::Cinema => "CINEMA",
             Self::Ambient => "AMBIENT",
             Self::LoFi => "LO-FI",
-            Self::RockMetal => "ROCK / METAL",
+            Self::IndustrialEbm => "INDUS / EBM",
         }
     }
 }
@@ -227,7 +227,7 @@ pub const LOFI_SECTIONS: [SectionSpec; 5] = [
     },
 ];
 
-pub const ROCK_METAL_SECTIONS: [SectionSpec; 5] = [
+pub const INDUS_EBM_SECTIONS: [SectionSpec; 5] = [
     SectionSpec {
         name: "INTRO",
         bars: 4,
@@ -331,7 +331,7 @@ impl KernelState {
             DirectorStyle::Cinema => &CINEMA_SECTIONS,
             DirectorStyle::Ambient => &AMBIENT_SECTIONS,
             DirectorStyle::LoFi => &LOFI_SECTIONS,
-            DirectorStyle::RockMetal => &ROCK_METAL_SECTIONS,
+            DirectorStyle::IndustrialEbm => &INDUS_EBM_SECTIONS,
         }
     }
 
@@ -465,7 +465,7 @@ mod tests {
             (DirectorStyle::Cinema, 20, "CLIMAX"),
             (DirectorStyle::Ambient, 0, "DRIFT"),
             (DirectorStyle::LoFi, 4, "GROOVE A"),
-            (DirectorStyle::RockMetal, 20, "BREAKDOWN"),
+            (DirectorStyle::IndustrialEbm, 20, "BREAKDOWN"),
         ];
         for (style, bar, expected) in cases {
             let mut k = KernelState {

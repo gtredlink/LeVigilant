@@ -92,10 +92,13 @@ const HARMONIES: [[[f32; 4]; 4]; 8] = [
 struct PadState {
     sample_rate: f32,
     phases: [f32; 4],
+    phases_b: [f32; 4],
     cur_hz: [f32; 4],
     lfo_phase: f32,
     lp_l: f32,
+    lp_l2: f32,
     lp_r: f32,
+    lp_r2: f32,
     sc_env: f32,
     prev_kick: f32,
 
@@ -115,10 +118,13 @@ struct PadState {
 static mut STATE: PadState = PadState {
     sample_rate: 48_000.0,
     phases: [0.0, 0.25, 0.5, 0.75],
+    phases_b: [0.13, 0.37, 0.61, 0.89],
     cur_hz: [130.81, 155.56, 196.00, 293.66],
     lfo_phase: 0.0,
     lp_l: 0.0,
+    lp_l2: 0.0,
     lp_r: 0.0,
+    lp_r2: 0.0,
     sc_env: 0.0,
     prev_kick: 0.0,
     level: 0.52,
@@ -149,6 +155,19 @@ fn fast_sin(mut angle: f32) -> f32 {
     let y = (4.0 / PI) * x - (4.0 / (PI * PI)) * x * ax;
     let ay = if y < 0.0 { -y } else { y };
     -(0.225 * (y * ay - y) + y)
+}
+
+#[inline(always)]
+fn poly_blep(t: f32, dt: f32) -> f32 {
+    if t < dt {
+        let x = t / dt;
+        x + x - x * x - 1.0
+    } else if t > 1.0 - dt {
+        let x = (t - 1.0) / dt;
+        x * x + x + x + 1.0
+    } else {
+        0.0
+    }
 }
 
 #[inline(always)]
@@ -240,7 +259,8 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             if st.lfo_phase >= 1.0 {
                 st.lfo_phase -= 1.0;
             }
-            let lfo = 0.5 + 0.5 * fast_sin(st.lfo_phase * TAU);
+            let lfo_l = 0.5 + 0.5 * fast_sin(st.lfo_phase * TAU);
+            let lfo_r = 0.5 + 0.5 * fast_sin((st.lfo_phase + 0.25) * TAU);
 
             let rock_env = if is_rock {
                 let eighth_phase = ((pos / samples_per_8th) % 1.0) as f32;
@@ -251,47 +271,97 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
 
             let mut sum_l = 0.0f32;
             let mut sum_r = 0.0f32;
+            let is_medieval = mode == 7;
 
             for v in 0..4 {
                 let target_f = chord[v] * st.transpose_mul;
                 st.cur_hz[v] += (target_f - st.cur_hz[v]) * 0.003;
-                let det = 1.0 + (v as f32 - 1.5) * (0.002 + st.spread * 0.005);
-                st.phases[v] += (st.cur_hz[v] * det) / sr;
+                let vf = v as f32 - 1.5;
+                let det_a = 1.0 + vf * (0.0018 + st.spread * 0.0045);
+                let det_b = 1.0 - vf * (0.0022 + st.spread * 0.0052) + 0.0028;
+                let dt_a = ((st.cur_hz[v] * det_a) / sr).clamp(0.0001, 0.45);
+                let dt_b = ((st.cur_hz[v] * det_b) / sr).clamp(0.0001, 0.45);
+                st.phases[v] += dt_a;
                 if st.phases[v] >= 1.0 {
                     st.phases[v] -= 1.0;
                 }
-                let p = st.phases[v];
+                st.phases_b[v] += dt_b;
+                if st.phases_b[v] >= 1.0 {
+                    st.phases_b[v] -= 1.0;
+                }
+                let pa = st.phases[v];
+                let pb = st.phases_b[v];
 
-                let sig = if is_rock {
-                    soft_sat((p * 2.0 - 1.0) * 2.4)
-                } else {
-                    let sin_v = fast_sin(p * TAU);
-                    let tri_v = if p < 0.5 {
-                        p * 4.0 - 1.0
+                let (osc_a, osc_b) = if is_rock {
+                    let sa = (pa * 2.0 - 1.0) - poly_blep(pa, dt_a);
+                    let sb = (pb * 2.0 - 1.0) - poly_blep(pb, dt_b);
+                    (soft_sat(sa * 2.0), soft_sat(sb * 2.0))
+                } else if is_medieval {
+                    let sin_a = fast_sin(pa * TAU);
+                    let tri_a = if pa < 0.5 {
+                        pa * 4.0 - 1.0
                     } else {
-                        3.0 - p * 4.0
+                        3.0 - pa * 4.0
                     };
-                    sin_v * (0.65 - st.morph * 0.3) + tri_v * (0.35 + st.morph * 0.3)
+                    let sin_b = fast_sin(pb * TAU);
+                    let tri_b = if pb < 0.5 {
+                        pb * 4.0 - 1.0
+                    } else {
+                        3.0 - pb * 4.0
+                    };
+                    (sin_a * 0.62 + tri_a * 0.38, sin_b * 0.62 + tri_b * 0.38)
+                } else {
+                    // Lush 8-osc Juno-106 / Prophet-6 blend (zero aliasing)
+                    let saw_w = 0.16 + st.morph * 0.24;
+                    let sin_a = fast_sin(pa * TAU);
+                    let tri_a = if pa < 0.5 {
+                        pa * 4.0 - 1.0
+                    } else {
+                        3.0 - pa * 4.0
+                    };
+                    let saw_a = (pa * 2.0 - 1.0) - poly_blep(pa, dt_a);
+                    let sin_b = fast_sin(pb * TAU);
+                    let tri_b = if pb < 0.5 {
+                        pb * 4.0 - 1.0
+                    } else {
+                        3.0 - pb * 4.0
+                    };
+                    let saw_b = (pb * 2.0 - 1.0) - poly_blep(pb, dt_b);
+                    (
+                        sin_a * 0.38 + tri_a * 0.30 + saw_a * saw_w,
+                        sin_b * 0.38 + tri_b * 0.30 + saw_b * saw_w,
+                    )
                 };
 
                 let pan = 0.2 + (v as f32) * 0.2;
-                sum_l += sig * (1.0 - pan);
-                sum_r += sig * pan;
+                sum_l += osc_a * (1.0 - pan) + osc_b * 0.35;
+                sum_r += osc_b * pan + osc_a * 0.35;
             }
 
-            let cut_hz = if is_rock {
-                450.0 + st.s_filter * 2400.0
+            let (cut_l, cut_r) = if is_rock {
+                let c = 450.0 + st.s_filter * 2400.0;
+                (c, c)
             } else {
-                240.0 + (st.s_filter * 0.7 + lfo * 0.25 + st.energy * 0.2).clamp(0.0, 1.0) * 2200.0
+                (
+                    240.0
+                        + (st.s_filter * 0.68 + lfo_l * 0.22 + st.energy * 0.18).clamp(0.0, 1.0)
+                            * 2100.0,
+                    240.0
+                        + (st.s_filter * 0.68 + lfo_r * 0.22 + st.energy * 0.18).clamp(0.0, 1.0)
+                            * 2100.0,
+                )
             };
-            let fc = (TAU * cut_hz / sr).clamp(0.01, 0.65);
-            st.lp_l += fc * (sum_l * 0.38 - st.lp_l);
-            st.lp_r += fc * (sum_r * 0.38 - st.lp_r);
+            let fc_l = (TAU * cut_l / sr).clamp(0.01, 0.55);
+            let fc_r = (TAU * cut_r / sr).clamp(0.01, 0.55);
+            st.lp_l += fc_l * (sum_l * 0.34 - st.lp_l);
+            st.lp_l2 += fc_l * (st.lp_l - st.lp_l2);
+            st.lp_r += fc_r * (sum_r * 0.34 - st.lp_r);
+            st.lp_r2 += fc_r * (st.lp_r - st.lp_r2);
 
             let duck = 1.0 - st.sc_env * st.sidechain * 0.72;
             let gain = st.s_level * duck * rock_env * (0.6 + st.energy * 0.45);
-            OUTPUT_BUF[i] = soft_sat(st.lp_l * gain);
-            OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = soft_sat(st.lp_r * gain);
+            OUTPUT_BUF[i] = soft_sat(st.lp_l2 * gain);
+            OUTPUT_BUF[DEFAULT_BLOCK_SIZE + i] = soft_sat(st.lp_r2 * gain);
         }
     }
 }
