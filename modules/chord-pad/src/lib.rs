@@ -2,8 +2,9 @@
 #![allow(static_mut_refs)]
 
 //! Module WASM `chord-pad` (ABI v2) : Moteur d'accords multi-styles + transposition 12 demi-tons.
-//! - Param 8 : `HARMONY_MODE` (0=DnB Cm9, 1=Techno Phrygian, 2=Rock Power Chords, 3=Dub, 4=Dystopic Lydian, 5=House Dm9, 6=Metal Drop-C)
+//! - Param 8 : `HARMONY_MODE` (0=DnB Cm9, 1=Techno Phrygian, 2=Rock Power Chords, 3=Dub, 4=Dystopic Lydian, 5=House Dm9, 6=Metal Drop-C, 7=Medieval D Dorian)
 //! - Param 9 : `TRANSPOSE` (0..11 demi-tons, synchronisé avec le générateur de tonalité !)
+//! - Param 10 : `METER_7_8` (>=0.5 => 3.5 temps / mesure)
 
 use core::f32::consts::{PI, TAU};
 use levigilant_abi::{ABI_VERSION, DEFAULT_BLOCK_SIZE, IO_BUFFER_FLOATS};
@@ -79,11 +80,11 @@ const HARMONIES: [[[f32; 4]; 4]; 8] = [
         [116.54, 174.61, 233.08, 349.23],
         [103.83, 155.56, 207.65, 311.13],
     ],
-    // 7: Medieval D Dorian Open Fifths & Modal Triads (Dm5 -> C5 -> Gm5 -> Dm5)
+    // 7: Medieval D Dorian Open Fifths & Modal Triads (Dm5 -> C5 -> G -> Dm5)
     [
         [146.83, 220.00, 293.66, 349.23],
         [130.81, 196.00, 261.63, 329.63],
-        [196.00, 293.66, 392.00, 233.08],
+        [196.00, 246.94, 293.66, 392.00],
         [146.83, 220.00, 293.66, 440.00],
     ],
 ];
@@ -108,6 +109,7 @@ struct PadState {
     morph: f32,
     harmony_mode: usize,
     transpose_mul: f32,
+    meter_7_8: bool,
 }
 
 static mut STATE: PadState = PadState {
@@ -129,6 +131,7 @@ static mut STATE: PadState = PadState {
     morph: 0.35,
     harmony_mode: 0,
     transpose_mul: 1.0,
+    meter_7_8: false,
 };
 
 static mut INPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
@@ -189,6 +192,7 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
                 let m = SEMI_MUL[semi];
                 st.transpose_mul = if semi >= 7 { m * 0.5 } else { m };
             }
+            10 => st.meter_7_8 = v >= 0.5,
             _ => {}
         }
     }
@@ -211,7 +215,8 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
         let st = &mut *core::ptr::addr_of_mut!(STATE);
         let sr = st.sample_rate;
         let safe_bpm = bpm.clamp(40.0, 240.0);
-        let samples_per_bar = (sr as f64 * 60.0 / safe_bpm as f64) * 4.0;
+        let beats_per_bar = if st.meter_7_8 { 3.5 } else { 4.0 };
+        let samples_per_bar = (sr as f64 * 60.0 / safe_bpm as f64) * beats_per_bar;
         let samples_per_8th = (sr as f64 * 60.0 / safe_bpm as f64) * 0.5;
         let mode = st.harmony_mode;
         let is_rock = mode == 2 || mode == 6;

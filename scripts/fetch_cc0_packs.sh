@@ -50,12 +50,27 @@ fetch_wav "$TDM/AkaiMPC60/akaimpc60-sd/Snare%201.wav"     "$SAMPLES_DIR/AkaiMPC6
 fetch_wav "$TDM/AkaiMPC60/akaimpc60-hh/Closed%20Hat.wav"  "$SAMPLES_DIR/AkaiMPC60/03_CHat_MPC60.wav"
 fetch_wav "$TDM/AkaiMPC60/akaimpc60-oh/Open%20Hat.wav"    "$SAMPLES_DIR/AkaiMPC60/04_OHat_MPC60.wav"
 
-echo "=== 5. Medieval & Folk Acoustic (sgossner/VCSL — CC0 1.0 Public Domain) ==="
+echo "=== 5. Real Acoustic CC0 Packs (sgossner/VCSL — CC0 1.0 Public Domain) ==="
 VCSL="https://raw.githubusercontent.com/sgossner/VCSL/master"
-fetch_wav "$VCSL/Membranophones/Struck%20Membranophones/Frame%20Drum/HDrumL_Hand_rr1_Sum.wav" "$SAMPLES_DIR/VCSL-Medieval/01_FrameDrum.wav"
-fetch_wav "$VCSL/Membranophones/Struck%20Membranophones/Darbuka/Darbuka_1_hit_vl1_rr1.wav"    "$SAMPLES_DIR/VCSL-Medieval/02_Darbuka.wav"
-fetch_wav "$VCSL/Chordophones/Composite%20Chordophones/Folk%20Harp/EWHarp_Normal_A%232_v2_RR1.wav" "$SAMPLES_DIR/VCSL-Medieval/03_FolkHarp_Low.wav"
-fetch_wav "$VCSL/Chordophones/Composite%20Chordophones/Folk%20Harp/EWHarp_Normal_A%233_v2_RR1.wav" "$SAMPLES_DIR/VCSL-Medieval/04_FolkHarp_High.wav"
+fetch_wav "$VCSL/Membranophones/Struck%20Membranophones/Bass%20Drum%202/bassdrum_hit_ff.wav"                       "$SAMPLES_DIR/VCSL-Medieval/01_BassDrum_Medieval.wav"
+fetch_wav "$VCSL/Membranophones/Struck%20Membranophones/Snare%20Drum,%20Rope%20Tension/Hi/RopeSnare_hi_sn_Main_vl4_rr1.wav" "$SAMPLES_DIR/VCSL-Medieval/02_RopeSnare_Medieval.wav"
+fetch_wav "$VCSL/Idiophones/Struck%20Idiophones/Tambourine%201/Tamb1_Hit_v2_rr1_Mid.wav"                          "$SAMPLES_DIR/VCSL-Medieval/03_Tambourine_Real.wav"
+fetch_wav "$VCSL/Membranophones/Struck%20Membranophones/Frame%20Drum/HDrumL_Hit_v3_rr1_Sum.wav"                   "$SAMPLES_DIR/VCSL-Medieval/04_FrameDrum_Forte.wav"
+
+fetch_wav "$VCSL/Membranophones/Struck%20Membranophones/Bass%20Drum%202/bassdrum_hit_ff.wav"                       "$SAMPLES_DIR/VCSL-Orchestra/01_GranCassa_ff.wav"
+fetch_wav "$VCSL/Membranophones/Struck%20Membranophones/Timpani%201/Hit/Timpani1_Hit_v4_rr1_Sum.wav"              "$SAMPLES_DIR/VCSL-Orchestra/02_Timpani_Hit.wav"
+fetch_wav "$VCSL/Idiophones/Struck%20Idiophones/Clash%20Cymbals%201/cymbal_crash1_mf1.wav"                        "$SAMPLES_DIR/VCSL-Orchestra/03_ClashCymbal.wav"
+fetch_wav "$VCSL/Idiophones/Struck%20Idiophones/Gong%201/gong_f.wav"                                              "$SAMPLES_DIR/VCSL-Orchestra/04_Gong_Real.wav"
+
+fetch_wav "$VCSL/Idiophones/Struck%20Idiophones/Cajon/Cajon_hit1_fff_rr1.wav"                                     "$SAMPLES_DIR/VCSL-WorldPerc/01_Cajon_Bass.wav"
+fetch_wav "$VCSL/Membranophones/Struck%20Membranophones/Darbuka/Darbuka_1_hit_vl2_rr1.wav"                        "$SAMPLES_DIR/VCSL-WorldPerc/02_Darbuka_Real.wav"
+fetch_wav "$VCSL/Membranophones/Struck%20Membranophones/Conga/Conga_HitFM_v2_rr1_Sum.wav"                         "$SAMPLES_DIR/VCSL-WorldPerc/03_Conga_Real.wav"
+fetch_wav "$VCSL/Idiophones/Struck%20Idiophones/Shaker,%20Large/LShaker_Hit_rr1_Mid.wav"                          "$SAMPLES_DIR/VCSL-WorldPerc/04_Shaker_Large.wav"
+
+fetch_wav "$VCSL/Idiophones/Struck%20Idiophones/Tubular%20Bells%201/chimes_D3_ff_rr1.wav"                         "$SAMPLES_DIR/VCSL-AcousticBells/01_TubularBell_D3.wav"
+fetch_wav "$VCSL/Idiophones/Struck%20Idiophones/Hand%20Bells,%20Nepalese/HB_1.wav"                                "$SAMPLES_DIR/VCSL-AcousticBells/02_NepaleseBell.wav"
+fetch_wav "$VCSL/Idiophones/Struck%20Idiophones/Marimba/Marimba_hit_Outrigger_C2_loud_01.wav"                     "$SAMPLES_DIR/VCSL-AcousticBells/03_Marimba_C2.wav"
+fetch_wav "$VCSL/Chordophones/Zithers/Psaltery,%20Bowed%20and%20Plucked/LongBow/BowedPsaltery_D4_Main_LongBow_rr1.wav" "$SAMPLES_DIR/VCSL-AcousticBells/04_BowedPsaltery_D4.wav"
 
 echo "=== 6. Studio Acoustic Metal & Rock Kits (AVL Drumkits via oramics/sampled — Open) ==="
 AVL="https://raw.githubusercontent.com/oramics/sampled/master/DRUMS/avl-drumkits-1.1"

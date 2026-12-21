@@ -35,6 +35,9 @@ pub struct SceneSnapshot {
     /// Arpeggiator algorithm (0=OFF, 1..=8)
     #[serde(default)]
     pub arp_mode: usize,
+    /// Independent melodic / arp clock divider (0=1/4x, 1=1/2x, 2=1x, 3=2x)
+    #[serde(default = "default_melody_div")]
+    pub melody_div: usize,
     /// Extended FX Rack: [Drive, Chorus, Crush, Pump]
     #[serde(default)]
     pub fx_rack: [f32; 4],
@@ -47,6 +50,10 @@ pub struct SceneSnapshot {
     /// Parallel WAV Sampler step masks (S1..S4)
     #[serde(default)]
     pub sample_masks: [u16; 4],
+}
+
+fn default_melody_div() -> usize {
+    2
 }
 
 fn default_drone_level() -> f32 {

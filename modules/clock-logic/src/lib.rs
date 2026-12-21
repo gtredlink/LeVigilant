@@ -3,7 +3,7 @@
 
 //! Module WASM `clock-logic` (ABI v2) :
 //! - Séquenceur 16 pas (4/4) ou 14 pas (7/8) éditable pour KICK / SNARE / HATS (params 8, 9, 10, 12).
-//! - 7 Styles harmoniques & rythmiques (param 11).
+//! - 8 Styles harmoniques & rythmiques (param 11).
 //! - Générateur de riffs musicaux déterministe (param 3 = SEED).
 //! - Jeu en direct clavier PC / MIDI / FM-1 (param 13 = LIVE MIDI) + Enregistrement mélodique quantifié sur 16 pas (param 14).
 
@@ -36,6 +36,8 @@ struct ClockState {
     has_user_melody: bool,
     /// Arpégiateur multi-algorithmes : 0=OFF, 1=UP, 2=DOWN, 3=UP-DOWN, 4=CONVERGE, 5=DIVERGE, 6=OCTAVE, 7=EUCLIDEAN, 8=RANDOM WALK
     arp_mode: usize,
+    /// Diviseur d'horloge mélodique/arp indépendant des drums : 0=1/4x (noire), 1=1/2x (croche), 2=1x (double-croche), 3=2x
+    melody_div: usize,
 }
 
 static mut STATE: ClockState = ClockState {
@@ -56,6 +58,7 @@ static mut STATE: ClockState = ClockState {
     user_melody: [0; 16],
     has_user_melody: false,
     arp_mode: 0,
+    melody_div: 2,
 };
 
 static mut INPUT_BUF: [f32; IO_BUFFER_FLOATS] = [0.0; IO_BUFFER_FLOATS];
@@ -114,7 +117,7 @@ const STYLE_NOTES: [[[f32; 4]; 4]; 8] = [
         [65.41, 77.78, 49.00, 58.27],
         [43.65, 51.91, 65.41, 77.78],
         [51.91, 58.27, 65.41, 77.78],
-        [49.00, 58.27, 65.41, 51.91],
+        [49.00, 58.27, 65.41, 43.65],
     ],
     // 1: Dark Techno (C Phrygien aligné Cm -> Cm7 -> Dbmaj7 -> Cm7)
     [
@@ -173,9 +176,9 @@ const MELODY_GRID: [[u8; 16]; 8] = [
     [1, 0, 1, 0, 2, 0, 3, 1, 1, 0, 1, 0, 4, 0, 3, 2],
     [1, 0, 0, 2, 0, 0, 1, 0, 0, 0, 3, 0, 0, 4, 0, 0],
     [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    [1, 0, 2, 1, 0, 3, 0, 2, 1, 0, 4, 0, 2, 0, 3, 4],
+    [1, 0, 0, 2, 0, 0, 3, 0, 1, 0, 4, 0, 0, 2, 0, 0],
     [1, 1, 1, 0, 2, 0, 1, 1, 0, 3, 1, 1, 0, 4, 2, 0],
-    [1, 0, 2, 0, 3, 0, 4, 3, 1, 0, 3, 2, 4, 0, 2, 0],
+    [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 2, 0],
 ];
 
 #[unsafe(no_mangle)]
@@ -245,6 +248,7 @@ pub extern "C" fn lv_set_param(index: u32, value: f32) {
                 }
             }
             15 => st.arp_mode = ((v * 8.0 + 0.5) as usize).min(8),
+            16 => st.melody_div = ((v * 3.0 + 0.5) as usize).min(3),
             _ => {}
         }
     }
@@ -296,8 +300,24 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             let s16 = (total_steps % loop_len) as usize;
             let bar = ((total_steps / loop_len) % 4) as usize;
 
+            // Independent melodic / arp clock divider (drums & chord bars stay locked to s16 / bar)
+            let mel_rate = match st.melody_div {
+                0 => 0.25f64, // 1/4x (quarter-note cinematic / ambient / strings)
+                1 => 0.50f64, // 1/2x (8th-note half-time dubstep / neuro / trap / medieval / lo-fi)
+                3 => 2.00f64, // 2x   (32nd-note IDM / fast arp)
+                _ => 1.00f64, // 1x   (standard 16th-note groove)
+            };
+            let (mel_total_steps, mel_phase) = if st.melody_div == 2 {
+                (total_steps, phase_in_step)
+            } else {
+                let mf = raw_step_f * mel_rate;
+                let mi = mf as u64;
+                (mi, (mf - mi as f64) as f32)
+            };
+            let mel_s16 = (mel_total_steps % loop_len) as usize;
+
             let step_hash = seed_int
-                ^ ((s16 as u32).wrapping_mul(0x9E37_79B9))
+                ^ ((mel_s16 as u32).wrapping_mul(0x9E37_79B9))
                 ^ ((bar as u32).wrapping_mul(0x85EB_CA6B));
             let h = step_hash ^ (step_hash >> 16);
 
@@ -305,49 +325,51 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             let grid_val = if use_seed_riff {
                 let dt = match style {
                     0 => {
-                        if s16 == 0 {
+                        if mel_s16 == 0 {
                             255
-                        } else if s16 == 6 || s16 == 10 {
+                        } else if mel_s16 == 6 || mel_s16 == 10 {
                             (dens_sq * 125.0) as u32
-                        } else if s16 == 12 {
+                        } else if mel_s16 == 12 {
                             (dens_sq * 85.0) as u32
                         } else {
                             0
                         }
                     }
                     4 => {
-                        if s16 == 0 {
+                        if mel_s16 == 0 {
                             255
-                        } else if s16 == 8 && st.density >= 0.45 {
+                        } else if mel_s16 == 8 && st.density >= 0.45 {
                             (dens_sq * 120.0) as u32
                         } else {
                             0
                         }
                     }
                     7 => {
-                        if s16 == 0 || s16 == 6 || s16 == 8 {
+                        if mel_s16 == 0 {
                             255
-                        } else if s16 == 2 || s16 == 4 || s16 == 10 || s16 == 12 {
-                            (dens_sq * 185.0) as u32
-                        } else if s16 == 14 {
-                            (dens_sq * 120.0) as u32
+                        } else if mel_s16 == 8 {
+                            210
+                        } else if mel_s16 == 4 || mel_s16 == 12 {
+                            (dens_sq * 115.0) as u32
+                        } else if mel_s16 == 6 || mel_s16 == 14 {
+                            (dens_sq * 45.0) as u32
                         } else {
                             0
                         }
                     }
                     3 => {
-                        if s16 == 0 {
+                        if mel_s16 == 0 {
                             255
-                        } else if (s16 & 3) == 0 {
+                        } else if (mel_s16 & 3) == 0 {
                             120
                         } else {
                             (dens_sq * 72.0) as u32
                         }
                     }
                     _ => {
-                        if s16 == 0 {
+                        if mel_s16 == 0 {
                             255
-                        } else if (s16 & 3) == 0 {
+                        } else if (mel_s16 & 3) == 0 {
                             175
                         } else {
                             (dens_sq * 155.0) as u32
@@ -360,13 +382,13 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                     0
                 }
             } else {
-                MELODY_GRID[style][s16]
+                MELODY_GRID[style][mel_s16]
             };
 
             let mut note_slot = 0usize;
             let mut is_trig = false;
             let mut oct_jump = 1.0f32;
-            for k in (0..=s16).rev() {
+            for k in (0..=mel_s16).rev() {
                 let kh = seed_int
                     ^ ((k as u32).wrapping_mul(0x9E37_79B9))
                     ^ ((bar as u32).wrapping_mul(0x85EB_CA6B));
@@ -394,12 +416,14 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                             }
                         }
                         7 => {
-                            if k == 0 || k == 6 || k == 8 {
+                            if k == 0 {
                                 255
-                            } else if k == 2 || k == 4 || k == 10 || k == 12 {
-                                (dens_sq * 185.0) as u32
-                            } else if k == 14 {
-                                (dens_sq * 120.0) as u32
+                            } else if k == 8 {
+                                210
+                            } else if k == 4 || k == 12 {
+                                (dens_sq * 115.0) as u32
+                            } else if k == 6 || k == 14 {
+                                (dens_sq * 45.0) as u32
                             } else {
                                 0
                             }
@@ -440,7 +464,7 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                     {
                         oct_jump = 2.0;
                     }
-                    if k == s16 {
+                    if k == mel_s16 {
                         is_trig = true;
                     }
                     break;
@@ -475,43 +499,43 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                 ];
                 let (idx, gate_on) = match st.arp_mode {
                     // 1: UP
-                    1 => (s16 % 8, true),
+                    1 => (mel_s16 % 8, true),
                     // 2: DOWN
-                    2 => (7 - (s16 % 8), true),
+                    2 => (7 - (mel_s16 % 8), true),
                     // 3: UP-DOWN (14-step ping-pong)
                     3 => {
-                        let p = s16 % 14;
+                        let p = mel_s16 % 14;
                         let i = if p < 8 { p } else { 14 - p };
                         (i.min(7), true)
                     }
                     // 4: CONVERGE (bords -> centre)
                     4 => {
                         const CONV: [usize; 8] = [0, 7, 1, 6, 2, 5, 3, 4];
-                        (CONV[s16 % 8], true)
+                        (CONV[mel_s16 % 8], true)
                     }
                     // 5: DIVERGE (centre -> bords)
                     5 => {
                         const DIV: [usize; 8] = [3, 4, 2, 5, 1, 6, 0, 7];
-                        (DIV[s16 % 8], true)
+                        (DIV[mel_s16 % 8], true)
                     }
                     // 6: OCTAVE JUMP (alterne basse et octave sup)
                     6 => {
-                        let base = (s16 / 2) % 4;
-                        let hi = if (s16 & 1) == 1 { 4 } else { 0 };
+                        let base = (mel_s16 / 2) % 4;
+                        let hi = if (mel_s16 & 1) == 1 { 4 } else { 0 };
                         (base + hi, true)
                     }
                     // 7: EUCLIDEAN E(11,16)
                     7 => {
-                        let hit = ((s16 * 11) % 16) < 11;
-                        ((s16 * 3) % 8, hit)
+                        let hit = ((mel_s16 * 11) % 16) < 11;
+                        ((mel_s16 * 3) % 8, hit)
                     }
                     // 8: RANDOM WALK musical déterministe
                     _ => {
-                        let rw = (h as usize + s16 * 5) % 8;
+                        let rw = (h as usize + mel_s16 * 5) % 8;
                         (rw, (h & 7) != 0)
                     }
                 };
-                let g = if gate_on && phase_in_step < (0.45 + st.groove * 0.40) {
+                let g = if gate_on && mel_phase < (0.45 + st.groove * 0.40) {
                     1.0
                 } else {
                     0.0
@@ -520,24 +544,20 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             } else if st.has_user_melody {
                 let mut u_midi = 0u8;
                 let mut u_trig = false;
-                for k in (0..=s16).rev() {
+                for k in (0..=mel_s16).rev() {
                     if st.user_melody[k] >= 24 {
                         u_midi = st.user_melody[k];
-                        if k == s16 {
+                        if k == mel_s16 {
                             u_trig = true;
                         }
                         break;
                     }
                 }
                 if u_midi >= 24 {
-                    let g = if u_trig && phase_in_step < (0.65 + st.groove * 0.30) {
+                    let g = if st.melody_div <= 1 || style == 0 || style == 4 || style == 7 {
+                        if u_trig && mel_phase < 0.06 { 0.0 } else { 1.0 }
+                    } else if u_trig && mel_phase < (0.65 + st.groove * 0.30) {
                         1.0
-                    } else if style == 0 || style == 4 {
-                        if u_trig && phase_in_step < 0.06 {
-                            0.0
-                        } else {
-                            1.0
-                        }
                     } else {
                         0.0
                     };
@@ -606,7 +626,7 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
                     0.0
                 };
                 (riff_hz * st.transpose_mul, g)
-            } else if safe_bpm <= 68.0 && st.density <= 0.36 {
+            } else if safe_bpm <= 72.0 && st.density <= 0.36 {
                 // ===== MODE AMBIENT CALME / RESPIRATION LENTE =====
                 // Tient une seule note consonante (fondamentale / quinte) sur 1 à 2 mesures entières,
                 // sans jamais déclencher de mélodie rapide en fond.
@@ -627,13 +647,13 @@ pub extern "C" fn lv_process(block_size: u32, sample_pos: u64, bpm: f32) {
             } else {
                 let g = if st.energy < 0.08 {
                     0.0
-                } else if style == 0 || style == 4 {
-                    if is_trig && phase_in_step < 0.08 {
+                } else if st.melody_div <= 1 || style == 0 || style == 4 || style == 7 {
+                    if is_trig && mel_phase < 0.06 {
                         0.0
                     } else {
                         1.0
                     }
-                } else if grid_val != 0 && phase_in_step < (0.55 + st.groove * 0.35) {
+                } else if grid_val != 0 && mel_phase < (0.55 + st.groove * 0.35) {
                     1.0
                 } else {
                     0.0

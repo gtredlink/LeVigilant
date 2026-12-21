@@ -20,7 +20,7 @@ use crate::drone::{
 use crate::midi_export::{MidiExportSpec, export_midi_file};
 use crate::presets::{
     DRUM_KITS, LEAD_ENGINES, PRESETS, PresetCategory, STYLE_NAMES, preset_default_drone,
-    presets_in_category,
+    preset_default_melody_div, presets_in_category,
 };
 use crate::session::{
     MidiLearnMap, MidiLearnTarget, SessionData, load_favorites, save_favorites, save_session,
@@ -57,18 +57,18 @@ use rtrb::{Consumer, Producer};
 use crate::widgets::{
     ALERT_RED, AMBER_GOLD, BORDER_SUBTLE, DroneVisState, EuclidLayer, NEON_CYAN, NEON_MAGENTA,
     NEON_MINT, OrbitalView, PANEL_DARK, PulsarView, RgbWaveView, ScopeView, TEXT_MUTED, VectorView,
-    apply_cyber_theme, compute_spectrum_32, draw_abyss_3d_terrain, draw_bus_probe_meters,
-    draw_cable_connector, draw_drone_visualizer, draw_euclid_knob, draw_euclid_stack_radar,
-    draw_orbital_mandala, draw_phosphor_scope, draw_pulsar_tunnel, draw_rgb_waveform_and_stems,
-    draw_rotary_encoder_learn, draw_sonar_phase_scope, draw_sonar_waterfall, draw_sound_lab_xy_pad,
-    draw_spectrum_32, draw_step_counter_16, draw_stereo_vectorscope, draw_submarine_badge,
+    XyPadSpec, apply_cyber_theme, compute_spectrum_32, draw_abyss_3d_terrain,
+    draw_bus_probe_meters, draw_cable_connector, draw_drone_visualizer, draw_euclid_knob,
+    draw_euclid_stack_radar, draw_orbital_mandala, draw_phosphor_scope, draw_phosphor_xy_pad,
+    draw_pulsar_tunnel, draw_rgb_waveform_and_stems, draw_rotary_encoder_learn,
+    draw_sonar_phase_scope, draw_sonar_waterfall, draw_spectrum_32, draw_step_counter_16,
+    draw_stereo_vectorscope, draw_submarine_badge,
 };
 
 const SCOPE_HISTORY: usize = 1024;
 const SCOPE_WINDOW: usize = 512;
 
 const HUMAN_NAMES: [&str; 5] = ["SEQUENCER", "LEAD / BASS", "CHORDS", "DRUMS", "FX SPACE"];
-const DRONE_MODES: [&str; 4] = ["WARM SUB", "FIFTH", "SHIMMER", "DARK SUB"];
 const ARP_MODES: [&str; 9] = [
     "ARP OFF",
     "UP",
@@ -424,6 +424,7 @@ pub struct LeVigilantApp {
     drum_kit: usize,
     style_mode: usize,
     arp_mode: usize,
+    melody_div: usize,
     pattern_line: String,
     // Mutation élastique bornée par Anchor (façon Sillon) + Barre TARGET multi-pistes
     mutate_amount: f32,
@@ -454,12 +455,17 @@ pub struct LeVigilantApp {
     macros_manual_lock: bool,
     melody_manual_lock: bool,
     sampler_link_drums: bool,
-    // Sound Lab organique (Pad XY + dérive autonome)
+    // Sound Lab organique (Pad XY + dérive autonome) & Pads XY généralisés
     lab_xy: (f32, f32),
+    lab_xy_mode: usize,
     lab_organic_drift: bool,
     lab_organic_depth: f32,
     lab_drift_phase: f32,
     lab_last_drift_sync: std::time::Instant,
+    fx_xy_mode: usize,
+    drone_xy_mode: usize,
+    macros_xy_view: bool,
+    macros_xy_pair: usize,
     // Rack FX étendu : [Drive, Chorus, Crush, Pump] + Stutter live
     fx_rack: [f32; 4],
     stutter_held: f32,
@@ -634,6 +640,7 @@ impl LeVigilantApp {
             drum_kit: 1,
             style_mode: 0,
             arp_mode: 0,
+            melody_div: 2,
             pattern_line: "k: x.........x..... | s: ....x.......x... | h: xxxxxxxxxxxxxxxx"
                 .to_string(),
             mutate_amount: 0.35,
@@ -662,10 +669,15 @@ impl LeVigilantApp {
             melody_manual_lock: false,
             sampler_link_drums: true,
             lab_xy: (0.52, 0.50),
+            lab_xy_mode: 0,
             lab_organic_drift: false,
             lab_organic_depth: 0.35,
             lab_drift_phase: 0.0,
             lab_last_drift_sync: std::time::Instant::now(),
+            fx_xy_mode: 0,
+            drone_xy_mode: 0,
+            macros_xy_view: false,
+            macros_xy_pair: 0,
             fx_rack: [0.0; 4],
             stutter_held: 0.0,
             auto_mutate_bars: 0,
@@ -2011,12 +2023,83 @@ impl LeVigilantApp {
         let is_acoustic_kit = self
             .active_preset_idx
             .and_then(|i| PRESETS.get(i))
-            .is_some_and(|p| matches!(p.category, PresetCategory::RockMetal) && p.drum_kit == 2);
+            .is_some_and(|p| {
+                (matches!(p.category, PresetCategory::RockMetal) && p.drum_kit == 2)
+                    || (matches!(p.category, PresetCategory::WorldMedieval)
+                        && !p.name.contains("Tibetan"))
+                    || (matches!(p.category, PresetCategory::GamingRetro)
+                        && p.name.contains("Dungeon"))
+            });
         if is_acoustic_kit {
             self.sample_bars[0] = self.kick_bars;
             self.sample_bars[1] = self.snare_bars;
             self.sample_bars[2] = self.hat_bars;
             self.sync_single_bar_aliases();
+        }
+    }
+
+    fn apply_lab_xy(&mut self, x: f32, y: f32) {
+        let x = x.clamp(0.0, 1.0);
+        let y = y.clamp(0.0, 1.0);
+        match self.lab_xy_mode {
+            0 => {
+                // TIMBRE / SPACE
+                for (node, param, value) in [
+                    (1u32, 0u32, (0.14 + x * 0.80).clamp(0.0, 1.0)),
+                    (1, 1, (0.18 + x * 0.76).clamp(0.0, 1.0)),
+                    (1, 2, (0.22 + y * 0.68).clamp(0.0, 1.0)),
+                    (2, 1, (0.24 + y * 0.68).clamp(0.0, 1.0)),
+                    (4, 3, (0.16 + y * 0.68).clamp(0.0, 1.0)),
+                ] {
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(node),
+                        param,
+                        value,
+                    });
+                }
+            }
+            1 => {
+                // FILTER / RESO
+                for (node, param, value) in [
+                    (1u32, 1u32, (0.10 + x * 0.86).clamp(0.0, 1.0)),
+                    (4, 0, (0.20 + x * 0.76).clamp(0.0, 1.0)),
+                    (4, 1, (0.08 + y * 0.82).clamp(0.0, 1.0)),
+                    (1, 0, (0.15 + y * 0.78).clamp(0.0, 1.0)),
+                ] {
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(node),
+                        param,
+                        value,
+                    });
+                }
+            }
+            2 => {
+                // CHORD / ATMOS
+                for (node, param, value) in [
+                    (2u32, 2u32, (0.15 + x * 0.80).clamp(0.0, 1.0)),
+                    (2, 1, (0.18 + x * 0.76).clamp(0.0, 1.0)),
+                    (4, 2, (0.06 + y * 0.74).clamp(0.0, 1.0)),
+                    (4, 3, (0.12 + y * 0.80).clamp(0.0, 1.0)),
+                ] {
+                    self.dispatch_command(ControlCommand::SetNodeParam {
+                        node: NodeId(node),
+                        param,
+                        value,
+                    });
+                }
+            }
+            _ => {
+                // DRUM / GRIT
+                self.dispatch_command(ControlCommand::SetNodeParam {
+                    node: NodeId(3),
+                    param: 3,
+                    value: (0.20 + x * 0.78).clamp(0.0, 1.0),
+                });
+                self.fx_rack[0] = (x * 0.65).clamp(0.0, 0.75);
+                self.fx_rack[2] = (y * 0.58).clamp(0.0, 0.70);
+                self.fx_rack[3] = (y * 0.72).clamp(0.0, 0.85);
+                self.sync_fx_rack();
+            }
         }
     }
 
@@ -2058,6 +2141,11 @@ impl LeVigilantApp {
             value: self.arp_mode as f32 / 8.0,
         });
         self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(0),
+            param: 16,
+            value: self.melody_div as f32 / 3.0,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(1),
             param: 8,
             value: self.lead_engine as f32 / 11.0,
@@ -2071,6 +2159,11 @@ impl LeVigilantApp {
             node: NodeId(2),
             param: 9,
             value: semi / 11.0,
+        });
+        self.dispatch_command(ControlCommand::SetNodeParam {
+            node: NodeId(2),
+            param: 10,
+            value: if self.meter_7_8 { 1.0 } else { 0.0 },
         });
         self.dispatch_command(ControlCommand::SetNodeParam {
             node: NodeId(3),
@@ -3081,11 +3174,12 @@ impl LeVigilantApp {
             format!("{bpm}/60/4")
         };
 
+        let mel_rate_lbl = ["1/4x", "1/2x", "1x", "2x"][self.melody_div.min(3)];
         let mut out = String::with_capacity(1400);
         out.push_str(&format!(
             "// LeVigilant -> Strudel.cc Live Mirror\n\
              // Track : {preset_name} | {bpm} BPM ({meter_str}) | Key {:+} st | {style_label}\n\
-             // Voice : {engine_label} | Kit: {kit_label}\n\
+             // Voice : {engine_label} | Mel Rate: {mel_rate_lbl} | Kit: {kit_label}\n\
              setcps({cps_expr})\n\n\
              stack(\n",
             self.key_transpose
@@ -3110,7 +3204,7 @@ impl LeVigilantApp {
             String::new()
         };
         let drum_mute = if self.node_muted[3] {
-            ".gain(0) // MUTED"
+            ".gain(0) /* MUTED */"
         } else {
             ""
         };
@@ -3127,17 +3221,12 @@ impl LeVigilantApp {
                 format!("<{inner}>")
             }
         };
-        let slow_str = if pb > 1 {
-            format!(".slow({pb})")
-        } else {
-            String::new()
-        };
         out_drums.push_str(&format!(
             "  // === DRUMS ({kit_label}, {pb} bar(s)) ===\n\
              \x20 stack(\n\
-             \x20   s(\"bd\").struct(\"{}\"){slow_str}.gain({:.2}),\n\
-             \x20   s(\"sd\").struct(\"{}\"){slow_str}.gain({:.2}),\n\
-             \x20   s(\"hh\").struct(\"{}\"){slow_str}.gain({:.2})\n\
+             \x20   s(\"bd\").struct(\"{}\").gain({:.2}),\n\
+             \x20   s(\"sd\").struct(\"{}\").gain({:.2}),\n\
+             \x20   s(\"hh\").struct(\"{}\").gain({:.2})\n\
              \x20 ).bank(\"{bank}\"){swing_str}{drum_mute},\n\n",
             fmt_bar_struct(&self.kick_bars),
             k_gain,
@@ -3160,22 +3249,45 @@ impl LeVigilantApp {
                 any_sample = true;
             }
             let lower = self.sampler_names[slot].to_ascii_lowercase();
-            let s_tok = if lower.contains("kick") || lower.contains("bd") || lower.contains("sub") {
+            let s_tok = if lower.contains("bass")
+                || lower.contains("kick")
+                || lower.contains("bd")
+                || lower.contains("bodhran")
+                || lower.contains("cajon")
+                || lower.contains("grancassa")
+                || lower.contains("frame")
+                || lower.contains("sub")
+            {
                 "bd"
-            } else if lower.contains("snare") || lower.contains("sd") {
+            } else if lower.contains("snare")
+                || lower.contains("sd")
+                || lower.contains("tapan")
+                || lower.contains("davul")
+            {
                 "sd"
             } else if lower.contains("clap") || lower.contains("cp") {
                 "cp"
+            } else if lower.contains("tamb") || lower.contains("shaker") || lower.contains("chat") {
+                "hh"
             } else if lower.contains("hat") || lower.contains("hh") || lower.contains("cym") {
                 "oh"
-            } else if lower.contains("rim") {
-                "rim"
+            } else if lower.contains("darbuka")
+                || lower.contains("timpani")
+                || lower.contains("conga")
+                || lower.contains("tom")
+            {
+                "lt"
             } else {
-                "perc"
+                "rim"
             };
             let smpl_gain = (self.sampler_gain * 0.78).clamp(0.05, 1.0);
+            let smpl_mute = if self.sampler_muted {
+                ".gain(0) /* MUTED */"
+            } else {
+                ""
+            };
             out.push_str(&format!(
-                "  s(\"{s_tok}\").bank(\"{bank}\").struct(\"{}\").gain({smpl_gain:.2}), // S{}: {}\n",
+                "  s(\"{s_tok}\").bank(\"{bank}\").struct(\"{}\").gain({smpl_gain:.2}){smpl_mute}, // S{}: {}\n",
                 Self::mask_to_strudel_struct(mask, steps),
                 slot + 1,
                 self.sampler_names[slot]
@@ -3261,15 +3373,15 @@ impl LeVigilantApp {
                     None,
                     None,
                     None,
+                    None,
+                    None,
+                    None,
+                    None,
                     Some(48),
                     None,
                     None,
-                    Some(52),
-                    Some(50),
                     None,
                     None,
-                    None,
-                    Some(47),
                     None,
                     None,
                     None,
@@ -3280,16 +3392,16 @@ impl LeVigilantApp {
                     None,
                     Some(41),
                     None,
-                    Some(45),
                     None,
+                    Some(45),
                     None,
                     Some(38),
                     None,
                     Some(48),
                     None,
-                    Some(45),
                     None,
                     Some(41),
+                    None,
                     None,
                 ],
                 6 => {
@@ -3307,6 +3419,24 @@ impl LeVigilantApp {
                     }
                     p
                 }
+                7 => [
+                    Some(50),
+                    None,
+                    None,
+                    None,
+                    Some(53),
+                    None,
+                    None,
+                    None,
+                    Some(57),
+                    None,
+                    None,
+                    None,
+                    Some(60),
+                    None,
+                    Some(55),
+                    None,
+                ],
                 _ => [
                     Some(36),
                     None,
@@ -3340,7 +3470,7 @@ impl LeVigilantApp {
             .clamp(0.05, 1.0);
         let voice_chain = match self.lead_engine {
             0 => format!(".s(\"sawtooth\").lpf({lead_flt}).lpq(8).lpenv(3).decay({lead_dec:.2})"),
-            1 => format!(".s(\"supersaw\").detune(0.35).lpf({lead_flt}).decay({lead_dec:.2})"),
+            1 => format!(".s(\"supersaw\").lpf({lead_flt}).decay({lead_dec:.2})"),
             2 => format!(
                 ".s(\"sawtooth\").lpf({lead_flt}).distort(0.75).decay({:.2})",
                 lead_dec.min(0.24)
@@ -3351,18 +3481,24 @@ impl LeVigilantApp {
             6 => format!(".s(\"sawtooth\").lpf({lead_flt}).lpq(6).lpenv(2.5).decay({lead_dec:.2})"),
             7 => format!(".s(\"sine\").fm(4.2).fmh(3).lpf({lead_flt}).decay({lead_dec:.2})"),
             8 => format!(
-                ".s(\"pluck\").lpf({lead_flt}).decay({:.2}) /* LUTE/HARP KS */",
+                ".s(\"triangle\").lpf({lead_flt}).decay({:.2}).sustain(0) /* LUTE/HARP KS */",
                 lead_dec.max(0.28)
             ),
             9 => format!(
                 ".s(\"sawtooth\").bpf(1100).bpq(3.2).vib(5.2).decay({lead_dec:.2}) /* HURDY/PIPE */"
             ),
             10 => format!(
-                ".s(\"sine\").fm(1.8).fmh(7).tremolo(0.25).decay({lead_dec:.2}) /* RHODES/WURLI */"
+                ".s(\"sine\").fm(1.8).fmh(7).lpf({lead_flt}).decay({lead_dec:.2}).sustain(0.15) /* RHODES/WURLI */"
             ),
             _ => format!(
                 ".s(\"supersaw\").attack(0.18).release(0.65).lpf({lead_flt}) /* ANALOG STRINGS */"
             ),
+        };
+        let mel_rate_str = match self.melody_div {
+            0 => ".slow(4)",
+            1 => ".slow(2)",
+            3 => ".fast(2)",
+            _ => "",
         };
         let arp_chain = if self.arp_mode > 0 {
             let arp_lbl = ARP_MODES.get(self.arp_mode).copied().unwrap_or("ARP");
@@ -3371,13 +3507,13 @@ impl LeVigilantApp {
             String::new()
         };
         let lead_mute = if self.node_muted[1] {
-            ".gain(0) // MUTED"
+            ".gain(0) /* MUTED */"
         } else {
             ""
         };
         out.push_str(&format!(
             "  // === LEAD / BASS ({engine_label}) ===\n\
-             \x20 note(\"{}\")\n\
+             \x20 note(\"{}\"){mel_rate_str}\n\
              \x20   {voice_chain}{arp_chain}.gain({lead_gain:.2}){lead_mute},\n\n",
             lead_tokens.join(" ")
         ));
@@ -3385,10 +3521,10 @@ impl LeVigilantApp {
         // 4. CHORDS PAD (exact 4-bar voicings matching chord-pad + key_transpose)
         let chord_midis: [[i32; 4]; 4] = match self.style_mode {
             1 => [
-                [48, 49, 55, 60],
-                [48, 51, 55, 61],
-                [49, 55, 56, 60],
+                [48, 55, 60, 63],
                 [48, 51, 55, 58],
+                [49, 53, 56, 60],
+                [48, 55, 58, 63],
             ],
             2 => [
                 [52, 59, 64, 71],
@@ -3403,16 +3539,16 @@ impl LeVigilantApp {
                 [43, 46, 50, 55],
             ],
             4 => [
-                [53, 57, 59, 64],
+                [53, 57, 60, 64],
                 [55, 59, 62, 67],
                 [57, 60, 64, 67],
-                [53, 57, 60, 64],
+                [53, 57, 60, 67],
             ],
             5 => [
                 [50, 53, 57, 64],
                 [55, 58, 62, 65],
                 [58, 62, 65, 69],
-                [57, 61, 64, 67],
+                [57, 60, 64, 67],
             ],
             6 => [
                 [48, 55, 60, 67],
@@ -3423,7 +3559,7 @@ impl LeVigilantApp {
             7 => [
                 [50, 57, 62, 65],
                 [48, 55, 60, 64],
-                [55, 62, 67, 58],
+                [55, 59, 62, 67],
                 [50, 57, 62, 69],
             ],
             _ => [
@@ -3449,27 +3585,38 @@ impl LeVigilantApp {
         let ch_gain =
             (self.track_levels[1] * self.bank.pages[2].slots[0].value * 0.72).clamp(0.05, 0.85);
         let ch_mute = if self.node_muted[2] {
-            ".gain(0) // MUTED"
+            ".gain(0) /* MUTED */"
         } else {
             ""
         };
         let ch_comma = if self.drone_enabled { "," } else { "" };
         out.push_str(&format!(
             "  // === CHORDS PAD ({style_label}) ===\n\
-             \x20 note(\"<{chord_seq}>\").slow(4)\n\
+             \x20 note(\"<{chord_seq}>\")\n\
              \x20   .s(\"supersaw\").lpf({ch_flt}).attack(0.18).release(0.65).gain({ch_gain:.2}){ch_mute}{ch_comma}\n"
         ));
 
-        // 5. BACKGROUND DRONE (optional, Sillon-inspired)
+        // 5. BACKGROUND DRONE (synced to live root, interval & level)
         if self.drone_enabled {
-            let root = (36 + tr).clamp(24, 60) as u8;
-            let fifth = (root as i32 + 7).clamp(24, 72) as u8;
-            let dr_gain = (self.drone_level * 0.45).clamp(0.05, 0.55);
+            let eff_root = self.drone.effective_root(self.drone_auto_root_semi()) as i32;
+            let root = (36 + eff_root).clamp(24, 60) as u8;
+            let iv_semi: i32 = match self.drone.interval {
+                0 => 0,
+                1 => 7,
+                2 => 12,
+                3 => 5,
+                4 => 3,
+                5 => 4,
+                6 => 10,
+                _ => 19,
+            };
+            let second = (root as i32 + iv_semi).clamp(24, 79) as u8;
+            let dr_gain = (self.drone.level * 0.45).clamp(0.05, 0.55);
             out.push_str(&format!(
                 "\n  // === BACKGROUND DRONE ===\n\
-                 \x20 note(\"[{},{}]\").s(\"sine\").lpf(420).gain({dr_gain:.2}).room(0.65)\n",
+                 \x20 note(\"[{},{}]\").s(\"sine\").lpf(420).attack(0.6).release(1.2).gain({dr_gain:.2}).room(0.65)\n",
                 Self::strudel_note_name(root),
-                Self::strudel_note_name(fifth),
+                Self::strudel_note_name(second),
             ));
         }
 
@@ -3615,6 +3762,7 @@ impl LeVigilantApp {
         self.lead_engine = p.lead_engine;
         self.drum_kit = p.drum_kit;
         self.style_mode = p.style_mode;
+        self.melody_div = preset_default_melody_div(p);
         self.arp_mode = 0;
         self.key_transpose = 0;
         self.clear_user_melody();
@@ -3626,7 +3774,9 @@ impl LeVigilantApp {
         // Chaque preset reçoit un seed et un swing fidèles à son genre (Ambient / Cinema / Metal / Dungeon restent sur leur grille curatée !)
         let preset_seed = if matches!(
             p.category,
-            PresetCategory::AmbientDrone | PresetCategory::CinemaOst
+            PresetCategory::AmbientDrone
+                | PresetCategory::CinemaOst
+                | PresetCategory::WorldMedieval
         ) || (matches!(p.category, PresetCategory::RockMetal)
             && p.style_mode == 6)
             || (matches!(p.category, PresetCategory::GamingRetro) && p.name.contains("Dungeon"))
@@ -3776,21 +3926,26 @@ impl LeVigilantApp {
             }
             PresetCategory::GamingRetro => {
                 if p.name.contains("Dungeon") {
-                    Some(("VCSL-Medieval", [p.kick_mask, p.snare_mask, 1 << 0, 1 << 8]))
+                    Some((
+                        "VCSL-Medieval",
+                        [p.kick_mask, p.snare_mask, p.hat_mask & 0x5555, 0],
+                    ))
                 } else {
                     None
                 }
             }
             PresetCategory::WorldMedieval => {
                 if p.name.contains("Tibetan") {
-                    None
+                    Some(("VCSL-AcousticBells", [0, 1 << 0, 0, 0]))
                 } else {
-                    let (h_lo, h_hi) = if p.meter_7_8 {
-                        ((1 << 0) | (1 << 8), (1 << 4) | (1 << 10))
-                    } else {
-                        ((1 << 0) | (1 << 10), (1 << 4) | (1 << 12))
-                    };
-                    Some(("VCSL-Medieval", [p.kick_mask, p.snare_mask, h_lo, h_hi]))
+                    Some(("VCSL-Medieval", [p.kick_mask, p.snare_mask, p.hat_mask, 0]))
+                }
+            }
+            PresetCategory::CinemaOst => {
+                if !p.mute_drums && !p.name.contains("Noir") {
+                    Some(("VCSL-Orchestra", [p.kick_mask, p.snare_mask, 0, 0]))
+                } else {
+                    None
                 }
             }
             PresetCategory::LoFiChill => Some((
@@ -3809,7 +3964,10 @@ impl LeVigilantApp {
                 if p.name.contains("Garage") {
                     Some(("TR-909", [0, 0, p.snare_mask, 0]))
                 } else if p.name.contains("Afro") {
-                    None
+                    Some((
+                        "VCSL-WorldPerc",
+                        [0, p.snare_mask, p.hat_mask & 0x5555, p.hat_mask & 0xAAAA],
+                    ))
                 } else {
                     Some(("TR-909", [0, 0, p.snare_mask, p.hat_mask & 0x4444]))
                 }
@@ -3825,6 +3983,20 @@ impl LeVigilantApp {
                 self.sample_masks = masks;
                 loaded_local = true;
             }
+        }
+        let is_medieval_perc_kit = (matches!(p.category, PresetCategory::WorldMedieval)
+            && !p.name.contains("Tibetan"))
+            || (matches!(p.category, PresetCategory::GamingRetro) && p.name.contains("Dungeon"));
+        if is_medieval_perc_kit && !loaded_local {
+            // Fallback to built-in organic Bodhran / Tapan / Tambourine kit when samples/ is absent
+            self.load_sample_pack(2);
+            let h_mask = if matches!(p.category, PresetCategory::GamingRetro) {
+                p.hat_mask & 0x5555
+            } else {
+                p.hat_mask
+            };
+            self.sample_masks = [p.kick_mask, p.snare_mask, h_mask, 0];
+            loaded_local = true;
         }
         if !loaded_local {
             let target_pack = p.category.default_sample_pack();
@@ -3940,14 +4112,13 @@ impl LeVigilantApp {
             }
             PresetCategory::WorldMedieval => {
                 if !p.name.contains("Tibetan") {
-                    self.sampler_gain = 1.14;
-                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.14));
-                    if loaded_local {
-                        self.dispatch_command(ControlCommand::SetNodeMuted {
-                            node: NodeId(3),
-                            muted: true,
-                        });
-                    }
+                    self.sampler_gain = 1.06;
+                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.06));
+                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerPunch(0.42));
+                    self.dispatch_command(ControlCommand::SetNodeMuted {
+                        node: NodeId(3),
+                        muted: true,
+                    });
                 } else {
                     self.fx_rack[1] = 0.24; // Singing bowl stereo shimmer
                 }
@@ -3985,9 +4156,10 @@ impl LeVigilantApp {
                     self.fx_rack[2] = 0.14;
                 } else if p.name.contains("Ghibli") {
                     self.fx_rack[1] = 0.24; // Music-box warmth
-                } else if p.name.contains("Dungeon") && loaded_local {
-                    self.sampler_gain = 1.10;
-                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.10));
+                } else if p.name.contains("Dungeon") {
+                    self.sampler_gain = 1.06;
+                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerGain(1.06));
+                    let _ = self.cmd_tx.push(AudioCommand::SetSamplerPunch(0.42));
                     self.dispatch_command(ControlCommand::SetNodeMuted {
                         node: NodeId(3),
                         muted: true,
@@ -4309,9 +4481,10 @@ impl LeVigilantApp {
                 self.kernel.macros.morph,
             ],
             drone_enabled: self.drone_enabled,
-            drone_level: self.drone_level,
-            drone_mode: self.drone_mode,
+            drone_level: self.drone.level,
+            drone_mode: self.drone.interval,
             arp_mode: self.arp_mode,
+            melody_div: self.melody_div,
             fx_rack: self.fx_rack,
             key_transpose: self.key_transpose,
             user_melody: self.user_melody_ui,
@@ -4329,11 +4502,12 @@ impl LeVigilantApp {
         self.style_mode = snap.style_mode.min(STYLE_NAMES.len() - 1);
         self.drone_enabled = snap.drone_enabled;
         self.drone_level = snap.drone_level;
-        self.drone_mode = snap.drone_mode.min(DRONE_MODES.len() - 1);
+        self.drone_mode = snap.drone_mode.min(7);
         self.drone.level = self.drone_level;
         self.drone.interval = self.drone_mode;
         self.sync_drone();
         self.arp_mode = snap.arp_mode.min(ARP_MODES.len() - 1);
+        self.melody_div = snap.melody_div.min(3);
         self.fx_rack = snap.fx_rack;
         self.key_transpose = snap.key_transpose.clamp(-5, 6);
         self.kick_bars = [snap.kick_mask; 4];
@@ -4671,6 +4845,27 @@ impl LeVigilantApp {
             }
             return (notes, "Ambient Breath");
         }
+        if matches!(self.selected_category, PresetCategory::WorldMedieval) {
+            // Calm lyrical D Dorian ballad phrasing (4-5 breathing notes in warm D3..A4 register)
+            let mut notes = [0u8; 16];
+            let deg_a = (rng.next_u64() as usize) % 3;
+            let deg_b = (deg_a + 2 + (rng.next_u64() as usize % 2)).min(7);
+            let deg_c = (deg_a + 4 + (rng.next_u64() as usize % 2)).min(7);
+            let deg_d = (deg_a + 1 + (rng.next_u64() as usize % 3)).min(7);
+            let step2 = if rng.next_f32() < 0.55 { 4 } else { 6 };
+            notes[0] = scale[deg_a].clamp(50, 69);
+            notes[step2] = scale[deg_b].clamp(50, 69);
+            if step_count > 8 {
+                notes[8] = scale[deg_c].clamp(50, 69);
+            }
+            if step_count > 12 {
+                notes[12] = scale[deg_d].clamp(50, 69);
+            }
+            if step_count == 16 && rng.next_f32() < 0.40 {
+                notes[14] = scale[(deg_a + 2).min(7)].clamp(50, 69);
+            }
+            return (notes, "Bardic Ballad");
+        }
         let allowed: &[usize] = match self.selected_category {
             PresetCategory::DubAndBass | PresetCategory::RockMetal => &[0, 1, 5],
             PresetCategory::LoFiChill | PresetCategory::WorldMedieval => &[0, 4, 6, 2],
@@ -4705,7 +4900,7 @@ impl LeVigilantApp {
         let allow_oct = !matches!(
             self.selected_category,
             PresetCategory::DubAndBass | PresetCategory::RockMetal
-        );
+        ) && self.style_mode != 7;
         let oct_shift: u8 = if allow_oct && self.style_mode != 0 && rng.next_f32() < 0.25 {
             12
         } else {
@@ -5231,21 +5426,7 @@ impl eframe::App for LeVigilantApp {
                     .clamp(0.04, 0.96);
                 let ny = (self.lab_xy.1 + (p * std::f32::consts::TAU * 0.43 + 1.2).sin() * d)
                     .clamp(0.04, 0.96);
-                self.dispatch_command(ControlCommand::SetNodeParam {
-                    node: NodeId(1),
-                    param: 0,
-                    value: (0.15 + nx * 0.78).clamp(0.0, 1.0),
-                });
-                self.dispatch_command(ControlCommand::SetNodeParam {
-                    node: NodeId(1),
-                    param: 1,
-                    value: (0.18 + nx * 0.74).clamp(0.0, 1.0),
-                });
-                self.dispatch_command(ControlCommand::SetNodeParam {
-                    node: NodeId(2),
-                    param: 1,
-                    value: (0.25 + ny * 0.68).clamp(0.0, 1.0),
-                });
+                self.apply_lab_xy(nx, ny);
             }
         }
         if self.pad_hold_timer > 0.0 {
@@ -5530,11 +5711,312 @@ impl eframe::App for LeVigilantApp {
                         )
                         .clicked()
                     {
-                        self.queue_gen_track();
+                    self.queue_gen_track();
                     }
                 });
             });
-            ui.add_space(5.0);
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(2.0);
+            // Global persistent track mute/unmute strip visible from every tab
+            let mut strip_node_mute: Option<(usize, bool)> = None;
+            let mut strip_solo_toggle: Option<usize> = None;
+            let mut strip_sampler_toggle = false;
+            let mut strip_drone_toggle = false;
+            let mut strip_all_on = false;
+            let mut strip_clear_solo = false;
+            let mut strip_open_packs = false;
+            let mut strip_cycle_mel_rate = false;
+            let any_muted_or_solo = self.solo_node.is_some()
+                || self.node_muted[1]
+                || self.node_muted[2]
+                || self.sampler_muted
+                || !self.drone_enabled;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(
+                    RichText::new("TRACKS:")
+                        .monospace()
+                        .strong()
+                        .size(8.8)
+                        .color(TEXT_MUTED),
+                );
+                let tracks: [(usize, &str, Color32); 3] = [
+                    (1, "LEAD", NEON_MINT),
+                    (2, "CHORDS", Color32::from_rgb(145, 130, 255)),
+                    (3, "SYN DRUM", NEON_MAGENTA),
+                ];
+                for (n_idx, lbl, col) in tracks {
+                    let muted = self.node_muted[n_idx];
+                    let is_solo = self.solo_node == Some(n_idx);
+                    let text = if muted {
+                        format!("{lbl} [M]")
+                    } else if is_solo {
+                        format!("{lbl} [S]")
+                    } else {
+                        lbl.to_string()
+                    };
+                    let fg = if muted {
+                        ALERT_RED
+                    } else if is_solo {
+                        AMBER_GOLD
+                    } else {
+                        col
+                    };
+                    let fill = if muted {
+                        Color32::from_rgb(44, 14, 18)
+                    } else if is_solo {
+                        Color32::from_rgb(52, 42, 14)
+                    } else {
+                        Color32::from_rgb(14, 24, 34)
+                    };
+                    let resp = ui.add(
+                        egui::Button::new(
+                            RichText::new(text)
+                                .monospace()
+                                .strong()
+                                .size(9.0)
+                                .color(fg),
+                        )
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if muted {
+                                Color32::from_rgba_unmultiplied(255, 86, 102, 120)
+                            } else if is_solo {
+                                AMBER_GOLD
+                            } else {
+                                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 100)
+                            },
+                        ))
+                        .min_size(Vec2::new(0.0, 18.0)),
+                    );
+                    if resp.clicked() {
+                        strip_node_mute = Some((n_idx, !muted));
+                    }
+                    if resp.secondary_clicked() {
+                        strip_solo_toggle = Some(n_idx);
+                    }
+                    resp.on_hover_text("Clic : Mute/Unmute · Clic droit : Solo");
+                }
+                let s_lbl = if self.sampler_muted {
+                    "SAMPLER [M]"
+                } else {
+                    "SAMPLER"
+                };
+                let s_fg = if self.sampler_muted {
+                    ALERT_RED
+                } else {
+                    NEON_CYAN
+                };
+                let s_fill = if self.sampler_muted {
+                    Color32::from_rgb(44, 14, 18)
+                } else {
+                    Color32::from_rgb(14, 24, 34)
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(s_lbl)
+                                .monospace()
+                                .strong()
+                                .size(9.0)
+                                .color(s_fg),
+                        )
+                        .fill(s_fill)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if self.sampler_muted {
+                                Color32::from_rgba_unmultiplied(255, 86, 102, 120)
+                            } else {
+                                Color32::from_rgba_unmultiplied(
+                                    NEON_CYAN.r(),
+                                    NEON_CYAN.g(),
+                                    NEON_CYAN.b(),
+                                    100,
+                                )
+                            },
+                        ))
+                        .min_size(Vec2::new(0.0, 18.0)),
+                    )
+                    .on_hover_text("Mute/Unmute le sampler WAV (kits reels VCSL / integres)")
+                    .clicked()
+                {
+                    strip_sampler_toggle = true;
+                }
+                let drone_col = Color32::from_rgb(175, 145, 255);
+                let d_muted = !self.drone_enabled;
+                let d_lbl = if d_muted { "DRONE [M]" } else { "DRONE" };
+                let d_fg = if d_muted { ALERT_RED } else { drone_col };
+                let d_fill = if d_muted {
+                    Color32::from_rgb(44, 14, 18)
+                } else {
+                    Color32::from_rgb(20, 18, 38)
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(d_lbl)
+                                .monospace()
+                                .strong()
+                                .size(9.0)
+                                .color(d_fg),
+                        )
+                        .fill(d_fill)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if d_muted {
+                                Color32::from_rgba_unmultiplied(255, 86, 102, 120)
+                            } else {
+                                Color32::from_rgba_unmultiplied(
+                                    drone_col.r(),
+                                    drone_col.g(),
+                                    drone_col.b(),
+                                    110,
+                                )
+                            },
+                        ))
+                        .min_size(Vec2::new(0.0, 18.0)),
+                    )
+                    .on_hover_text("Activer/Couper le Dual-Drone stereo depuis n'importe quel onglet")
+                    .clicked()
+                {
+                    strip_drone_toggle = true;
+                }
+
+                ui.separator();
+                if ui
+                    .small_button(
+                        RichText::new("ALL ON")
+                            .monospace()
+                            .strong()
+                            .size(8.8)
+                            .color(if any_muted_or_solo {
+                                AMBER_GOLD
+                            } else {
+                                TEXT_MUTED
+                            }),
+                    )
+                    .on_hover_text("Demuter toutes les pistes utiles (et quitter le mode Solo)")
+                    .clicked()
+                {
+                    strip_all_on = true;
+                }
+                let mel_lbl = ["MEL 1/4x", "MEL 1/2x", "MEL 1x", "MEL 2x"][self.melody_div.min(3)];
+                let mel_col = match self.melody_div {
+                    0 | 1 => NEON_MINT,
+                    3 => AMBER_GOLD,
+                    _ => TEXT_MUTED,
+                };
+                if ui
+                    .small_button(RichText::new(mel_lbl).monospace().strong().size(8.8).color(mel_col))
+                    .on_hover_text("Vitesse melodique / arpegiateur independante des drums (1/4x -> 1/2x -> 1x -> 2x)")
+                    .clicked()
+                {
+                    strip_cycle_mel_rate = true;
+                }
+                if let Some(sn) = self.solo_node {
+                    let sname = match sn {
+                        1 => "LEAD",
+                        2 => "CHORDS",
+                        3 => "SYN DRUM",
+                        _ => "TRACK",
+                    };
+                    if ui
+                        .small_button(
+                            RichText::new(format!("SOLO: {sname} (X)"))
+                                .monospace()
+                                .strong()
+                                .size(8.8)
+                                .color(AMBER_GOLD),
+                        )
+                        .clicked()
+                    {
+                        strip_clear_solo = true;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let pack_hint = if !self.sampler_names[0].is_empty() {
+                        format!("PACK: {}", self.sampler_names[0])
+                    } else {
+                        format!("PACK: {}", SAMPLE_PACK_NAMES[self.active_sample_pack])
+                    };
+                    if ui
+                        .small_button(
+                            RichText::new(pack_hint)
+                                .monospace()
+                                .size(8.6)
+                                .color(NEON_CYAN),
+                        )
+                        .on_hover_text("Ouvrir l'onglet MIXER pour choisir un pack WAV ou integre")
+                        .clicked()
+                    {
+                        strip_open_packs = true;
+                    }
+                });
+            });
+            if let Some((n_idx, m)) = strip_node_mute {
+                self.solo_node = None;
+                self.dispatch_command(ControlCommand::SetNodeMuted {
+                    node: NodeId(n_idx as u32),
+                    muted: m,
+                });
+            }
+            if let Some(n_idx) = strip_solo_toggle {
+                self.toggle_solo(n_idx);
+            }
+            if strip_sampler_toggle {
+                self.sampler_muted = !self.sampler_muted;
+                self.sync_rt_sampler_sequencer(self.sampler_muted);
+            }
+            if strip_drone_toggle {
+                self.drone_enabled = !self.drone_enabled;
+                self.sync_drone();
+            }
+            if strip_clear_solo
+                && let Some(sn) = self.solo_node
+            {
+                self.toggle_solo(sn);
+            }
+            if strip_all_on {
+                self.solo_node = None;
+                for n_idx in 1..=2 {
+                    self.dispatch_command(ControlCommand::SetNodeMuted {
+                        node: NodeId(n_idx as u32),
+                        muted: false,
+                    });
+                }
+                let sampler_has_kit = self.sample_masks.iter().any(|&m| m != 0);
+                let exclusive_acoustic = self
+                    .active_preset_idx
+                    .and_then(|i| PRESETS.get(i))
+                    .is_some_and(|p| {
+                        (matches!(p.category, PresetCategory::WorldMedieval)
+                            && !p.name.contains("Tibetan"))
+                            || (matches!(p.category, PresetCategory::GamingRetro)
+                                && p.name.contains("Dungeon"))
+                            || (matches!(p.category, PresetCategory::RockMetal)
+                                && p.drum_kit == 2)
+                    });
+                if !exclusive_acoustic || !sampler_has_kit {
+                    self.dispatch_command(ControlCommand::SetNodeMuted {
+                        node: NodeId(3),
+                        muted: false,
+                    });
+                }
+                self.sampler_muted = false;
+                self.sync_rt_sampler_sequencer(false);
+                self.drone_enabled = true;
+                self.sync_drone();
+            }
+            if strip_open_packs {
+                self.view_tab = MainViewTab::Mixer;
+            }
+            if strip_cycle_mel_rate {
+                self.melody_div = (self.melody_div + 1) % 4;
+                self.sync_sequencer_and_engines();
+            }
+            ui.add_space(4.0);
         });
 
         // ============================================================
@@ -6314,6 +6796,25 @@ impl eframe::App for LeVigilantApp {
                                     ui.label(RichText::new(format!("O{:+}", self.play_octave)).monospace().size(9.0).color(NEON_CYAN));
                                     if ui.small_button("OCT+").clicked() {
                                         self.play_octave = (self.play_octave + 1).min(2);
+                                    }
+                                    ui.separator();
+                                    for (di, dlbl) in ["1/4x", "1/2x", "1x", "2x"].iter().enumerate() {
+                                        let on = self.melody_div == di;
+                                        if ui
+                                            .selectable_label(
+                                                on,
+                                                RichText::new(*dlbl)
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(8.8)
+                                                    .color(if on { NEON_MINT } else { TEXT_MUTED }),
+                                            )
+                                            .on_hover_text("Diviseur d'horloge melodique independant des percussions")
+                                            .clicked()
+                                        {
+                                            self.melody_div = di;
+                                            eng_dirty = true;
+                                        }
                                     }
                                     if ui
                                         .selectable_label(
@@ -8315,37 +8816,131 @@ impl eframe::App for LeVigilantApp {
                             });
 
                             ui.add_space(4.0);
-                            // Row 2: Live Dual-Breath Visualizer
+                            // Row 2: Live Dual-Breath Visualizer + Dual-Drone Phosphor XY Pad
                             let eff = self.drone_auto.effective_params(&self.drone);
-                            draw_drone_visualizer(
-                                ui,
-                                DroneVisState {
-                                    width: left_w - 4.0,
-                                    height: 92.0,
-                                    enabled: self.drone_enabled,
-                                    key_label,
-                                    interval_label: iv_label,
-                                    level: eff.level,
-                                    wave: eff.wave,
-                                    cutoff: eff.cutoff,
-                                    reso: eff.reso,
-                                    lfo_rate: eff.lfo_rate,
-                                    lfo_depth: eff.lfo_depth,
-                                    xmod: eff.xmod,
-                                    swell_depth: eff.swell_depth,
-                                    swell_beats: eff.swell_beats(),
-                                    morph_sec: eff.morph_seconds(),
-                                    time_sec: self.drone_vis_time,
-                                    evolve_active: self.drone_auto.evolve_enabled,
-                                    wander_active: self.drone_auto.wander_bars > 0,
-                                    active_gestures: [
-                                        self.drone_auto.gesture_active(0),
-                                        self.drone_auto.gesture_active(1),
-                                        self.drone_auto.gesture_active(2),
-                                        self.drone_auto.gesture_active(3),
-                                    ],
-                                },
-                            );
+                            let drone_pad_w = (left_w * 0.36).clamp(195.0, 265.0);
+                            let drone_vis_w = (left_w - drone_pad_w - 14.0).max(220.0);
+                            ui.horizontal_top(|ui| {
+                                draw_drone_visualizer(
+                                    ui,
+                                    DroneVisState {
+                                        width: drone_vis_w,
+                                        height: 136.0,
+                                        enabled: self.drone_enabled,
+                                        key_label,
+                                        interval_label: iv_label,
+                                        level: eff.level,
+                                        wave: eff.wave,
+                                        cutoff: eff.cutoff,
+                                        reso: eff.reso,
+                                        lfo_rate: eff.lfo_rate,
+                                        lfo_depth: eff.lfo_depth,
+                                        xmod: eff.xmod,
+                                        swell_depth: eff.swell_depth,
+                                        swell_beats: eff.swell_beats(),
+                                        morph_sec: eff.morph_seconds(),
+                                        time_sec: self.drone_vis_time,
+                                        evolve_active: self.drone_auto.evolve_enabled,
+                                        wander_active: self.drone_auto.wander_bars > 0,
+                                        active_gestures: [
+                                            self.drone_auto.gesture_active(0),
+                                            self.drone_auto.gesture_active(1),
+                                            self.drone_auto.gesture_active(2),
+                                            self.drone_auto.gesture_active(3),
+                                        ],
+                                    },
+                                );
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        for (mi, mlbl) in ["CUT/RES", "WAV/XMD", "DLY/REV"].iter().enumerate() {
+                                            let on = self.drone_xy_mode == mi;
+                                            if ui
+                                                .selectable_label(
+                                                    on,
+                                                    RichText::new(*mlbl)
+                                                        .monospace()
+                                                        .size(8.4)
+                                                        .color(if on { drone_violet } else { TEXT_MUTED }),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.drone_xy_mode = mi;
+                                            }
+                                        }
+                                    });
+                                    let (mut dx, mut dy, eff_xy, tl, br, xt, yt, def_xy) =
+                                        match self.drone_xy_mode {
+                                            1 => (
+                                                self.drone.wave,
+                                                self.drone.xmod,
+                                                (eff.wave, eff.xmod),
+                                                "XMOD HARMONIC",
+                                                "WAVE MORPH",
+                                                "WAV",
+                                                "XMD",
+                                                (0.28, 0.14),
+                                            ),
+                                            2 => (
+                                                self.drone.delay_send,
+                                                self.drone.rev_send,
+                                                (eff.delay_send, eff.rev_send),
+                                                "REVERB HALL",
+                                                "ECHO SEND",
+                                                "DLY",
+                                                "REV",
+                                                (0.32, 0.56),
+                                            ),
+                                            _ => (
+                                                self.drone.cutoff,
+                                                self.drone.reso,
+                                                (eff.cutoff, eff.reso),
+                                                "RESONANCE",
+                                                "CUTOFF OPEN",
+                                                "CUT",
+                                                "RES",
+                                                (0.42, 0.24),
+                                            ),
+                                        };
+                                    let dspec = XyPadSpec {
+                                        width: drone_pad_w,
+                                        height: 116.0,
+                                        top_left: tl,
+                                        bottom_right: br,
+                                        x_tag: xt,
+                                        y_tag: yt,
+                                        accent: drone_violet,
+                                        y_accent: NEON_MINT,
+                                        default_xy: def_xy,
+                                        drift_active: self.drone_auto.evolve_enabled,
+                                        live_xy: if self.drone_auto.evolve_enabled {
+                                            Some(eff_xy)
+                                        } else {
+                                            None
+                                        },
+                                        time_sec: self.drone_vis_time,
+                                        center_cross: false,
+                                    };
+                                    if draw_phosphor_xy_pad(ui, &dspec, &mut dx, &mut dy) {
+                                        match self.drone_xy_mode {
+                                            1 => {
+                                                self.drone.wave = dx;
+                                                self.drone.xmod = dy;
+                                            }
+                                            2 => {
+                                                self.drone.delay_send = dx;
+                                                self.drone.rev_send = dy;
+                                            }
+                                            _ => {
+                                                self.drone.cutoff = dx;
+                                                self.drone.reso = dy;
+                                            }
+                                        }
+                                        self.drone_enabled = true;
+                                        dirty = true;
+                                    }
+                                });
+                            });
 
                             ui.add_space(4.0);
                             // Row 3: 3 organized tactile knob banks
@@ -8835,57 +9430,155 @@ impl eframe::App for LeVigilantApp {
 
                             ui.add_space(6.0);
                             if self.fx_selected_bus == 0 {
-                                // MASTER BUS (dub-space + FX Rack + DJ Perform)
+                                // MASTER BUS (dub-space + FX Rack + DJ Perform + Kaoss XY Pad)
+                                let fx_pad_w = (left_w * 0.36).clamp(195.0, 290.0);
                                 ui.group(|ui| {
                                     ui.label(RichText::new("MASTER SPACE & RACK").monospace().strong().size(9.5).color(AMBER_GOLD));
                                     let mut m_cmds: Vec<(u32, f32)> = Vec::new();
                                     let mut r_dirty = false;
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (p_idx, lbl, col) in [
-                                            (0u32, "CUTOFF", NEON_CYAN),
-                                            (1, "RESO", NEON_CYAN),
-                                            (2, "DLY MIX", NEON_MINT),
-                                            (3, "REVERB", NEON_MINT),
-                                        ] {
-                                            let mut v = self.bank.pages[4].slots[p_idx as usize].value;
-                                            let txt = format!("{:.0}%", v * 100.0);
-                                            if draw_euclid_knob(ui, p_idx as usize + 1, lbl, &txt, &mut v, 0.45, col) {
-                                                m_cmds.push((p_idx, v));
+                                    ui.horizontal_top(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                for (p_idx, lbl, col) in [
+                                                    (0u32, "CUTOFF", NEON_CYAN),
+                                                    (1, "RESO", NEON_CYAN),
+                                                    (2, "DLY MIX", NEON_MINT),
+                                                    (3, "REVERB", NEON_MINT),
+                                                ] {
+                                                    let mut v = self.bank.pages[4].slots[p_idx as usize].value;
+                                                    let txt = format!("{:.0}%", v * 100.0);
+                                                    if draw_euclid_knob(ui, p_idx as usize + 1, lbl, &txt, &mut v, 0.45, col) {
+                                                        m_cmds.push((p_idx, v));
+                                                    }
+                                                }
+                                            });
+                                            ui.horizontal_wrapped(|ui| {
+                                                for (ri, lbl, col) in [
+                                                    (0usize, "DRIVE", ALERT_RED),
+                                                    (1, "CHORUS", NEON_CYAN),
+                                                    (2, "CRUSH", AMBER_GOLD),
+                                                    (3, "PUMP", NEON_MAGENTA),
+                                                ] {
+                                                    let txt = format!("{:.0}%", self.fx_rack[ri] * 100.0);
+                                                    if draw_euclid_knob(ui, ri + 5, lbl, &txt, &mut self.fx_rack[ri], 0.0, col) {
+                                                        r_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(RichText::new("DJ HPF/LPF").monospace().size(9.5).color(NEON_CYAN));
+                                                if ui.add_sized(Vec2::new(150.0, 18.0), egui::Slider::new(&mut self.dj_filter, -1.0..=1.0).fixed_decimals(2)).changed() {
+                                                    let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(self.dj_filter));
+                                                }
+                                                if ui.small_button("0").clicked() {
+                                                    self.dj_filter = 0.0;
+                                                    let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(0.0));
+                                                }
+                                                let ts_resp = ui.add(
+                                                    egui::Button::new(RichText::new("TAPE STOP").monospace().size(9.5).color(if self.tape_stop_held { Color32::BLACK } else { ALERT_RED }))
+                                                        .fill(if self.tape_stop_held { ALERT_RED } else { PANEL_DARK }),
+                                                );
+                                                let ts_down = ts_resp.is_pointer_button_down_on();
+                                                if ts_down != self.tape_stop_held {
+                                                    self.tape_stop_held = ts_down;
+                                                    let _ = self.cmd_tx.push(AudioCommand::SetTapeStop(ts_down));
+                                                }
+                                            });
+                                        });
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                for (mi, mlbl) in ["DJ FLT/SPC", "CUT/RESO", "DRV/CRUSH"].iter().enumerate() {
+                                                    let on = self.fx_xy_mode == mi;
+                                                    if ui
+                                                        .selectable_label(
+                                                            on,
+                                                            RichText::new(*mlbl)
+                                                                .monospace()
+                                                                .size(8.2)
+                                                                .color(if on { NEON_CYAN } else { TEXT_MUTED }),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.fx_xy_mode = mi;
+                                                    }
+                                                }
+                                            });
+                                            let (mut fx_x, mut fx_y, tl, br, xt, yt, def_xy, acc, y_acc, mid_c) =
+                                                match self.fx_xy_mode {
+                                                    1 => (
+                                                        self.bank.pages[4].slots[0].value,
+                                                        self.bank.pages[4].slots[1].value,
+                                                        "RESONANCE",
+                                                        "CUTOFF OPEN",
+                                                        "CUT",
+                                                        "RES",
+                                                        (0.80, 0.25),
+                                                        NEON_CYAN,
+                                                        AMBER_GOLD,
+                                                        false,
+                                                    ),
+                                                    2 => (
+                                                        self.fx_rack[0],
+                                                        self.fx_rack[2],
+                                                        "LO-FI CRUSH",
+                                                        "TAPE DRIVE",
+                                                        "DRV",
+                                                        "CRS",
+                                                        (0.0, 0.0),
+                                                        ALERT_RED,
+                                                        AMBER_GOLD,
+                                                        false,
+                                                    ),
+                                                    _ => (
+                                                        (self.dj_filter + 1.0) * 0.5,
+                                                        self.bank.pages[4].slots[3].value,
+                                                        "REVERB / ECHO",
+                                                        "LPF < 0 > HPF",
+                                                        "FLT",
+                                                        "SPC",
+                                                        (0.5, 0.30),
+                                                        NEON_CYAN,
+                                                        NEON_MINT,
+                                                        true,
+                                                    ),
+                                                };
+                                            let fspec = XyPadSpec {
+                                                width: fx_pad_w,
+                                                height: 154.0,
+                                                top_left: tl,
+                                                bottom_right: br,
+                                                x_tag: xt,
+                                                y_tag: yt,
+                                                accent: acc,
+                                                y_accent: y_acc,
+                                                default_xy: def_xy,
+                                                drift_active: false,
+                                                live_xy: None,
+                                                time_sec: self.drone_vis_time,
+                                                center_cross: mid_c,
+                                            };
+                                            if draw_phosphor_xy_pad(ui, &fspec, &mut fx_x, &mut fx_y) {
+                                                match self.fx_xy_mode {
+                                                    1 => {
+                                                        m_cmds.push((0, fx_x));
+                                                        m_cmds.push((1, fx_y));
+                                                    }
+                                                    2 => {
+                                                        self.fx_rack[0] = fx_x;
+                                                        self.fx_rack[2] = fx_y;
+                                                        r_dirty = true;
+                                                    }
+                                                    _ => {
+                                                        self.dj_filter = (fx_x * 2.0 - 1.0).clamp(-1.0, 1.0);
+                                                        let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(self.dj_filter));
+                                                        m_cmds.push((3, fx_y));
+                                                        m_cmds.push((2, (fx_y * 0.72).clamp(0.0, 1.0)));
+                                                    }
+                                                }
                                             }
-                                        }
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (ri, lbl, col) in [
-                                            (0usize, "DRIVE", ALERT_RED),
-                                            (1, "CHORUS", NEON_CYAN),
-                                            (2, "CRUSH", AMBER_GOLD),
-                                            (3, "PUMP", NEON_MAGENTA),
-                                        ] {
-                                            let txt = format!("{:.0}%", self.fx_rack[ri] * 100.0);
-                                            if draw_euclid_knob(ui, ri + 5, lbl, &txt, &mut self.fx_rack[ri], 0.0, col) {
-                                                r_dirty = true;
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new("DJ HPF/LPF").monospace().size(9.5).color(NEON_CYAN));
-                                        if ui.add_sized(Vec2::new(170.0, 18.0), egui::Slider::new(&mut self.dj_filter, -1.0..=1.0).fixed_decimals(2)).changed() {
-                                            let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(self.dj_filter));
-                                        }
-                                        if ui.small_button("0").clicked() {
-                                            self.dj_filter = 0.0;
-                                            let _ = self.cmd_tx.push(AudioCommand::SetDjFilter(0.0));
-                                        }
-                                        let ts_resp = ui.add(
-                                            egui::Button::new(RichText::new("TAPE STOP").monospace().size(9.5).color(if self.tape_stop_held { Color32::BLACK } else { ALERT_RED }))
-                                                .fill(if self.tape_stop_held { ALERT_RED } else { PANEL_DARK }),
-                                        );
-                                        let ts_down = ts_resp.is_pointer_button_down_on();
-                                        if ts_down != self.tape_stop_held {
-                                            self.tape_stop_held = ts_down;
-                                            let _ = self.cmd_tx.push(AudioCommand::SetTapeStop(ts_down));
-                                        }
+                                        });
                                     });
                                     for (p_idx, v) in m_cmds {
                                         self.dispatch_command(ControlCommand::SetNodeParam {
@@ -8901,11 +9594,12 @@ impl eframe::App for LeVigilantApp {
                                     }
                                 });
                             } else {
-                                // PER-TRACK INSERT FX (LEAD / CHORDS / DRUMS / SAMPLER)
+                                // PER-TRACK INSERT FX (LEAD / CHORDS / DRUMS / SAMPLER) + Kaoss XY Pad
                                 let ti = self.fx_selected_bus - 1;
                                 let mut fx = self.track_fx[ti];
                                 let mut fx_dirty = false;
                                 let mut apply_to_multi = false;
+                                let fx_pad_w = (left_w * 0.36).clamp(195.0, 290.0);
                                 ui.group(|ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
@@ -8937,49 +9631,144 @@ impl eframe::App for LeVigilantApp {
                                         }
                                     });
                                     ui.add_space(4.0);
-                                    let mut flt_norm = (fx.filter + 1.0) * 0.5;
-                                    let flt_t = if fx.filter.abs() < 0.03 {
-                                        "FLAT".to_string()
-                                    } else if fx.filter < 0.0 {
-                                        format!("HP {:.0}%", -fx.filter * 100.0)
-                                    } else {
-                                        format!("LP {:.0}%", fx.filter * 100.0)
-                                    };
-                                    ui.horizontal_wrapped(|ui| {
-                                        if draw_euclid_knob(ui, 1, "FILTER", &flt_t, &mut flt_norm, 0.5, NEON_CYAN) {
-                                            fx.filter = (flt_norm * 2.0 - 1.0).clamp(-1.0, 1.0);
-                                            fx_dirty = true;
-                                        }
-                                        let r_t = format!("{:.0}%", fx.reso * 100.0);
-                                        if draw_euclid_knob(ui, 2, "RESO", &r_t, &mut fx.reso, 0.0, NEON_CYAN) {
-                                            fx_dirty = true;
-                                        }
-                                        let d_t = format!("{:.0}%", fx.drive * 100.0);
-                                        if draw_euclid_knob(ui, 3, "DRIVE", &d_t, &mut fx.drive, 0.0, ALERT_RED) {
-                                            fx_dirty = true;
-                                        }
-                                        let m_t = format!("{:.0}%", fx.mod_fx * 100.0);
-                                        if draw_euclid_knob(ui, 4, "MOD/CHOR", &m_t, &mut fx.mod_fx, 0.0, NEON_MINT) {
-                                            fx_dirty = true;
-                                        }
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        let c_t = format!("{:.0}%", fx.crush * 100.0);
-                                        if draw_euclid_knob(ui, 5, "CRUSH", &c_t, &mut fx.crush, 0.0, AMBER_GOLD) {
-                                            fx_dirty = true;
-                                        }
-                                        let e_t = format!("{:.0}%", fx.delay * 100.0);
-                                        if draw_euclid_knob(ui, 6, "BPM ECHO", &e_t, &mut fx.delay, 0.0, NEON_CYAN) {
-                                            fx_dirty = true;
-                                        }
-                                        let g_t = format!("{:.0}%", fx.gate * 100.0);
-                                        if draw_euclid_knob(ui, 7, "GATE", &g_t, &mut fx.gate, 0.0, NEON_MAGENTA) {
-                                            fx_dirty = true;
-                                        }
-                                        let w_t = format!("{:.0}%", fx.wet * 100.0);
-                                        if draw_euclid_knob(ui, 8, "DRY/WET", &w_t, &mut fx.wet, 1.0, NEON_MINT) {
-                                            fx_dirty = true;
-                                        }
+                                    ui.horizontal_top(|ui| {
+                                        ui.vertical(|ui| {
+                                            let mut flt_norm = (fx.filter + 1.0) * 0.5;
+                                            let flt_t = if fx.filter.abs() < 0.03 {
+                                                "FLAT".to_string()
+                                            } else if fx.filter < 0.0 {
+                                                format!("HP {:.0}%", -fx.filter * 100.0)
+                                            } else {
+                                                format!("LP {:.0}%", fx.filter * 100.0)
+                                            };
+                                            ui.horizontal_wrapped(|ui| {
+                                                if draw_euclid_knob(ui, 1, "FILTER", &flt_t, &mut flt_norm, 0.5, NEON_CYAN) {
+                                                    fx.filter = (flt_norm * 2.0 - 1.0).clamp(-1.0, 1.0);
+                                                    fx_dirty = true;
+                                                }
+                                                let r_t = format!("{:.0}%", fx.reso * 100.0);
+                                                if draw_euclid_knob(ui, 2, "RESO", &r_t, &mut fx.reso, 0.0, NEON_CYAN) {
+                                                    fx_dirty = true;
+                                                }
+                                                let d_t = format!("{:.0}%", fx.drive * 100.0);
+                                                if draw_euclid_knob(ui, 3, "DRIVE", &d_t, &mut fx.drive, 0.0, ALERT_RED) {
+                                                    fx_dirty = true;
+                                                }
+                                                let m_t = format!("{:.0}%", fx.mod_fx * 100.0);
+                                                if draw_euclid_knob(ui, 4, "MOD/CHOR", &m_t, &mut fx.mod_fx, 0.0, NEON_MINT) {
+                                                    fx_dirty = true;
+                                                }
+                                            });
+                                            ui.horizontal_wrapped(|ui| {
+                                                let c_t = format!("{:.0}%", fx.crush * 100.0);
+                                                if draw_euclid_knob(ui, 5, "CRUSH", &c_t, &mut fx.crush, 0.0, AMBER_GOLD) {
+                                                    fx_dirty = true;
+                                                }
+                                                let e_t = format!("{:.0}%", fx.delay * 100.0);
+                                                if draw_euclid_knob(ui, 6, "BPM ECHO", &e_t, &mut fx.delay, 0.0, NEON_CYAN) {
+                                                    fx_dirty = true;
+                                                }
+                                                let g_t = format!("{:.0}%", fx.gate * 100.0);
+                                                if draw_euclid_knob(ui, 7, "GATE", &g_t, &mut fx.gate, 0.0, NEON_MAGENTA) {
+                                                    fx_dirty = true;
+                                                }
+                                                let w_t = format!("{:.0}%", fx.wet * 100.0);
+                                                if draw_euclid_knob(ui, 8, "DRY/WET", &w_t, &mut fx.wet, 1.0, NEON_MINT) {
+                                                    fx_dirty = true;
+                                                }
+                                            });
+                                        });
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                for (mi, mlbl) in ["FLT/RESO", "DRV/CRUSH", "ECHO/GATE"].iter().enumerate() {
+                                                    let on = self.fx_xy_mode == mi;
+                                                    if ui
+                                                        .selectable_label(
+                                                            on,
+                                                            RichText::new(*mlbl)
+                                                                .monospace()
+                                                                .size(8.2)
+                                                                .color(if on { NEON_CYAN } else { TEXT_MUTED }),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.fx_xy_mode = mi;
+                                                    }
+                                                }
+                                            });
+                                            let (mut ix, mut iy, tl, br, xt, yt, def_xy, acc, y_acc, mid_c) =
+                                                match self.fx_xy_mode {
+                                                    1 => (
+                                                        fx.drive,
+                                                        fx.crush,
+                                                        "BIT CRUSH",
+                                                        "DRIVE SAT",
+                                                        "DRV",
+                                                        "CRS",
+                                                        (0.0, 0.0),
+                                                        ALERT_RED,
+                                                        AMBER_GOLD,
+                                                        false,
+                                                    ),
+                                                    2 => (
+                                                        fx.delay,
+                                                        fx.gate,
+                                                        "TRANCE GATE",
+                                                        "BPM ECHO",
+                                                        "DLY",
+                                                        "GAT",
+                                                        (0.0, 0.0),
+                                                        NEON_CYAN,
+                                                        NEON_MAGENTA,
+                                                        false,
+                                                    ),
+                                                    _ => (
+                                                        (fx.filter + 1.0) * 0.5,
+                                                        fx.reso,
+                                                        "RESONANCE",
+                                                        "HP < 0 > LP",
+                                                        "FLT",
+                                                        "RES",
+                                                        (0.5, 0.0),
+                                                        NEON_CYAN,
+                                                        AMBER_GOLD,
+                                                        true,
+                                                    ),
+                                                };
+                                            let ispec = XyPadSpec {
+                                                width: fx_pad_w,
+                                                height: 148.0,
+                                                top_left: tl,
+                                                bottom_right: br,
+                                                x_tag: xt,
+                                                y_tag: yt,
+                                                accent: acc,
+                                                y_accent: y_acc,
+                                                default_xy: def_xy,
+                                                drift_active: false,
+                                                live_xy: None,
+                                                time_sec: self.drone_vis_time,
+                                                center_cross: mid_c,
+                                            };
+                                            if draw_phosphor_xy_pad(ui, &ispec, &mut ix, &mut iy) {
+                                                match self.fx_xy_mode {
+                                                    1 => {
+                                                        fx.drive = ix;
+                                                        fx.crush = iy;
+                                                    }
+                                                    2 => {
+                                                        fx.delay = ix;
+                                                        fx.gate = iy;
+                                                    }
+                                                    _ => {
+                                                        fx.filter = (ix * 2.0 - 1.0).clamp(-1.0, 1.0);
+                                                        fx.reso = iy;
+                                                    }
+                                                }
+                                                fx_dirty = true;
+                                            }
+                                        });
                                     });
                                 });
                                 if fx_dirty {
@@ -9162,18 +9951,77 @@ impl eframe::App for LeVigilantApp {
                                     }
 
                                     ui.add_space(6.0);
-                                    // Pad XY organique + Dérive vivante + Génétique Sound Design
+                                    // Pad XY organique agrandi + 4 cibles + Dérive vivante + Génétique Sound Design
                                     let mut xy_changed = false;
                                     let mut lab_flavor: Option<usize> = None;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(RichText::new("XY TARGET:").monospace().size(8.6).color(TEXT_MUTED));
+                                        for (mi, mlbl) in [
+                                            "TIMBRE/SPACE",
+                                            "FLT/RESO",
+                                            "CHRD/ATMOS",
+                                            "DRUM/GRIT",
+                                        ]
+                                        .iter()
+                                        .enumerate()
+                                        {
+                                            let on = self.lab_xy_mode == mi;
+                                            if ui
+                                                .selectable_label(
+                                                    on,
+                                                    RichText::new(*mlbl)
+                                                        .monospace()
+                                                        .strong()
+                                                        .size(8.6)
+                                                        .color(if on { AMBER_GOLD } else { TEXT_MUTED }),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.lab_xy_mode = mi;
+                                            }
+                                        }
+                                    });
+                                    let lab_pad_w = (left_w * 0.48).clamp(245.0, 345.0);
+                                    let (tl, br, xt, yt, acc, y_acc) = match self.lab_xy_mode {
+                                        1 => ("RESO / BITE", "CUTOFF OPEN", "FLT", "RES", NEON_CYAN, AMBER_GOLD),
+                                        2 => ("DEEP ECHO", "WIDE CHORD", "CHRD", "ATM", Color32::from_rgb(175, 145, 255), NEON_MINT),
+                                        3 => ("CRUSH / PUMP", "PUNCH / DRV", "DRV", "GRT", ALERT_RED, NEON_MAGENTA),
+                                        _ => ("WARM / SPACE", "BRIGHT / BITE", "TIM", "SPC", AMBER_GOLD, NEON_MINT),
+                                    };
+                                    let live_xy = if self.lab_organic_drift && self.kernel.playing {
+                                        let d = self.lab_organic_depth.clamp(0.0, 1.0) * 0.22;
+                                        let p = self.lab_drift_phase;
+                                        Some((
+                                            (self.lab_xy.0 + (p * std::f32::consts::TAU * 0.71).sin() * d)
+                                                .clamp(0.04, 0.96),
+                                            (self.lab_xy.1 + (p * std::f32::consts::TAU * 0.43 + 1.2).sin() * d)
+                                                .clamp(0.04, 0.96),
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    let lspec = XyPadSpec {
+                                        width: lab_pad_w,
+                                        height: 172.0,
+                                        top_left: tl,
+                                        bottom_right: br,
+                                        x_tag: xt,
+                                        y_tag: yt,
+                                        accent: acc,
+                                        y_accent: y_acc,
+                                        default_xy: (0.52, 0.50),
+                                        drift_active: self.lab_organic_drift,
+                                        live_xy,
+                                        time_sec: self.drone_vis_time,
+                                        center_cross: false,
+                                    };
                                     ui.horizontal_top(|ui| {
-                                        xy_changed = draw_sound_lab_xy_pad(
+                                        xy_changed = draw_phosphor_xy_pad(
                                             ui,
-                                            172.0,
-                                            108.0,
+                                            &lspec,
                                             &mut self.lab_xy.0,
                                             &mut self.lab_xy.1,
-                                            self.lab_organic_drift,
-                                            self.drone_vis_time,
                                         );
                                         ui.vertical(|ui| {
                                             ui.horizontal_wrapped(|ui| {
@@ -9242,12 +10090,8 @@ impl eframe::App for LeVigilantApp {
                                         });
                                     });
                                     if xy_changed {
-                                        let (x, y) = self.lab_xy;
-                                        param_updates.push((1, 0, (0.14 + x * 0.80).clamp(0.0, 1.0)));
-                                        param_updates.push((1, 1, (0.18 + x * 0.76).clamp(0.0, 1.0)));
-                                        param_updates.push((1, 2, (0.22 + y * 0.68).clamp(0.0, 1.0)));
-                                        param_updates.push((2, 1, (0.24 + y * 0.68).clamp(0.0, 1.0)));
-                                        param_updates.push((4, 3, (0.16 + y * 0.68).clamp(0.0, 1.0)));
+                                        self.apply_lab_xy(self.lab_xy.0, self.lab_xy.1);
+                                        self.sync_anchor_manual_edits();
                                     }
                                     if let Some(fi) = lab_flavor {
                                         match fi {
@@ -10381,41 +11225,158 @@ impl eframe::App for LeVigilantApp {
                                 self.macros_manual_lock = !self.macros_manual_lock;
                                 self.sync_anchor_manual_edits();
                             }
+                            if ui
+                                .selectable_label(
+                                    self.macros_xy_view,
+                                    RichText::new("XY PAD")
+                                        .monospace()
+                                        .strong()
+                                        .size(9.0)
+                                        .color(if self.macros_xy_view {
+                                            AMBER_GOLD
+                                        } else {
+                                            TEXT_MUTED
+                                        }),
+                                )
+                                .on_hover_text("Basculer entre 4 encodeurs et grand Pad XY Macros")
+                                .clicked()
+                            {
+                                self.macros_xy_view = !self.macros_xy_view;
+                            }
                         });
                     });
                     ui.add_space(6.0);
 
                     let mut macro_cmds = Vec::new();
                     let mut macro_learn_click: Option<MidiLearnTarget> = None;
-                    ui.horizontal(|ui| {
-                        let page = self.bank.current_mut();
-                        for i in 4..8 {
-                            let target = MidiLearnTarget::Macro(i - 4);
-                            let learning = self.midi_learn_armed == Some(target);
-                            let learned_cc = self.midi_learn_map.cc_for_target(target);
-                            let slot = &mut page.slots[i];
-                            let mut v = slot.value;
-                            let (ch, rc) = draw_rotary_encoder_learn(
-                                ui,
-                                i + 1,
-                                &slot.label,
-                                &mut v,
-                                slot.default_value,
-                                AMBER_GOLD,
-                                learning,
-                                learned_cc,
-                            );
-                            if rc {
-                                macro_learn_click = Some(target);
-                            }
-                            if ch {
-                                slot.value = v;
-                                if let Some(cmd) = slot.command_for_value(v) {
-                                    macro_cmds.push(cmd);
+                    if self.macros_xy_view {
+                        let (i_x, i_y, tl, br, xt, yt, def_xy, acc, y_acc) =
+                            if self.macros_xy_pair == 0 {
+                                (
+                                    4usize,
+                                    5usize,
+                                    "DENSITY HIGH",
+                                    "ENERGY HIGH",
+                                    "ENG",
+                                    "DNS",
+                                    (0.65, 0.55),
+                                    AMBER_GOLD,
+                                    NEON_MINT,
+                                )
+                            } else {
+                                (
+                                    6usize,
+                                    7usize,
+                                    "MORPH HIGH",
+                                    "TENSION HIGH",
+                                    "TEN",
+                                    "MRP",
+                                    (0.45, 0.35),
+                                    NEON_MAGENTA,
+                                    NEON_CYAN,
+                                )
+                            };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (pi, plbl) in ["ENERGY x DENSITY", "TENSION x MORPH"].iter().enumerate() {
+                                let on = self.macros_xy_pair == pi;
+                                if ui
+                                    .selectable_label(
+                                        on,
+                                        RichText::new(*plbl)
+                                            .monospace()
+                                            .strong()
+                                            .size(8.6)
+                                            .color(if on { AMBER_GOLD } else { TEXT_MUTED }),
+                                    )
+                                    .clicked()
+                                {
+                                    self.macros_xy_pair = pi;
                                 }
                             }
+                        });
+                        let (mut mx, mut my, all_vals) = {
+                            let page = self.bank.current_mut();
+                            (
+                                page.slots[i_x].value,
+                                page.slots[i_y].value,
+                                [
+                                    page.slots[4].value,
+                                    page.slots[5].value,
+                                    page.slots[6].value,
+                                    page.slots[7].value,
+                                ],
+                            )
+                        };
+                        let mspec = XyPadSpec {
+                            width: (right_w - 8.0).clamp(260.0, 440.0),
+                            height: 150.0,
+                            top_left: tl,
+                            bottom_right: br,
+                            x_tag: xt,
+                            y_tag: yt,
+                            accent: acc,
+                            y_accent: y_acc,
+                            default_xy: def_xy,
+                            drift_active: !self.macros_manual_lock,
+                            live_xy: None,
+                            time_sec: self.drone_vis_time,
+                            center_cross: false,
+                        };
+                        if draw_phosphor_xy_pad(ui, &mspec, &mut mx, &mut my) {
+                            let page = self.bank.current_mut();
+                            page.slots[i_x].value = mx;
+                            if let Some(cmd) = page.slots[i_x].command_for_value(mx) {
+                                macro_cmds.push(cmd);
+                            }
+                            page.slots[i_y].value = my;
+                            if let Some(cmd) = page.slots[i_y].command_for_value(my) {
+                                macro_cmds.push(cmd);
+                            }
                         }
-                    });
+                        ui.label(
+                            RichText::new(format!(
+                                "E {:>3}%   D {:>3}%   T {:>3}%   M {:>3}%",
+                                (all_vals[0] * 100.0).round() as i32,
+                                (all_vals[1] * 100.0).round() as i32,
+                                (all_vals[2] * 100.0).round() as i32,
+                                (all_vals[3] * 100.0).round() as i32
+                            ))
+                            .monospace()
+                            .size(8.4)
+                            .color(TEXT_MUTED),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            let page = self.bank.current_mut();
+                            for i in 4..8 {
+                                let target = MidiLearnTarget::Macro(i - 4);
+                                let learning = self.midi_learn_armed == Some(target);
+                                let learned_cc = self.midi_learn_map.cc_for_target(target);
+                                let slot = &mut page.slots[i];
+                                let mut v = slot.value;
+                                let (ch, rc) = draw_rotary_encoder_learn(
+                                    ui,
+                                    i + 1,
+                                    &slot.label,
+                                    &mut v,
+                                    slot.default_value,
+                                    AMBER_GOLD,
+                                    learning,
+                                    learned_cc,
+                                );
+                                if rc {
+                                    macro_learn_click = Some(target);
+                                }
+                                if ch {
+                                    slot.value = v;
+                                    if let Some(cmd) = slot.command_for_value(v) {
+                                        macro_cmds.push(cmd);
+                                    }
+                                }
+                            }
+                        });
+                    }
                     if let Some(t) = macro_learn_click {
                         self.midi_learn_armed = if self.midi_learn_armed == Some(t) {
                             None

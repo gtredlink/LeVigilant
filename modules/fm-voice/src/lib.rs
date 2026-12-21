@@ -609,9 +609,12 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
 
                     let f = st.freq_smooth * 2.0 * (1.0 + drift);
                     let det = 0.004 + st.s_p0 * 0.010;
-                    st.ph1 += f / sr;
-                    st.ph2 += (f * (1.0 + det)) / sr;
-                    st.ph3 += (f * (1.0 - det)) / sr;
+                    let dt1 = (f / sr).clamp(0.0001, 0.45);
+                    let dt2 = ((f * (1.0 + det)) / sr).clamp(0.0001, 0.45);
+                    let dt3 = ((f * (1.0 - det)) / sr).clamp(0.0001, 0.45);
+                    st.ph1 += dt1;
+                    st.ph2 += dt2;
+                    st.ph3 += dt3;
                     if st.ph1 >= 1.0 {
                         st.ph1 -= 1.0;
                     }
@@ -622,8 +625,10 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                         st.ph3 -= 1.0;
                     }
 
-                    let osc =
-                        ((st.ph1 * 2.0 - 1.0) + (st.ph2 * 2.0 - 1.0) + (st.ph3 * 2.0 - 1.0)) * 0.33;
+                    let osc1 = (st.ph1 * 2.0 - 1.0) - poly_blep(st.ph1, dt1);
+                    let osc2 = (st.ph2 * 2.0 - 1.0) - poly_blep(st.ph2, dt2);
+                    let osc3 = (st.ph3 * 2.0 - 1.0) - poly_blep(st.ph3, dt3);
+                    let osc = (osc1 + osc2 + osc3) * 0.33;
                     let cut_hz = 180.0 + (st.s_p1 * 0.45 + st.env * 0.55).clamp(0.0, 1.0) * 1800.0;
                     let fc = (TAU * cut_hz / sr).clamp(0.01, 0.55);
                     st.lp1 += fc * (osc - st.lp1);
@@ -631,7 +636,7 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     soft_sat(st.lp2 * 1.65) * st.env
                 }
 
-                // ===== 4: FM PLUCK / BELL =====
+                // ===== 4: FM PLUCK / BELL (silky warm low-passed FM) =====
                 4 => {
                     if rising {
                         st.env = 1.0;
@@ -649,9 +654,16 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                         st.ph2 -= 1.0;
                     }
 
-                    let fm_index = (0.4 + st.s_p1 * 3.2) * st.env;
+                    let env2 = st.env * st.env;
+                    let fm_index = (0.20 + st.s_p1 * 1.65) * env2;
                     let m = fast_sin(st.ph2 * TAU) * fm_index;
-                    fast_sin(st.ph1 * TAU + m) * st.env * 0.85
+                    let carrier = fast_sin(st.ph1 * TAU + m);
+                    let raw = carrier * 0.72 + fast_sin(st.ph1 * TAU) * 0.28;
+                    let cut_hz = 420.0 + (st.s_p1 * 0.75 + st.env * 0.25).clamp(0.0, 1.0) * 3200.0;
+                    let fc = (TAU * cut_hz / sr).clamp(0.015, 0.52);
+                    st.lp1 += fc * (raw - st.lp1);
+                    st.lp2 += fc * (st.lp1 - st.lp2);
+                    soft_sat(st.lp2 * 1.12) * st.env * 0.90
                 }
 
                 // ===== 5: BASS HOUSE WUB / DIRTY FM GROWL (Sub Sinus mono + FM harmonique + PolyBLEP Saw + Smooth LP) =====
@@ -808,22 +820,31 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     soft_sat(st.lp4 * 1.55) * st.env
                 }
 
-                // ===== 7: FM-1 MINI (4-Operator DX/FM-1 Synth avec 4 Algorithmes) =====
+                // ===== 7: FM-1 MINI (4-Operator Warm DX/FM-1 Synth + Cathedral Organ) =====
                 7 => {
-                    if rising {
+                    let algo = ((st.s_p0 * 3.99) as usize).min(3);
+                    if algo == 2 {
+                        // Smooth sustaining organ envelope when gate is held
+                        let target_e = if gate > 0.5 { 1.0 } else { 0.0 };
+                        let rate = if gate > 0.5 {
+                            0.0022
+                        } else {
+                            0.00035 + (1.0 - st.s_p2) * 0.0010
+                        };
+                        st.env += (target_e - st.env) * rate;
+                    } else if rising {
                         st.env = 1.0;
                     } else {
-                        let dec = 0.9988 + st.s_p2 * 0.00105;
+                        let dec = 0.9989 + st.s_p2 * 0.00095;
                         st.env *= dec;
                     }
 
                     let f = (st.freq_smooth * 2.0).clamp(40.0, 1200.0);
-                    let algo = ((st.s_p0 * 3.99) as usize).min(3);
                     let (r1, r2, r3, r4) = match algo {
-                        0 => (1.0, 1.0, 1.0, 14.0), // Algo 1 : Electric Piano / Bell (DX / FM-1)
-                        1 => (0.5, 1.0, 2.0, 3.0),  // Algo 2 : Solid FM Bass (4-op cascade)
-                        2 => (1.0, 2.0, 3.0, 4.0),  // Algo 3 : Warm FM Organ / Pad
-                        _ => (1.0, 2.0, 3.0, 7.0),  // Algo 4 : Glassy Pluck / Koto
+                        0 => (1.0, 1.0, 1.0, 7.0), // Algo 1 : Warm Electric Piano / Bell (DX / FM-1)
+                        1 => (0.5, 1.0, 2.0, 3.0), // Algo 2 : Solid FM Bass (4-op cascade)
+                        2 => (0.5, 1.0, 2.0, 3.0), // Algo 3 : Warm FM Cathedral Organ / Pad
+                        _ => (1.0, 2.0, 3.0, 4.0), // Algo 4 : Soft Glassy Pluck / Koto
                     };
 
                     st.ph1 += (f * r1) / sr;
@@ -843,44 +864,49 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                         st.ph4 -= 1.0;
                     }
 
-                    let idx = (0.3 + st.s_p1 * 3.4 + st.energy * 0.8) * st.env;
-                    let idx_fast = idx * st.env; // Enveloppe harmonique rapide façon DX7/FM-1
+                    let env2 = st.env * st.env;
+                    let idx = (0.18 + st.s_p1 * 1.55 + st.energy * 0.35) * env2;
+                    let idx_fast = idx * st.env;
 
                     let sig = match algo {
                         0 => {
-                            // (Op4 -> Op3) bell tine + (Op2 -> Op1) warm body
-                            let op4 = fast_sin(st.ph4 * TAU) * idx_fast * 0.55;
-                            let op3 = fast_sin(st.ph3 * TAU + op4) * 0.35;
-                            let op2 = fast_sin(st.ph2 * TAU) * idx * 0.9;
-                            let op1 = fast_sin(st.ph1 * TAU + op2) * 0.72;
+                            // (Op4 -> Op3) soft tine + (Op2 -> Op1) warm body
+                            let op4 = fast_sin(st.ph4 * TAU) * idx_fast * 0.42;
+                            let op3 = fast_sin(st.ph3 * TAU + op4) * 0.32;
+                            let op2 = fast_sin(st.ph2 * TAU) * idx * 0.72;
+                            let op1 = fast_sin(st.ph1 * TAU + op2) * 0.74;
                             op1 + op3
                         }
                         1 => {
                             // Cascade 4-op Solid FM Bass
-                            let op4 = fast_sin(st.ph4 * TAU) * idx_fast * 0.8;
-                            let op3 = fast_sin(st.ph3 * TAU + op4) * idx * 0.9;
-                            let op2 = fast_sin(st.ph2 * TAU + op3) * idx * 0.85;
+                            let op4 = fast_sin(st.ph4 * TAU) * idx_fast * 0.65;
+                            let op3 = fast_sin(st.ph3 * TAU + op4) * idx * 0.75;
+                            let op2 = fast_sin(st.ph2 * TAU + op3) * idx * 0.72;
                             fast_sin(st.ph1 * TAU + op2)
                         }
                         2 => {
-                            // 3 modulateurs parallèles -> 1 porteur
-                            let m = (fast_sin(st.ph2 * TAU)
-                                + fast_sin(st.ph3 * TAU) * 0.6
-                                + fast_sin(st.ph4 * TAU) * 0.35)
-                                * idx
-                                * 0.45;
-                            fast_sin(st.ph1 * TAU + m)
+                            // Warm Cathedral Organ drawbars (16', 8', 4', 2-2/3' with gentle FM breath)
+                            let m = fast_sin(st.ph4 * TAU) * idx * 0.22;
+                            fast_sin(st.ph1 * TAU) * 0.42
+                                + fast_sin(st.ph2 * TAU) * 0.36
+                                + fast_sin(st.ph3 * TAU + m) * 0.22
+                                + fast_sin(st.ph4 * TAU) * 0.12
                         }
                         _ => {
-                            // Glassy Pluck / Koto
-                            let op4 = fast_sin(st.ph4 * TAU) * idx_fast * 1.4;
-                            let op3 = fast_sin(st.ph3 * TAU + op4) * idx_fast * 0.9;
-                            let op2 = fast_sin(st.ph2 * TAU) * idx * 0.5;
+                            // Soft Glassy Pluck / Koto
+                            let op4 = fast_sin(st.ph4 * TAU) * idx_fast * 0.90;
+                            let op3 = fast_sin(st.ph3 * TAU + op4) * idx_fast * 0.65;
+                            let op2 = fast_sin(st.ph2 * TAU) * idx * 0.45;
                             fast_sin(st.ph1 * TAU + op3 + op2)
                         }
                     };
 
-                    soft_sat(sig * 1.15) * st.env
+                    // Warm 2-pole low-pass smoothing (eliminates harsh upper FM aliasing)
+                    let cut_hz = 380.0 + (st.s_p1 * 0.72 + st.env * 0.28).clamp(0.0, 1.0) * 3400.0;
+                    let fc = (TAU * cut_hz / sr).clamp(0.015, 0.54);
+                    st.lp1 += fc * (sig - st.lp1);
+                    st.lp2 += fc * (st.lp1 - st.lp2);
+                    soft_sat(st.lp2 * 1.18) * st.env
                 }
 
                 // ===== 8: LUTE / HARP (Karplus-Strong physical-modeling plucked string) =====
@@ -895,28 +921,46 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     let delay_len = (sr / f).clamp(32.0, 1000.0);
                     if rising {
                         st.env = 1.0;
-                        let init_n = (delay_len as usize).clamp(32, 1023);
+                        st.ks_lp = 0.0;
+                        let init_n = (delay_len as usize).clamp(32, 1020);
+                        let pluck_off = (init_n / 5).max(3);
                         let mut prev_x = 0.0f32;
-                        for k in 0..init_n {
+                        let mut sum_dc = 0.0f32;
+                        for k in 1..=init_n {
                             let mut x = st.ks_rng;
                             x ^= x << 13;
                             x ^= x >> 17;
                             x ^= x << 5;
                             st.ks_rng = x;
                             let wn = ((x as i32) as f32) * (1.0 / 2_147_483_648.0);
-                            // Band-shaped plectrum burst blended with triangle string shape
-                            prev_x += (wn - prev_x) * (0.28 + st.s_p1 * 0.52);
-                            let ph = k as f32 / init_n as f32;
+                            // Band-shaped plectrum burst blended with warm triangle string shape
+                            prev_x += (wn - prev_x) * (0.24 + st.s_p1 * 0.48);
+                            let ph = (k - 1) as f32 / init_n as f32;
                             let tri = if ph < 0.5 {
                                 ph * 4.0 - 1.0
                             } else {
                                 3.0 - ph * 4.0
                             };
-                            KS_BUF[(st.ks_pos + k) & 1023] =
-                                (prev_x * 0.72 + tri * 0.28).clamp(-1.0, 1.0);
+                            let sample = (prev_x * 0.68 + tri * 0.32).clamp(-1.0, 1.0);
+                            // Write backwards so ks_pos - delay_len reads the fresh pluck immediately
+                            let dst = (st.ks_pos + 1024 - k) & 1023;
+                            KS_BUF[dst] = sample;
+                            sum_dc += sample;
+                        }
+                        let dc = sum_dc / (init_n as f32);
+                        // Remove DC offset and apply Jaffe-Smith pluck-position comb (~20% from bridge)
+                        for k in 1..=init_n {
+                            let idx = (st.ks_pos + 1024 - k) & 1023;
+                            KS_BUF[idx] -= dc;
+                        }
+                        for k in 1..=(init_n.saturating_sub(pluck_off)) {
+                            let idx = (st.ks_pos + 1024 - k) & 1023;
+                            let ref_idx = (st.ks_pos + 1024 - (k + pluck_off)) & 1023;
+                            let c = (KS_BUF[idx] - 0.55 * KS_BUF[ref_idx]).clamp(-1.0, 1.0);
+                            KS_BUF[idx] = c;
                         }
                     } else {
-                        st.env *= 0.9996 + st.s_p2 * 0.00032;
+                        st.env *= 0.99972 + st.s_p2 * 0.00022;
                     }
 
                     let mut rpos_f = st.ks_pos as f32 - delay_len;
@@ -930,21 +974,21 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     let ri1 = (ri0 + 1) & 1023;
                     let frac = rpos_f - (rpos_f as usize as f32);
                     let delayed = KS_BUF[ri0] + (KS_BUF[ri1] - KS_BUF[ri0]) * frac;
-                    let damp = (0.986 + st.s_p2 * 0.0115).clamp(0.95, 0.9975);
-                    let bright = 0.35 + st.s_p1 * 0.45;
+                    let damp = (0.990 + st.s_p2 * 0.0082).clamp(0.96, 0.9982);
+                    let bright = 0.30 + st.s_p1 * 0.44;
                     st.ks_lp += (delayed - st.ks_lp) * bright;
-                    let next_s = ((st.ks_lp + delayed) * 0.5 * damp).clamp(-1.2, 1.2);
+                    let next_s = ((st.ks_lp + delayed) * 0.5 * damp).clamp(-1.1, 1.1);
                     KS_BUF[st.ks_pos & 1023] = next_s;
                     st.ks_pos = (st.ks_pos + 1) & 1023;
 
-                    // Wooden lute body resonance (~280 Hz bandpass blended via P0)
-                    let f_body = (TAU * 280.0 / sr).clamp(0.01, 0.25);
-                    let hp_b = next_s - st.body_lp1 - 0.58 * st.body_bp1;
+                    // Wooden lute body resonance (220 Hz air cavity + subtle top-plate warmth)
+                    let f_body = (TAU * 220.0 / sr).clamp(0.01, 0.24);
+                    let hp_b = next_s - st.body_lp1 - 0.54 * st.body_bp1;
                     st.body_bp1 = (st.body_bp1 + f_body * hp_b).clamp(-2.0, 2.0);
                     st.body_lp1 = (st.body_lp1 + f_body * st.body_bp1).clamp(-2.0, 2.0);
-                    let body = st.body_bp1 * (0.25 + st.s_p0 * 0.55);
+                    let body = (st.body_bp1 * 0.72 + st.body_lp1 * 0.28) * (0.30 + st.s_p0 * 0.45);
 
-                    soft_sat((next_s * 0.92 + body) * 1.45) * (0.35 + st.env * 0.65)
+                    soft_sat((next_s * 0.95 + body) * 1.25) * (0.32 + st.env * 0.68)
                 }
 
                 // ===== 9: HURDY-GURDY / CELTIC PIPE / TAGELHARPA =====
@@ -958,43 +1002,58 @@ pub extern "C" fn lv_process(block_size: u32, _sample_pos: u64, bpm: f32) {
                     }
                     let target_env = if gate > 0.5 { 1.0 } else { 0.0 };
                     let env_rate = if gate > 0.5 {
-                        0.0025
+                        0.0018
                     } else {
-                        0.0005 + (1.0 - st.s_p2) * 0.0012
+                        0.00045 + (1.0 - st.s_p2) * 0.0010
                     };
                     st.env += (target_env - st.env) * env_rate;
-                    st.ep_trem += 5.2 / sr;
+                    st.ep_trem += 4.8 / sr;
                     if st.ep_trem >= 1.0 {
                         st.ep_trem -= 1.0;
                     }
-                    let vib = 1.0 + fast_sin(st.ep_trem * TAU) * 0.0065;
-                    let ch_hz = f * vib;
-                    st.ph1 += ch_hz / sr;
+                    let vib = 1.0 + fast_sin(st.ep_trem * TAU) * (0.0055 * st.env);
+                    let dt1 = ((f * vib) / sr).clamp(0.0001, 0.45);
+                    let dt2 = ((f * 0.5) / sr).clamp(0.0001, 0.45);
+                    let dt3 = ((f * 0.7491) / sr).clamp(0.0001, 0.45);
+                    st.ph1 += dt1;
                     if st.ph1 >= 1.0 {
                         st.ph1 -= 1.0;
                     }
-                    // Open-5th bourdon string / wheel drone
-                    st.ph2 += (f * 0.5) / sr;
+                    // Open-5th PolyBLEP bourdon strings / wheel drone
+                    st.ph2 += dt2;
                     if st.ph2 >= 1.0 {
                         st.ph2 -= 1.0;
                     }
-                    st.ph3 += (f * 0.7491) / sr;
+                    st.ph3 += dt3;
                     if st.ph3 >= 1.0 {
                         st.ph3 -= 1.0;
                     }
-                    let chanter = st.ph1 * 2.0 - 1.0;
-                    let drone_b = ((st.ph2 * 2.0 - 1.0) * 0.55 + (st.ph3 * 2.0 - 1.0) * 0.45)
-                        * (0.18 + st.s_p0 * 0.42);
-                    let raw = chanter * 0.78 + drone_b;
+                    let chanter = (st.ph1 * 2.0 - 1.0) - poly_blep(st.ph1, dt1);
+                    let bourdon_lo = (st.ph2 * 2.0 - 1.0) - poly_blep(st.ph2, dt2);
+                    let bourdon_5th = (st.ph3 * 2.0 - 1.0) - poly_blep(st.ph3, dt3);
+                    let drone_b =
+                        (bourdon_lo * 0.56 + bourdon_5th * 0.44) * (0.16 + st.s_p0 * 0.36);
 
-                    // Nasal double-reed wooden formant SVF (~720..1850 Hz)
-                    let form_hz = 720.0 + st.s_p1 * 1130.0;
-                    let f_fm = (TAU * form_hz / sr).clamp(0.04, 0.52);
-                    let hp_f = raw - st.body_lp1 - 0.52 * st.body_bp1;
+                    // Subtle filtered rosin bow-hair grit
+                    let mut x = st.ks_rng;
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    st.ks_rng = x;
+                    let wn = ((x as i32) as f32) * (1.0 / 2_147_483_648.0);
+                    st.ks_lp += (wn - st.ks_lp) * 0.16;
+                    let bow_grit = st.ks_lp * 0.06 * st.env;
+
+                    let raw = chanter * 0.75 + drone_b + bow_grit;
+
+                    // Warm wooden double-formant SVF (~520..1470 Hz)
+                    let form_hz = 520.0 + st.s_p1 * 950.0;
+                    let f_fm = (TAU * form_hz / sr).clamp(0.03, 0.48);
+                    let hp_f = raw - st.body_lp1 - 0.56 * st.body_bp1;
                     st.body_bp1 = (st.body_bp1 + f_fm * hp_f).clamp(-2.5, 2.5);
                     st.body_lp1 = (st.body_lp1 + f_fm * st.body_bp1).clamp(-2.5, 2.5);
-                    let reed = st.body_lp1 * 0.62 + st.body_bp1 * 0.48;
-                    soft_sat(reed * 1.35) * st.env
+                    let reed = st.body_lp1 * 0.70 + st.body_bp1 * 0.34;
+                    soft_sat(reed * 1.28) * st.env
                 }
 
                 // ===== 10: RHODES / WURLI ELECTRIC PIANO =====

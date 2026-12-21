@@ -27,8 +27,9 @@ impl SampleBuffer {
     }
 }
 
-/// Decodes a standard RIFF/WAVE file (PCM 16-bit, PCM 24-bit, or IEEE Float 32-bit, mono/stereo)
-/// and auto-normalizes quiet acoustic recordings to -0.5 dBFS for full studio headroom.
+/// Decodes a standard RIFF/WAVE file (PCM 16-bit, PCM 24-bit, or IEEE Float 32-bit, mono/stereo),
+/// trims leading silence (up to 80 ms, keeping 2 ms lead-in) and auto-normalizes quiet acoustic
+/// recordings to -0.5 dBFS for full studio headroom.
 pub fn decode_wav_file(path: &Path) -> Result<SampleBuffer, String> {
     let bytes = fs::read(path).map_err(|e| format!("read error: {e}"))?;
     let mut buf = decode_wav_bytes(&bytes)?;
@@ -36,11 +37,28 @@ pub fn decode_wav_file(path: &Path) -> Result<SampleBuffer, String> {
     for (&l, &r) in buf.left.iter().zip(buf.right.iter()) {
         peak = peak.max(l.abs()).max(r.abs());
     }
-    if peak > 0.01 && peak < 0.92 {
-        let norm = 0.94 / peak;
-        for (l, r) in buf.left.iter_mut().zip(buf.right.iter_mut()) {
-            *l = (*l * norm).clamp(-1.0, 1.0);
-            *r = (*r * norm).clamp(-1.0, 1.0);
+    if peak > 0.0005 {
+        let thr = peak * 0.04;
+        let max_trim = ((buf.sample_rate as f32) * 0.08) as usize;
+        let lead_in = ((buf.sample_rate as f32) * 0.002) as usize;
+        if let Some(first_idx) = buf
+            .left
+            .iter()
+            .zip(buf.right.iter())
+            .position(|(&l, &r)| l.abs() >= thr || r.abs() >= thr)
+        {
+            let trim = first_idx.saturating_sub(lead_in).min(max_trim);
+            if trim > 0 && trim < buf.len() {
+                buf.left.drain(0..trim);
+                buf.right.drain(0..trim);
+            }
+        }
+        if peak < 0.92 {
+            let norm = 0.94 / peak;
+            for (l, r) in buf.left.iter_mut().zip(buf.right.iter_mut()) {
+                *l = (*l * norm).clamp(-1.0, 1.0);
+                *r = (*r * norm).clamp(-1.0, 1.0);
+            }
         }
     }
     Ok(buf)
@@ -449,43 +467,74 @@ pub fn build_sample_pack(
                 ),
             ]
         }
-        // 2: MEDIEVAL / FOLK (EP-1320 acoustic/physical-modeling vibe)
+        // 2: MEDIEVAL / FOLK (deep organic Bodhran, Tapan/Davul, soft Tambourine & War Horn)
         2 => {
-            // S1: War Frame Drum (68 Hz resonant membrane + skin slap)
-            let n1 = (sr * 0.42) as usize;
+            // S1: Bodhran / War Drum (52 Hz resonant skin, Bessel 1.59x mode, 132 Hz wooden shell, soft mallet)
+            let n1 = (sr * 0.58) as usize;
             let mut l1 = Vec::with_capacity(n1);
+            let mut r1 = Vec::with_capacity(n1);
             let mut ph = 0.0f32;
+            let mut ph_shell = 0.0f32;
+            let mut mallet_lp = 0.0f32;
             for i in 0..n1 {
                 let t = i as f32 / n1 as f32;
-                ph += (66.0 + 48.0 * (1.0 - t).powi(6)) / sr;
-                let skin = (ph * tau).sin() * 0.85 + (ph * tau * 1.59).sin() * 0.28;
-                let slap = xorshift_noise(&mut rng) * (1.0 - t).powi(18) * 0.45;
-                l1.push(((skin + slap) * (1.0 - t).powf(1.4) * 1.2).tanh() * 0.90);
+                let t_sec = i as f32 / sr;
+                let env_sub = (1.0 - t).powf(1.55) * (t_sec * 420.0).min(1.0);
+                let env_shell = (1.0 - t).powf(3.2) * (t_sec * 600.0).min(1.0);
+                ph += (52.0 + 58.0 * (1.0 - t).powi(7)) / sr;
+                ph_shell += (132.0 + 30.0 * (1.0 - t).powi(6)) / sr;
+                let skin = (ph * tau).sin() * 0.90 + (ph * tau * 1.59).sin() * 0.26 * env_shell;
+                let wood_l = (ph_shell * tau).sin() * 0.26 * env_shell;
+                let wood_r = (ph_shell * tau + 0.38).sin() * 0.26 * env_shell;
+                let wn = xorshift_noise(&mut rng);
+                mallet_lp += (wn - mallet_lp) * 0.14;
+                let mallet_env = (-t_sec / 0.011).exp();
+                let mallet = mallet_lp * mallet_env * 0.58;
+                l1.push(((skin + wood_l + mallet) * env_sub * 1.25).tanh() * 0.92);
+                r1.push(((skin + wood_r + mallet * 0.94) * env_sub * 1.25).tanh() * 0.92);
             }
-            // S2: Medieval Tambourine (bright metallic jingles)
-            let n2 = (sr * 0.24) as usize;
+            // S2: Tapan / Davul (double-headed medieval snare: warm 148->112 Hz body + soft gut snare + rim wood)
+            let n2 = (sr * 0.34) as usize;
             let mut l2 = Vec::with_capacity(n2);
             let mut r2 = Vec::with_capacity(n2);
-            let mut prev = 0.0f32;
+            let mut ph2 = 0.0f32;
+            let mut hp_prev = 0.0f32;
+            let mut lp_sn = 0.0f32;
             for i in 0..n2 {
                 let t = i as f32 / n2 as f32;
+                let t_sec = i as f32 / sr;
+                let env_b = (1.0 - t).powf(2.4) * (t_sec * 650.0).min(1.0);
+                let env_g = (1.0 - t).powf(3.6) * (t_sec * 900.0).min(1.0);
+                ph2 += (112.0 + 36.0 * (1.0 - t).powi(5)) / sr;
+                let body = (ph2 * tau).sin() * 0.72 * env_b;
+                let rim = (ph2 * tau * 2.41 + 0.2).sin() * 0.22 * (-t_sec / 0.018).exp();
                 let wn = xorshift_noise(&mut rng);
-                let hp = wn - prev * 0.92;
-                prev = wn;
-                let ring = (i as f32 * 4120.0 * tau / sr).sin() * 0.35
-                    + (i as f32 * 5890.0 * tau / sr).sin() * 0.30;
-                let env = (1.0 - t).powf(2.2);
-                l2.push((hp * 0.55 + ring * 0.45) * env * 0.78);
-                r2.push((-hp * 0.55 + ring * 0.45) * env * 0.78);
+                let hp = wn - hp_prev * 0.86;
+                hp_prev = wn;
+                lp_sn += (hp - lp_sn) * 0.24; // Soft gut-wire band (~900..2800 Hz)
+                let gut_l = lp_sn * env_g * 0.52;
+                let gut_r = (lp_sn * 0.88 + rim * 0.4) * env_g * 0.52;
+                l2.push(((body + rim + gut_l) * 1.18).tanh() * 0.86);
+                r2.push(((body * 0.96 + rim * 0.85 + gut_r) * 1.18).tanh() * 0.86);
             }
-            // S3: Plucked Lute Chord (Karplus-Strong D-minor medieval fifths)
-            let (l3, r3) = synth_karplus_chord(
-                sr,
-                &[146.83, 220.0, 293.66, 349.23],
-                0.55,
-                0.994,
-                0xCAFE_1320,
-            );
+            // S3: Soft Tambourine (airy wide stereo jingles, non-fatiguing)
+            let n3 = (sr * 0.22) as usize;
+            let mut l3 = Vec::with_capacity(n3);
+            let mut r3 = Vec::with_capacity(n3);
+            let mut prev = 0.0f32;
+            let mut lp_j = 0.0f32;
+            for i in 0..n3 {
+                let t = i as f32 / n3 as f32;
+                let wn = xorshift_noise(&mut rng);
+                let hp = wn - prev * 0.90;
+                prev = wn;
+                lp_j += (hp - lp_j) * 0.46;
+                let ring = (i as f32 * 3920.0 * tau / sr).sin() * 0.24
+                    + (i as f32 * 5620.0 * tau / sr).sin() * 0.20;
+                let env = (1.0 - t).powf(2.5);
+                l3.push((lp_j * 0.62 + ring * 0.34) * env * 0.56);
+                r3.push((-lp_j * 0.58 + ring * 0.36) * env * 0.56);
+            }
             // S4: Medieval Brass War Horn (D2 + A2 resonant fifth)
             let n4 = (sr * 0.65) as usize;
             let mut l4 = Vec::with_capacity(n4);
@@ -501,9 +550,16 @@ pub fn build_sample_pack(
                 r4.push((lp * 1.35).tanh() * env * 0.78);
             }
             [
-                ("War Frame Drum", synth_mono_buf(sample_rate, l1)),
                 (
-                    "Tambourine",
+                    "Bodhran / War Drum",
+                    SampleBuffer {
+                        left: l1,
+                        right: r1,
+                        sample_rate,
+                    },
+                ),
+                (
+                    "Tapan / Davul",
                     SampleBuffer {
                         left: l2,
                         right: r2,
@@ -511,7 +567,7 @@ pub fn build_sample_pack(
                     },
                 ),
                 (
-                    "Lute Chord",
+                    "Tambourine",
                     SampleBuffer {
                         left: l3,
                         right: r3,

@@ -3001,26 +3001,44 @@ pub fn draw_drone_visualizer(ui: &mut egui::Ui, view: DroneVisState<'_>) {
     }
 }
 
-/// Interactive 2D organic phosphor XY pad for `SOUND LAB` (`X = TIMBRE`, `Y = WARMTH / SPACE`).
-pub fn draw_sound_lab_xy_pad(
+/// Configuration for the reusable submarine-phosphor 2D XY controller pad.
+pub struct XyPadSpec<'a> {
+    pub width: f32,
+    pub height: f32,
+    pub top_left: &'a str,
+    pub bottom_right: &'a str,
+    pub x_tag: &'a str,
+    pub y_tag: &'a str,
+    pub accent: Color32,
+    pub y_accent: Color32,
+    pub default_xy: (f32, f32),
+    pub drift_active: bool,
+    pub live_xy: Option<(f32, f32)>,
+    pub time_sec: f32,
+    pub center_cross: bool,
+}
+
+/// Interactive 2D phosphor XY pad with grid, live readout, ghost modulation dot & double-click reset.
+pub fn draw_phosphor_xy_pad(
     ui: &mut egui::Ui,
-    width: f32,
-    height: f32,
+    spec: &XyPadSpec<'_>,
     x: &mut f32,
     y: &mut f32,
-    drift_active: bool,
-    time_sec: f32,
 ) -> bool {
-    let size = Vec2::new(width.max(150.0), height.max(96.0));
+    let size = Vec2::new(spec.width.max(180.0), spec.height.max(112.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let mut changed = false;
 
-    if (resp.clicked() || resp.dragged())
+    if resp.double_clicked() {
+        *x = spec.default_xy.0.clamp(0.0, 1.0);
+        *y = spec.default_xy.1.clamp(0.0, 1.0);
+        changed = true;
+    } else if (resp.clicked() || resp.dragged())
         && let Some(pos) = resp.interact_pointer_pos()
     {
         let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
         let ny = (1.0 - (pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
-        if (nx - *x).abs() > 0.002 || (ny - *y).abs() > 0.002 {
+        if (nx - *x).abs() > 0.0015 || (ny - *y).abs() > 0.0015 {
             *x = nx;
             *y = ny;
             changed = true;
@@ -3029,13 +3047,19 @@ pub fn draw_sound_lab_xy_pad(
 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 6.0, Color32::from_rgb(7, 12, 17));
+    let active_border = spec.drift_active || resp.dragged();
     painter.rect_stroke(
         rect,
         6.0,
         Stroke::new(
-            1.0,
-            if drift_active {
-                Color32::from_rgba_unmultiplied(59, 245, 192, 130)
+            if resp.dragged() { 1.3 } else { 1.0 },
+            if active_border {
+                Color32::from_rgba_unmultiplied(
+                    spec.accent.r(),
+                    spec.accent.g(),
+                    spec.accent.b(),
+                    145,
+                )
             } else {
                 BORDER_SUBTLE
             },
@@ -3043,23 +3067,29 @@ pub fn draw_sound_lab_xy_pad(
         egui::StrokeKind::Inside,
     );
 
-    let grid_col = Color32::from_rgba_unmultiplied(80, 110, 135, 34);
+    let grid_col = Color32::from_rgba_unmultiplied(80, 110, 135, 36);
     for i in 1..4 {
         let gx = rect.left() + (i as f32 / 4.0) * rect.width();
         let gy = rect.top() + (i as f32 / 4.0) * rect.height();
+        let is_mid = i == 2 && spec.center_cross;
+        let stroke = if is_mid {
+            Stroke::new(0.95, Color32::from_rgba_unmultiplied(110, 165, 195, 78))
+        } else {
+            Stroke::new(0.7, grid_col)
+        };
         painter.line_segment(
             [
                 Pos2::new(gx, rect.top() + 2.0),
                 Pos2::new(gx, rect.bottom() - 2.0),
             ],
-            Stroke::new(0.7, grid_col),
+            stroke,
         );
         painter.line_segment(
             [
                 Pos2::new(rect.left() + 2.0, gy),
                 Pos2::new(rect.right() - 2.0, gy),
             ],
-            Stroke::new(0.7, grid_col),
+            stroke,
         );
     }
 
@@ -3067,47 +3097,91 @@ pub fn draw_sound_lab_xy_pad(
     let cy = rect.top() + (1.0 - y.clamp(0.0, 1.0)) * rect.height();
     let pt = Pos2::new(cx, cy);
 
-    // Soft crosshairs
-    let cross_col = Color32::from_rgba_unmultiplied(245, 190, 72, 60);
+    // Crosshairs in accent tint
+    let cross_col =
+        Color32::from_rgba_unmultiplied(spec.accent.r(), spec.accent.g(), spec.accent.b(), 72);
     painter.line_segment(
         [Pos2::new(rect.left(), cy), Pos2::new(rect.right(), cy)],
-        Stroke::new(0.8, cross_col),
+        Stroke::new(0.85, cross_col),
     );
     painter.line_segment(
         [Pos2::new(cx, rect.top()), Pos2::new(cx, rect.bottom())],
-        Stroke::new(0.8, cross_col),
+        Stroke::new(0.85, cross_col),
     );
 
+    // Ghost autonomous modulation target dot + tether line
+    if let Some((lx, ly)) = spec.live_xy {
+        let gpx = rect.left() + lx.clamp(0.0, 1.0) * rect.width();
+        let gpy = rect.top() + (1.0 - ly.clamp(0.0, 1.0)) * rect.height();
+        let gpt = Pos2::new(gpx, gpy);
+        painter.line_segment(
+            [pt, gpt],
+            Stroke::new(0.9, Color32::from_rgba_unmultiplied(59, 245, 192, 65)),
+        );
+        painter.circle_filled(gpt, 6.5, Color32::from_rgba_unmultiplied(59, 245, 192, 40));
+        painter.circle_filled(gpt, 3.0, NEON_MINT);
+    }
+
     // Organic breathing halo
-    if drift_active {
-        let pulse = 0.5 + 0.5 * (time_sec * 2.2).sin();
+    if spec.drift_active {
+        let pulse = 0.5 + 0.5 * (spec.time_sec * 2.2).sin();
         let r = 14.0 + pulse * 14.0;
         painter.circle_stroke(
             pt,
             r,
             Stroke::new(
                 1.4,
-                Color32::from_rgba_unmultiplied(59, 245, 192, (120.0 - pulse * 60.0) as u8),
+                Color32::from_rgba_unmultiplied(59, 245, 192, (125.0 - pulse * 62.0) as u8),
             ),
         );
     }
-    painter.circle_filled(pt, 9.5, Color32::from_rgba_unmultiplied(245, 190, 72, 55));
-    painter.circle_filled(pt, 4.5, AMBER_GOLD);
-    painter.circle_stroke(pt, 4.5, Stroke::new(1.0, Color32::WHITE));
+    painter.circle_filled(
+        pt,
+        12.5,
+        Color32::from_rgba_unmultiplied(spec.accent.r(), spec.accent.g(), spec.accent.b(), 36),
+    );
+    painter.circle_filled(
+        pt,
+        8.5,
+        Color32::from_rgba_unmultiplied(spec.accent.r(), spec.accent.g(), spec.accent.b(), 68),
+    );
+    painter.circle_filled(pt, 4.8, spec.accent);
+    painter.circle_stroke(pt, 4.8, Stroke::new(1.0, Color32::WHITE));
 
     painter.text(
-        Pos2::new(rect.left() + 6.0, rect.top() + 8.0),
+        Pos2::new(rect.left() + 7.0, rect.top() + 9.0),
         egui::Align2::LEFT_CENTER,
-        "WARM / SPACE",
-        FontId::monospace(7.8),
-        NEON_MINT,
+        spec.top_left,
+        FontId::monospace(8.5),
+        spec.y_accent,
     );
     painter.text(
-        Pos2::new(rect.right() - 6.0, rect.bottom() - 8.0),
+        Pos2::new(rect.right() - 7.0, rect.bottom() - 9.0),
         egui::Align2::RIGHT_CENTER,
-        "BRIGHT / BITE",
-        FontId::monospace(7.8),
-        AMBER_GOLD,
+        spec.bottom_right,
+        FontId::monospace(8.5),
+        spec.accent,
+    );
+    let readout = format!(
+        "{} {:>3}%  {} {:>3}%",
+        spec.x_tag,
+        (*x * 100.0).round() as i32,
+        spec.y_tag,
+        (*y * 100.0).round() as i32
+    );
+    painter.text(
+        Pos2::new(rect.right() - 7.0, rect.top() + 9.0),
+        egui::Align2::RIGHT_CENTER,
+        readout,
+        FontId::monospace(8.0),
+        TEXT_MUTED,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 7.0, rect.bottom() - 9.0),
+        egui::Align2::LEFT_CENTER,
+        "DBL-CLICK RESET",
+        FontId::monospace(7.4),
+        Color32::from_rgba_unmultiplied(130, 155, 175, 115),
     );
 
     changed

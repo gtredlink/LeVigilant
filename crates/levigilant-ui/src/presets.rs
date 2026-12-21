@@ -108,6 +108,54 @@ impl PresetCategory {
     }
 }
 
+/// Default independent melodic clock divider for a preset (`0=1/4x, 1=1/2x, 2=1x, 3=2x`).
+pub fn preset_default_melody_div(p: &MusicalPreset) -> usize {
+    match p.category {
+        PresetCategory::AmbientDrone => 0,
+        PresetCategory::CinemaOst => {
+            if p.name.contains("Noir") {
+                1
+            } else {
+                0
+            }
+        }
+        PresetCategory::WorldMedieval => {
+            if p.name.contains("Tibetan") {
+                0
+            } else {
+                1
+            }
+        }
+        PresetCategory::GamingRetro => {
+            if p.name.contains("Dungeon") || p.name.contains("Ghibli") {
+                1
+            } else {
+                2
+            }
+        }
+        PresetCategory::LoFiChill | PresetCategory::DubAndBass => 1,
+        PresetCategory::DnbIdm => {
+            if p.name.contains("Neurofunk")
+                || p.name.contains("Jungle")
+                || p.name.contains("Glitch")
+            {
+                1
+            } else {
+                2
+            }
+        }
+        PresetCategory::HardtekRave => {
+            if p.name.contains("Tribe") || p.name.contains("Frenchcore") {
+                1
+            } else {
+                2
+            }
+        }
+        PresetCategory::SynthwaveAnalog if p.name.contains("G-Funk") => 1,
+        _ => 2,
+    }
+}
+
 /// Default Sillon-inspired stereo background drone `(mode, level)` for a preset.
 /// Mode mapping: `0 = WARM SUB`, `1 = FIFTH`, `2 = SHIMMER`, `3 = DARK SUB`.
 pub fn preset_default_drone(p: &MusicalPreset) -> Option<(usize, f32)> {
@@ -246,8 +294,8 @@ pub const PRESETS: &[MusicalPreset] = &[
     MusicalPreset {
         category: PresetCategory::AmbientDrone,
         name: "Deep Abyss Sonar",
-        subtitle: "72 BPM underwater Lydian pings, shimmer drone & vast submarine echo",
-        bpm: 72.0,
+        subtitle: "66 BPM underwater Lydian pings, shimmer drone & vast submarine echo",
+        bpm: 66.0,
         auto_arrange: false,
         mute_drums: true,
         meter_7_8: false,
@@ -258,8 +306,8 @@ pub const PRESETS: &[MusicalPreset] = &[
         snare_mask: 0,
         hat_mask: 0,
         mix: [1.24, 1.32, 0.0],
-        macros: [0.42, 0.38, 0.26, 0.54],
-        lead_params: [0.38, 0.62, 0.78, 0.84],
+        macros: [0.40, 0.32, 0.24, 0.50],
+        lead_params: [0.10, 0.44, 0.84, 0.84],
         chord_params: [0.92, 0.80, 0.62, 0.12],
         fx_params: [0.78, 0.26, 0.64, 0.84],
     },
@@ -373,15 +421,15 @@ pub const PRESETS: &[MusicalPreset] = &[
         mute_drums: true,
         meter_7_8: false,
         style_mode: 0,  // Cm9 epic cathedral
-        lead_engine: 7, // FM-1 Organ / Chime
+        lead_engine: 7, // FM-1 Cathedral Organ (algo 2)
         drum_kit: 3,
         kick_mask: 0,
         snare_mask: 0,
         hat_mask: 0,
-        mix: [1.22, 1.30, 0.0],
+        mix: [0.74, 0.96, 0.0],
         macros: [0.46, 0.40, 0.36, 0.48],
-        lead_params: [0.18, 0.62, 0.84, 0.92],
-        chord_params: [0.92, 0.84, 0.62, 0.06],
+        lead_params: [0.58, 0.42, 0.88, 0.70],
+        chord_params: [0.80, 0.84, 0.58, 0.06],
         fx_params: [0.76, 0.22, 0.56, 0.88],
     },
     MusicalPreset {
@@ -541,7 +589,7 @@ pub const PRESETS: &[MusicalPreset] = &[
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
         mix: [1.32, 1.28, 0.78],
         macros: [0.44, 0.48, 0.22, 0.36],
-        lead_params: [0.12, 0.66, 0.78, 0.94],
+        lead_params: [0.12, 0.46, 0.82, 0.92],
         chord_params: [0.78, 0.74, 0.60, 0.32],
         fx_params: [0.80, 0.18, 0.44, 0.72],
     },
@@ -549,8 +597,8 @@ pub const PRESETS: &[MusicalPreset] = &[
     MusicalPreset {
         category: PresetCategory::WorldMedieval,
         name: "Medieval War Tavern",
-        subtitle: "108 BPM authentic D Dorian Karplus lute, Frame Drum & Darbuka + fifth drone",
-        bpm: 108.0,
+        subtitle: "96 BPM authentic D Dorian Karplus lute, medieval drums & fifth drone",
+        bpm: 96.0,
         auto_arrange: false,
         mute_drums: false,
         meter_7_8: false,
@@ -561,16 +609,16 @@ pub const PRESETS: &[MusicalPreset] = &[
         snare_mask: steps(&[4, 12, 14]),
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
         mix: [1.10, 0.66, 0.74],
-        macros: [0.62, 0.66, 0.42, 0.36],
-        lead_params: [0.48, 0.72, 0.62, 0.92],
+        macros: [0.60, 0.48, 0.40, 0.36],
+        lead_params: [0.46, 0.62, 0.74, 0.92],
         chord_params: [0.48, 0.56, 0.46, 0.04],
         fx_params: [0.84, 0.12, 0.24, 0.62],
     },
     MusicalPreset {
         category: PresetCategory::WorldMedieval,
         name: "Bardic Harp & Drum",
-        subtitle: "114 BPM 7/8 Saltarello D Dorian Karplus harp, frame drum & modal fifths",
-        bpm: 114.0,
+        subtitle: "100 BPM 7/8 Saltarello D Dorian Karplus harp, medieval drum & modal fifths",
+        bpm: 100.0,
         auto_arrange: false,
         mute_drums: false,
         meter_7_8: true,
@@ -581,16 +629,16 @@ pub const PRESETS: &[MusicalPreset] = &[
         snare_mask: steps(&[6, 10]),
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12]),
         mix: [1.12, 0.68, 0.72],
-        macros: [0.56, 0.62, 0.36, 0.32],
-        lead_params: [0.36, 0.78, 0.70, 0.90],
+        macros: [0.54, 0.44, 0.34, 0.32],
+        lead_params: [0.38, 0.68, 0.80, 0.90],
         chord_params: [0.52, 0.58, 0.48, 0.04],
         fx_params: [0.82, 0.14, 0.28, 0.64],
     },
     MusicalPreset {
         category: PresetCategory::WorldMedieval,
         name: "Viking Nordic Ritual",
-        subtitle: "96 BPM D Dorian hurdy-gurdy / tagelharpa, frame drum & dark fifth drone",
-        bpm: 96.0,
+        subtitle: "86 BPM D Dorian hurdy-gurdy / tagelharpa, war drum & dark fifth drone",
+        bpm: 86.0,
         auto_arrange: false,
         mute_drums: false,
         meter_7_8: false,
@@ -600,9 +648,9 @@ pub const PRESETS: &[MusicalPreset] = &[
         kick_mask: steps(&[0, 4, 8, 11]),
         snare_mask: steps(&[6, 12]),
         hat_mask: steps(&[0, 2, 4, 8, 10, 12]),
-        mix: [1.06, 0.62, 0.72],
-        macros: [0.68, 0.60, 0.50, 0.38],
-        lead_params: [0.58, 0.48, 0.76, 0.92],
+        mix: [0.76, 0.56, 0.72],
+        macros: [0.64, 0.42, 0.48, 0.38],
+        lead_params: [0.54, 0.44, 0.82, 0.76],
         chord_params: [0.46, 0.54, 0.42, 0.04],
         fx_params: [0.78, 0.18, 0.32, 0.66],
     },
@@ -1276,20 +1324,20 @@ pub const PRESETS: &[MusicalPreset] = &[
     MusicalPreset {
         category: PresetCategory::DnbIdm,
         name: "Soulful Roller 174",
-        subtitle: "174 BPM rolling liquid break, soulful FM-1 keys & warm sub bass",
+        subtitle: "174 BPM rolling liquid break, soulful Rhodes keys & warm sub bass",
         bpm: 174.0,
         auto_arrange: true,
         mute_drums: false,
         meter_7_8: false,
-        style_mode: 0,  // Cm9 soulful
-        lead_engine: 7, // FM-1 Mini 4-Op
-        drum_kit: 1,    // DNB BREAK
+        style_mode: 0,   // Cm9 soulful
+        lead_engine: 10, // RHODES / WURLI
+        drum_kit: 1,     // DNB BREAK
         kick_mask: steps(&[0, 10]),
         snare_mask: steps(&[4, 12]),
         hat_mask: steps(&[0, 2, 4, 6, 8, 10, 12, 14]),
         mix: [1.28, 1.12, 1.28],
         macros: [0.76, 0.74, 0.42, 0.48],
-        lead_params: [0.44, 0.70, 0.58, 0.94],
+        lead_params: [0.24, 0.54, 0.68, 0.92],
         chord_params: [0.76, 0.70, 0.66, 0.68],
         fx_params: [0.86, 0.18, 0.42, 0.52],
     },
@@ -1623,6 +1671,11 @@ mod mastering_audit {
                 value: if p.meter_7_8 { 1.0 } else { 0.0 },
             });
             let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                node: NodeId(0),
+                index: 16,
+                value: preset_default_melody_div(p) as f32 / 3.0,
+            });
+            let _ = cmd_tx.push(AudioCommand::SetNodeParam {
                 node: NodeId(1),
                 index: 8,
                 value: p.lead_engine as f32 / 11.0,
@@ -1631,6 +1684,11 @@ mod mastering_audit {
                 node: NodeId(2),
                 index: 8,
                 value: p.style_mode as f32 / 7.0,
+            });
+            let _ = cmd_tx.push(AudioCommand::SetNodeParam {
+                node: NodeId(2),
+                index: 10,
+                value: if p.meter_7_8 { 1.0 } else { 0.0 },
             });
             let _ = cmd_tx.push(AudioCommand::SetNodeParam {
                 node: NodeId(3),

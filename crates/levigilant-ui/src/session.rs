@@ -252,6 +252,7 @@ mod tests {
             drone_level: 0.48,
             drone_mode: 2,
             arp_mode: 1,
+            melody_div: 1,
             fx_rack: [0.2, 0.1, 0.0, 0.3],
             key_transpose: -2,
             user_melody: [60; 16],
