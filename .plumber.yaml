@@ -10,5 +10,4 @@ github:
     githubActionMustComeFromAuthorizedSources:
       includePlumberDefaults: true
       trustedGithubActions:
-        - dtolnay/rust-toolchain
         - Swatinem/rust-cache
